@@ -1,0 +1,27 @@
+source_id: youmed_vi
+template_id: disease-article
+version: reviewed-2af477782a792a56
+document_type: disease_entry
+seed_urls:
+- https://youmed.vn/tin-tuc/trieu-chung-benh/
+article_url_patterns:
+- ^https://youmed\.vn/tin-tuc/(?!trieu-chung-benh/)[a-z0-9-]+/$
+listing_link_selector: main .az-columns a[href]
+next_page_selector: null
+title_selector: .article-content > article > h1
+body_selector: .article-content > article > .prose
+excluded_selectors:
+- '#ez-toc-container'
+- nav
+- footer
+- .related
+- .share
+- .comments
+metadata_selectors:
+  author: .article-content > article a.font-bold[href*="/tin-tuc/bac-si/"]
+  publisher: meta[property="og:site_name"]
+  published_at: meta[property="article:published_time"]
+  updated_at_source: meta[property="article:modified_time"]
+render_wait_selector: .article-content > article > .prose
+fallback_extractor: false
+quality_profile_approved: true

@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "medevolve"
+version = "0.1.0"
+description = "VI/ZH medical document monitoring, acquisition and provenance"
+requires-python = ">=3.12"
+dependencies = ["httpx>=0.28,<0.29", "pydantic>=2.10,<3", "PyYAML>=6,<7", "lxml>=5,<7", "cssselect>=1.2,<2", "filelock>=3.16,<4", "charset-normalizer>=3,<4", "pdfplumber>=0.11,<0.12", "trafilatura>=2,<3"]
+
+[project.optional-dependencies]
+browser = ["playwright>=1.49,<2"]
+test = ["pytest>=8,<10"]
+
+[project.scripts]
+medevolve-ingest = "medevolve.ingestion.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["medevolve*"]
+
+[tool.setuptools.package-data]
+"medevolve.ingestion" = ["migrations/*.sql", "prompts/*.txt"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra -p no:cacheprovider"
