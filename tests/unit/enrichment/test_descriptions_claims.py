@@ -1,0 +1,169 @@
+"""Descriptions and claims (§7.2, §7.4, §14.1, §14.3, §8.4)."""
+
+from builders import DENGUE, FEVER, ExtractionBuilder, Harness, alignment, by_action, kg_snapshot, one
+
+from medevolve.domain.enums import ReasonCode, RefKind, ReviewFlag, RiskLevel, UpdateAction
+
+
+def test_scenario_a_vi_description_for_existing_mesh_record():
+    """§14.1 / E2E-01: description attaches to the MeSH record, MeSH content untouched."""
+    ext = ExtractionBuilder()
+    ext.mention("m1", "Sốt xuất huyết Dengue")
+    ext.description("d1", "m1", "Mô tả ví dụ, không phải thông tin y khoa đã xác minh.")
+    result = Harness().run(ext.build(), [alignment("m1", "EXACT", DENGUE)])
+
+    p = one(result, UpdateAction.ENRICH_DESCRIPTION)
+    assert p.target_ref.kind is RefKind.MESH_RECORD and p.target_ref.id == DENGUE
+    assert p.payload["language"] == "vi" and p.payload["description_type"] == "GENERAL"
+    assert p.risk_hint is RiskLevel.MEDIUM
+    assert not by_action(result, UpdateAction.CREATE_PROVISIONAL)  # no new disease node
+
+
+def test_existing_description_same_content_is_no_op_or_attach():
+    text = "Mô tả   ví dụ cho fixture."
+    kg = kg_snapshot(
+        descriptions=[
+            {"description_id": "desc_1", "target": DENGUE, "text": "Mô tả ví dụ cho fixture.", "lang": "vi", "evidence_ids": ["ev_x"]}
+        ]
+    )
+    ext = ExtractionBuilder()
+    ext.mention("m1", "Sốt xuất huyết Dengue")
+    ext.description("d1", "m1", text)
+    result = Harness(kg).run(ext.build(), [alignment("m1", "EXACT", DENGUE)])
+
+    assert not by_action(result, UpdateAction.ENRICH_DESCRIPTION)
+    attach = one(result, UpdateAction.ATTACH_EVIDENCE)
+    assert attach.payload["entity_ref"] == {"kind": "DESCRIPTION", "id": "desc_1"}
+
+
+def test_description_of_unresolved_subject_waits_then_targets_provisional_after_apply():
+    ext = ExtractionBuilder()
+    ext.mention("m1", "bệnh lạ")
+    ext.description("d1", "m1", "Mô tả bệnh lạ cho fixture.")
+    extraction, alignments = ext.build(), [alignment("m1", "NIL")]
+
+    h = Harness()
+    first = h.run(extraction, alignments)
+    create = one(first, UpdateAction.CREATE_PROVISIONAL)
+    wait = one(first, UpdateAction.VERIFY_MORE)
+    assert wait.depends_on == [create.proposal_id]
+    assert ReasonCode.SUBJECT_UNRESOLVED in wait.decision_trace.reason_codes
+    assert wait.payload["candidate_change"]["action"] == "ENRICH_DESCRIPTION"
+
+    # Module 6 applies the provisional concept -> new KG revision containing it.
+    lc_id = create.payload["proposed_local_concept_id"]
+    h.kg = kg_snapshot(
+        revision=46,
+        local_concepts=[{"local_concept_id": lc_id, "preferred_label": "bệnh lạ", "language": "vi"}],
+        lexical_terms=[{"term_id": "lt_new", "surface": "bệnh lạ", "lang": "vi", "denotes": [lc_id], "evidence_ids": ["ev_m1"]}],
+    )
+    second = h.run(extraction, alignments)
+
+    desc = one(second, UpdateAction.ENRICH_DESCRIPTION)
+    assert desc.target_ref.kind is RefKind.LOCAL_CONCEPT and desc.target_ref.id == lc_id
+    assert desc.supersedes == [wait.proposal_id]
+    assert desc.kg_revision_at_decision == 46
+    # The mention decision itself is replayed, not re-decided.
+    assert create in second.replayed_proposals
+    assert [p.action for p in second.new_proposals] == [UpdateAction.ENRICH_DESCRIPTION]
+
+
+def test_description_without_evidence_is_rejected_not_dropped():
+    ext = ExtractionBuilder()
+    ext.mention("m1", "Sốt xuất huyết Dengue")
+    ext.description("d1", "m1", "Không có bằng chứng.", evidence_ids=[])
+    result = Harness().run(ext.build(), [alignment("m1", "EXACT", DENGUE)])
+    p = one(result, UpdateAction.REJECT)
+    assert ReasonCode.UNSUPPORTED_EXTRACTION in p.decision_trace.reason_codes
+
+
+def _claim_setup(**claim_kwargs):
+    ext = ExtractionBuilder(language="zh")
+    ext.mention("m1", "登革热")
+    ext.mention("m2", "发热", entity_type="SIGN_OR_SYMPTOM")
+    ext.claim("c1", "m1", claim_kwargs.pop("predicate", "HAS_SYMPTOM"), "m2", **claim_kwargs)
+    return ext.build(), [alignment("m1", "EXACT", DENGUE), alignment("m2", "EXACT", FEVER)]
+
+
+def test_resolved_claim_becomes_enrich_claim_with_concept_endpoints():
+    extraction, alignments = _claim_setup()
+    result = Harness().run(extraction, alignments)
+    p = one(result, UpdateAction.ENRICH_CLAIM)
+    assert p.payload["subject_ref"] == {"kind": "MESH_RECORD", "id": DENGUE}
+    assert p.payload["object_ref"] == {"kind": "MESH_RECORD", "id": FEVER}
+    assert p.payload["epistemic_status"] == "SOURCE_REPORTED"
+    assert p.risk_hint is RiskLevel.MEDIUM
+
+
+def test_high_risk_predicate_is_flagged_high():
+    extraction, alignments = _claim_setup(predicate="TREATMENT_CONTEXT")
+    p = one(Harness().run(extraction, alignments), UpdateAction.ENRICH_CLAIM)
+    assert p.risk_hint is RiskLevel.HIGH
+    assert ReviewFlag.HIGH_RISK_CLAIM in p.review_flags
+
+
+def test_claim_without_evidence_is_rejected():
+    extraction, alignments = _claim_setup(evidence_ids=[])
+    p = one(Harness().run(extraction, alignments), UpdateAction.REJECT)
+    assert ReasonCode.UNSUPPORTED_EXTRACTION in p.decision_trace.reason_codes
+
+
+def test_claim_marked_unsupported_by_extractor_is_rejected():
+    extraction, alignments = _claim_setup(extraction_status="UNSUPPORTED_EXTRACTION")
+    one(Harness().run(extraction, alignments), UpdateAction.REJECT)
+
+
+def test_claim_with_predicate_outside_mvp_set_is_rejected():
+    extraction, alignments = _claim_setup(predicate="CURES")
+    p = one(Harness().run(extraction, alignments), UpdateAction.REJECT)
+    assert ReasonCode.PREDICATE_NOT_ALLOWED in p.decision_trace.reason_codes
+
+
+def test_scenario_c_same_spo_different_qualifiers_is_a_separate_related_claim():
+    kg = kg_snapshot(
+        claims=[
+            {"claim_id": "claim_1", "subject": DENGUE, "predicate": "HAS_SYMPTOM", "object": FEVER,
+             "qualifiers": {"population": "trẻ em"}, "evidence_ids": ["ev_a"]}
+        ]
+    )
+    extraction, alignments = _claim_setup(qualifiers={"population": "người lớn"})
+    p = one(Harness(kg).run(extraction, alignments), UpdateAction.ENRICH_CLAIM)
+    assert p.payload["related_claim_ids"] == ["claim_1"]
+    assert ReviewFlag.POTENTIAL_CONFLICT not in p.review_flags
+
+
+def test_same_spo_and_qualifiers_opposite_polarity_is_flagged_conflict():
+    kg = kg_snapshot(
+        claims=[{"claim_id": "claim_1", "subject": DENGUE, "predicate": "HAS_SYMPTOM", "object": FEVER,
+                 "polarity": "POSITIVE", "evidence_ids": ["ev_a"]}]
+    )
+    extraction, alignments = _claim_setup(polarity="NEGATIVE")
+    p = one(Harness(kg).run(extraction, alignments), UpdateAction.ENRICH_CLAIM)
+    assert p.payload["conflicting_claim_ids"] == ["claim_1"]
+    assert ReviewFlag.POTENTIAL_CONFLICT in p.review_flags
+    assert p.risk_hint is RiskLevel.HIGH
+
+
+def test_identical_claim_with_new_evidence_only_attaches_evidence():
+    kg = kg_snapshot(
+        claims=[{"claim_id": "claim_1", "subject": DENGUE, "predicate": "HAS_SYMPTOM", "object": FEVER, "evidence_ids": ["ev_a"]}]
+    )
+    extraction, alignments = _claim_setup()
+    result = Harness(kg).run(extraction, alignments)
+    assert not by_action(result, UpdateAction.ENRICH_CLAIM)
+    attach = one(result, UpdateAction.ATTACH_EVIDENCE)
+    assert attach.payload["entity_ref"] == {"kind": "MEDICAL_CLAIM", "id": "claim_1"}
+
+
+def test_claim_with_unresolved_object_waits_on_its_proposal():
+    ext = ExtractionBuilder()
+    ext.mention("m1", "Sốt xuất huyết Dengue")
+    ext.mention("m2", "sốt cao", entity_type="SIGN_OR_SYMPTOM")
+    ext.claim("c1", "m1", "HAS_SYMPTOM", "m2")
+    result = Harness().run(ext.build(), [alignment("m1", "EXACT", DENGUE), alignment("m2", "NARROWER", FEVER)])
+
+    create = one(result, UpdateAction.CREATE_PROVISIONAL)
+    wait = one(result, UpdateAction.VERIFY_MORE)
+    assert wait.subject_ref.kind is RefKind.CLAIM_CANDIDATE
+    assert wait.depends_on == [create.proposal_id]
+    assert ReasonCode.OBJECT_UNRESOLVED in wait.decision_trace.reason_codes

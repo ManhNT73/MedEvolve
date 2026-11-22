@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+out/
+CLAUDE.md
+917127943_1473746481558339_4034439069681110766_n.png
+

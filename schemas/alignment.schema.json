@@ -1,0 +1,171 @@
+{
+  "$defs": {
+    "AlignmentCandidate": {
+      "additionalProperties": false,
+      "properties": {
+        "target_uri": {
+          "minLength": 1,
+          "title": "Target Uri",
+          "type": "string"
+        },
+        "retrieval_score": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Retrieval Score"
+        },
+        "semantic_relation": {
+          "$ref": "#/$defs/CandidateRelation",
+          "default": "UNKNOWN"
+        },
+        "method": {
+          "minLength": 1,
+          "title": "Method",
+          "type": "string"
+        }
+      },
+      "required": [
+        "target_uri",
+        "method"
+      ],
+      "title": "AlignmentCandidate",
+      "type": "object"
+    },
+    "CandidateRelation": {
+      "description": "Per-candidate semantic verdict from the alignment adjudicator.",
+      "enum": [
+        "EXACT",
+        "SYNONYM",
+        "BROADER",
+        "NARROWER",
+        "RELATED",
+        "UNRELATED",
+        "UNKNOWN"
+      ],
+      "title": "CandidateRelation",
+      "type": "string"
+    },
+    "MappingType": {
+      "description": "Alignment outcome for a mention (§6.3).",
+      "enum": [
+        "EXACT",
+        "SYNONYM",
+        "BROADER",
+        "NARROWER",
+        "RELATED",
+        "COMPOSITE",
+        "AMBIGUOUS",
+        "NIL"
+      ],
+      "title": "MappingType",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "1.0",
+      "default": "1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "alignment_run_id": {
+      "minLength": 1,
+      "title": "Alignment Run Id",
+      "type": "string"
+    },
+    "mention_id": {
+      "minLength": 1,
+      "title": "Mention Id",
+      "type": "string"
+    },
+    "mesh_snapshot_id": {
+      "minLength": 1,
+      "title": "Mesh Snapshot Id",
+      "type": "string"
+    },
+    "kg_revision": {
+      "minimum": 0,
+      "title": "Kg Revision",
+      "type": "integer"
+    },
+    "mapping_type": {
+      "$ref": "#/$defs/MappingType"
+    },
+    "selected_target_uri": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Selected Target Uri"
+    },
+    "candidates": {
+      "items": {
+        "$ref": "#/$defs/AlignmentCandidate"
+      },
+      "title": "Candidates",
+      "type": "array"
+    },
+    "requires_review": {
+      "default": false,
+      "title": "Requires Review",
+      "type": "boolean"
+    },
+    "explanation": {
+      "default": "",
+      "title": "Explanation",
+      "type": "string"
+    },
+    "retrieval_methods": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Retrieval Methods",
+      "type": "array"
+    },
+    "model_version": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Model Version"
+    },
+    "prompt_version": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Prompt Version"
+    }
+  },
+  "required": [
+    "alignment_run_id",
+    "mention_id",
+    "mesh_snapshot_id",
+    "kg_revision",
+    "mapping_type"
+  ],
+  "title": "AlignmentResult",
+  "type": "object"
+}
