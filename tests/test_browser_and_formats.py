@@ -81,4 +81,3 @@ def test_definition_container_does_not_duplicate_nested_paragraph(lab):
     assert len(parsed.blocks) == 2
     assert parsed.text.count("Bệnh có thể") == 1
     verify_locators(parsed, pipeline.artifacts)
-

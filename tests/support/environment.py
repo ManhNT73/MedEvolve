@@ -137,4 +137,3 @@ class FixtureEnvironment:
             raise AssertionError(report)
         pipeline.activate(candidate, report["report_id"], None)
         return source, adapter
-
