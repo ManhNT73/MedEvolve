@@ -1,0 +1,15 @@
+{
+  "schema_version": "1.0",
+  "dataset_id": "module2-small-pilot-v1",
+  "status": "Pilot template; run pilot prepare for pinned input/profile hashes and current ingestion state; no expert gold",
+  "pilot_cost_cap_usd": 1,
+  "variants": ["EXT-B1-DIRECT", "EXT-B2-FIXED", "EXT-FULL"],
+  "snapshot_export": "data/export/run_18f6432b260d40f88aaad819b35fa30b",
+  "documents": [
+    {"id": "vi-hac-lao", "language": "vi", "kind": "existing_m1_snapshot", "document_version_id": "dv_194f46c78a44473380d41b1e78c5172a", "input_manifest_hash": "fb9f505af3a899210fdb8535d22e1312bb9cc7f6de5249a93ff4e38361468fe1", "chunk_manifest_hash": "06a11658a89e296795fc3416ccf903d760179f8ad3e02abb527e7d0baa8ebd48", "chunks": 45, "annotation_status": "pending"},
+    {"id": "vi-addison", "language": "vi", "kind": "existing_m1_snapshot", "document_version_id": "dv_c47eeb9517614f0c94663d325449b082", "input_manifest_hash": "52348d6f09ae324fab8239f4384646049d87af23902c2e2a324533b009f378a5", "chunk_manifest_hash": "e8b5d3beb651977465d1577c5913681c74ae46ddb118bbc0bb378fc89bc9c593", "chunks": 37, "annotation_status": "pending"},
+    {"id": "zh-text", "language": "zh", "kind": "synthetic", "fixture": "tests/extraction/fixtures/zh/text.html", "expected": "tests/extraction/fixtures/expected.json", "ingestion_status": "pending"},
+    {"id": "zh-table", "language": "zh", "kind": "synthetic", "fixture": "tests/extraction/fixtures/zh/table.html", "expected": "tests/extraction/fixtures/expected.json", "ingestion_status": "pending"}
+  ],
+  "limitations": ["Synthetic expectations are not expert medical gold", "No confirmatory quality claim from this small pilot", "Snapshot and profile hashes must be pinned before paid runs"]
+}

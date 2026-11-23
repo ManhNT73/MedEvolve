@@ -1,0 +1,1 @@
+{"status":"synthetic examples, never evidence","examples":[{"language":"vi","source":"Bệnh A có thể gây sốt ở trẻ em.","expected":{"predicate":"HAS_SYMPTOM","polarity":"POSITIVE","modality":"POSSIBLE","population":"trẻ em"}},{"language":"zh","source":"药物甲不用于治疗疾病乙。","expected":{"predicate":"TREATMENT_CONTEXT","polarity":"NEGATIVE","modality":"ASSERTED"}}]}

@@ -1,0 +1,6 @@
+version: zh-assertion-v1
+negative: ['不', '未', '无']
+pseudo_negative: ['不能排除', '不仅', '无不']
+possible: ['可能', '不能排除']
+insufficient: ['尚无证据', '缺乏证据', '未证实']
+populations: ['儿童', '孕妇']

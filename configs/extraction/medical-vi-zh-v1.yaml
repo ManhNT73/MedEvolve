@@ -1,0 +1,18 @@
+schema_version: '1.0'
+profile_id: medical-vi-zh-v1
+backend:
+  model_id: tencent/hy4-flash
+  provider: tencent/fp8
+  revision: tencent/hy4-flash-20261116
+  temperature: 0
+  max_output_tokens: 8192
+  tool_choice: auto
+  # Conservative configured ceilings, checked against the endpoint before paid runs.
+  input_price_per_million: 0.07
+  output_price_per_million: 0.281
+limits:
+  max_model_calls_per_run: 400
+  max_total_model_tokens_per_run: 2000000
+  max_cost_usd_per_run: 0.06
+  pilot_cost_cap_usd: 0.15
+  pilot_id: module2-final-budget-v1

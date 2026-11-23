@@ -1,0 +1,10 @@
+Use case: precise-object-edit / infographic-diagram.
+Edit this existing MedEvolve workflow infographic. Preserve its canvas dimensions, composition, colors, typography, ALL existing text, cards, modules, icons, and every other element exactly. Make only the following small arrow/connectivity corrections in panel b. Do not redesign, do not remove text, do not add new modules.
+
+1. Add the missing downstream handoff arrow: from the RIGHT EDGE of the teal M2 "Kết quả bất biến" output card, horizontally across the narrow vertical current implementation boundary, INTO the LEFT EDGE of the dashed M3 "Alignment Agent" group. Use a short clearly visible dashed navy arrow with the arrowhead pointing right into M3. At this image size this crosses the gap around x=851–884 at y=510. This arrow is essential: M2 output feeds M3.
+
+2. Clarify the M2 failed-gate path. Add a slim purple bent arrow from the BOTTOM-LEFT area of the blue "Kiểm tra & coverage" card downward-left INTO the TOP-RIGHT of the amber "Controller: context → repair → split → check" box. Put a tiny readable label "Chưa đạt" beside this arrow in the available whitespace below the gate. Avoid covering text or crossing other arrows.
+
+3. The short horizontal purple arrow between the amber Controller box and purple "Review trích xuất" box currently points left. Reverse it so it points RIGHT FROM the Controller INTO "Review trích xuất". This is the unresolved/budget review branch. Leave the existing Controller-to-extraction upward arrow and Review-to-gates upward "Sửa và kiểm tra lại" arrow unchanged.
+
+These three connectivity fixes are the only changes. Everything else, including all Vietnamese text, precise spelling and diacritics, solid/dashed module status borders, M1–M6 numbering, storage strip, validation decisions and MeSH read-only layer must remain visually unchanged. Opaque white background.
