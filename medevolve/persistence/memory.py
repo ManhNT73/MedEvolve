@@ -1,4 +1,4 @@
-"""In-memory implementations of the ports, for tests and for running Module 4
+"""In-memory implementations of the ports, for tests and for running modules 4–5
 before modules 1–3 / the databases exist.
 
 KG snapshot fixture format (JSON):
@@ -25,12 +25,31 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from medevolve.domain.enums import DEDUP_BLOCKING_STATUSES, Language, Polarity
-from medevolve.domain.hashing import event_id_for
+from medevolve.domain.enums import (
+    DEDUP_BLOCKING_STATUSES,
+    Language,
+    Polarity,
+    ProposalStatus,
+    RefKind,
+    ReviewTaskStatus,
+)
+from medevolve.domain.errors import ConcurrentStatusChange
+from medevolve.domain.hashing import event_id_for, sha256_hex
 from medevolve.domain.normalization import description_content_hash, normalize_surface, qualifiers_hash
-from medevolve.domain.ports import ClaimView, DescriptionView, LexicalTermView, LocalConceptView
+from medevolve.domain.ports import (
+    ChunkView,
+    ClaimView,
+    DescriptionView,
+    DocumentVersionView,
+    LexicalTermView,
+    LocalConceptView,
+    SourceView,
+    VersionStatus,
+)
 from medevolve.domain.proposal import UpdateProposal
 from medevolve.domain.refs import Ref, concept_ref_from_uri
+from medevolve.domain.schemas import AlignmentResult, ExtractionResult
+from medevolve.domain.validation import AuditEntry, ReviewTask, ValidationResult
 
 
 class InMemoryKGSnapshot:
@@ -82,6 +101,14 @@ class InMemoryKGSnapshot:
             )
             self._descriptions[(target, view.language)].append(view)
 
+        self._entities: set[Ref] = set()
+        for t in data.get("lexical_terms", []):
+            self._entities.add(Ref(kind=RefKind.LEXICAL_TERM, id=t["term_id"]))
+        for d in data.get("descriptions", []):
+            self._entities.add(Ref(kind=RefKind.DESCRIPTION, id=d["description_id"]))
+        for c in data.get("claims", []):
+            self._entities.add(Ref(kind=RefKind.MEDICAL_CLAIM, id=c["claim_id"]))
+
         self._claims: dict[tuple[Ref, str, Ref], list[ClaimView]] = defaultdict(list)
         for c in data.get("claims", []):
             view = ClaimView(
@@ -125,12 +152,16 @@ class InMemoryKGSnapshot:
     def find_local_concepts_by_label(self, label_norm: str, language: Language) -> list[LocalConceptView]:
         return list(self._local_by_label.get((label_norm, language), []))
 
+    def entity_exists(self, ref: Ref) -> bool:
+        return ref in self._concepts or ref in self._entities
+
 
 class InMemoryProposalLedger:
     """Mirrors the `update_proposals` table: UNIQUE(idempotency_key) (§10.6)."""
 
     def __init__(self) -> None:
         self._by_idem: dict[str, UpdateProposal] = {}
+        self._key_by_id: dict[str, str] = {}
 
     def __len__(self) -> int:
         return len(self._by_idem)
@@ -158,16 +189,45 @@ class InMemoryProposalLedger:
         if existing is not None:
             return existing, False
         self._by_idem[proposal.idempotency_key] = proposal
+        self._key_by_id[proposal.proposal_id] = proposal.idempotency_key
         return proposal, True
 
+    # ------------------------------------------------ ProposalStore (Module 5)
+
+    def get(self, proposal_id: str) -> UpdateProposal | None:
+        key = self._key_by_id.get(proposal_id)
+        return self._by_idem.get(key) if key else None
+
+    def compare_and_set_status(
+        self, proposal_id: str, expected: ProposalStatus, new: ProposalStatus
+    ) -> UpdateProposal:
+        current = self.get(proposal_id)
+        if current is None:
+            raise KeyError(proposal_id)
+        if current.status is not expected:
+            raise ConcurrentStatusChange(f"{proposal_id}: expected {expected}, found {current.status}")
+        updated = current.model_copy(update={"status": new})
+        self._by_idem[current.idempotency_key] = updated
+        return updated
+
+    def find_by_status(self, status: ProposalStatus) -> list[UpdateProposal]:
+        return [p for p in self._by_idem.values() if p.status is status]
+
+    def find_by_dedup_key(self, dedup_key: str) -> list[UpdateProposal]:
+        return [p for p in self._by_idem.values() if p.dedup_key == dedup_key]
+
+    def find_by_document_version(self, document_version_id: str) -> list[UpdateProposal]:
+        return [p for p in self._by_idem.values() if p.document_version_id == document_version_id]
+
+    def find_duplicates_of(self, proposal_id: str) -> list[UpdateProposal]:
+        return [p for p in self._by_idem.values() if p.payload.get("duplicate_of_proposal_id") == proposal_id]
+
     def set_status(self, proposal_id: str, status) -> UpdateProposal:
-        """Test helper standing in for Module 5/6 status transitions."""
-        for key, p in self._by_idem.items():
-            if p.proposal_id == proposal_id:
-                updated = p.model_copy(update={"status": status})
-                self._by_idem[key] = updated
-                return updated
-        raise KeyError(proposal_id)
+        """Test helper standing in for Module 6 status transitions (no state-machine check)."""
+        current = self.get(proposal_id)
+        if current is None:
+            raise KeyError(proposal_id)
+        return self.compare_and_set_status(proposal_id, current.status, ProposalStatus(status))
 
 
 class InMemoryOutbox:
@@ -181,4 +241,181 @@ class InMemoryOutbox:
             return False
         self._ids.add(event_id)
         self.events.append({"event_type": event_type, "aggregate_id": aggregate_id, "payload": payload})
+        return True
+
+
+# ------------------------------------------------------------------ Module 5
+
+
+class InMemoryUpstreamStore:
+    """What modules 1–3 persisted: extractions, alignments, chunks, document versions, sources.
+
+    Fixture format (JSON):
+
+    {
+      "sources": [{"source_id": "s1", "trust_tier": "UNASSESSED", "approved": true, "enabled": true,
+                   "allow_store": true, "license_policy": "...", "source_cluster_id": null}],
+      "document_versions": [{"document_version_id": "dv_1", "document_id": "d1", "source_id": "s1",
+                             "language": "vi", "status": "CURRENT"}],
+      "chunks": [{"chunk_id": "c1", "document_version_id": "dv_1", "text": "..."}]
+    }
+    """
+
+    def __init__(self) -> None:
+        self._extractions: dict[str, ExtractionResult] = {}
+        self._alignments: dict[str, AlignmentResult] = {}
+        self._chunks: dict[str, ChunkView] = {}
+        self._versions: dict[str, DocumentVersionView] = {}
+        self._sources: dict[str, SourceView] = {}
+
+    @classmethod
+    def from_json_file(cls, path: str | Path) -> InMemoryUpstreamStore:
+        store = cls()
+        store.load(json.loads(Path(path).read_text(encoding="utf-8")))
+        return store
+
+    def load(self, data: dict[str, Any]) -> None:
+        for src in data.get("sources", []):
+            self.add_source(SourceView(**src))
+        for dv in data.get("document_versions", []):
+            self.add_document_version(DocumentVersionView(**dv))
+        for chunk in data.get("chunks", []):
+            self.add_chunk(chunk["chunk_id"], chunk["document_version_id"], chunk["text"])
+
+    def add_extraction(self, extraction: ExtractionResult) -> None:
+        self._extractions[extraction.extraction_run_id] = extraction
+
+    def add_alignment(self, alignment: AlignmentResult) -> None:
+        self._alignments[alignment.alignment_run_id] = alignment
+
+    def add_chunk(self, chunk_id: str, document_version_id: str, text: str, text_hash: str | None = None) -> None:
+        self._chunks[chunk_id] = ChunkView(chunk_id, document_version_id, text, text_hash or sha256_hex(text))
+
+    def add_document_version(self, view: DocumentVersionView) -> None:
+        self._versions[view.document_version_id] = view
+
+    def add_source(self, view: SourceView) -> None:
+        self._sources[view.source_id] = view
+
+    def set_version_status(
+        self, document_version_id: str, status: VersionStatus, superseded_by: str | None = None
+    ) -> None:
+        """Stands in for Module 1 updating the document registry (§13.1)."""
+        old = self._versions[document_version_id]
+        self._versions[document_version_id] = DocumentVersionView(
+            old.document_version_id, old.document_id, old.source_id, old.language, status, superseded_by
+        )
+
+    def get_extraction(self, extraction_run_id: str) -> ExtractionResult | None:
+        return self._extractions.get(extraction_run_id)
+
+    def get_alignment(self, alignment_run_id: str) -> AlignmentResult | None:
+        return self._alignments.get(alignment_run_id)
+
+    def get_chunk(self, chunk_id: str) -> ChunkView | None:
+        return self._chunks.get(chunk_id)
+
+    def get_document_version(self, document_version_id: str) -> DocumentVersionView | None:
+        return self._versions.get(document_version_id)
+
+    def get_source(self, source_id: str) -> SourceView | None:
+        return self._sources.get(source_id)
+
+
+class InMemoryValidationRepository:
+    """Mirrors `validation_runs`: UNIQUE(validation_run_id); runs are never overwritten."""
+
+    def __init__(self) -> None:
+        self._runs: dict[str, ValidationResult] = {}
+        self._by_key: dict[str, str] = {}
+
+    def __len__(self) -> int:
+        return len(self._runs)
+
+    def all(self) -> list[ValidationResult]:
+        return list(self._runs.values())
+
+    def get(self, validation_run_id: str) -> ValidationResult | None:
+        return self._runs.get(validation_run_id)
+
+    def get_by_key(self, validation_key: str) -> ValidationResult | None:
+        run_id = self._by_key.get(validation_key)
+        return self._runs.get(run_id) if run_id else None
+
+    def save(self, result: ValidationResult) -> tuple[ValidationResult, bool]:
+        existing = self._runs.get(result.validation_run_id)
+        if existing is not None:
+            return existing, False
+        self._runs[result.validation_run_id] = result
+        self._by_key[result.validation_key] = result.validation_run_id
+        return result, True
+
+    def for_proposal(self, proposal_id: str) -> list[ValidationResult]:
+        return [r for r in self._runs.values() if r.proposal_id == proposal_id]
+
+    def latest_for(self, proposal_id: str) -> ValidationResult | None:
+        runs = self.for_proposal(proposal_id)
+        return runs[-1] if runs else None
+
+
+class InMemoryReviewRepository:
+    def __init__(self) -> None:
+        self._tasks: dict[str, ReviewTask] = {}
+
+    def __len__(self) -> int:
+        return len(self._tasks)
+
+    def all(self) -> list[ReviewTask]:
+        return list(self._tasks.values())
+
+    def get(self, review_task_id: str) -> ReviewTask | None:
+        return self._tasks.get(review_task_id)
+
+    def add(self, task: ReviewTask) -> tuple[ReviewTask, bool]:
+        existing = self._tasks.get(task.review_task_id)
+        if existing is not None:
+            return existing, False
+        self._tasks[task.review_task_id] = task
+        return task, True
+
+    def replace(self, task: ReviewTask) -> None:
+        if task.review_task_id not in self._tasks:
+            raise KeyError(task.review_task_id)
+        self._tasks[task.review_task_id] = task
+
+    def for_proposal(self, proposal_id: str) -> list[ReviewTask]:
+        return [t for t in self._tasks.values() if t.proposal_id == proposal_id]
+
+    def open_tasks(self) -> list[ReviewTask]:
+        return [t for t in self._tasks.values() if t.status is ReviewTaskStatus.OPEN]
+
+
+class InMemoryAuditLog:
+    def __init__(self) -> None:
+        self.entries: list[AuditEntry] = []
+        self._ids: set[str] = set()
+
+    def append(self, entry: AuditEntry) -> bool:
+        if entry.audit_id in self._ids:
+            return False
+        self._ids.add(entry.audit_id)
+        self.entries.append(entry)
+        return True
+
+    def for_proposal(self, proposal_id: str) -> list[AuditEntry]:
+        return [e for e in self.entries if e.proposal_id == proposal_id]
+
+
+class InMemoryProcessedEvents:
+    def __init__(self) -> None:
+        self._seen: set[tuple[str, str]] = set()
+
+    def is_processed(self, consumer: str, event_id: str) -> bool:
+        return (consumer, event_id) in self._seen
+
+    def mark_processed(self, consumer: str, event_id: str) -> bool:
+        key = (consumer, event_id)
+        if key in self._seen:
+            return False
+        self._seen.add(key)
         return True

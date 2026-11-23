@@ -1,0 +1,451 @@
+{
+  "$defs": {
+    "CorroborationStatus": {
+      "description": "Cross-source corroboration (§8.1 dimension 4, §15.2). Never assumed independent (D7).",
+      "enum": [
+        "CORROBORATED",
+        "SINGLE_SOURCE",
+        "CONFLICTING",
+        "UNKNOWN"
+      ],
+      "title": "CorroborationStatus",
+      "type": "string"
+    },
+    "GateId": {
+      "description": "Layered checks of §8.2.",
+      "enum": [
+        "V0_SCHEMA",
+        "V1_EVIDENCE_SPAN",
+        "V2_PROVENANCE",
+        "V3_ONTOLOGY",
+        "V4_SEMANTIC",
+        "V5_RISK",
+        "V6_GRAPH_INTEGRITY"
+      ],
+      "title": "GateId",
+      "type": "string"
+    },
+    "GateResult": {
+      "additionalProperties": false,
+      "properties": {
+        "gate": {
+          "$ref": "#/$defs/GateId"
+        },
+        "status": {
+          "$ref": "#/$defs/GateStatus"
+        },
+        "disposition": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ValidationDecision"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "codes": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Codes",
+          "type": "array"
+        },
+        "details": {
+          "additionalProperties": true,
+          "title": "Details",
+          "type": "object"
+        }
+      },
+      "required": [
+        "gate",
+        "status"
+      ],
+      "title": "GateResult",
+      "type": "object"
+    },
+    "GateStatus": {
+      "enum": [
+        "PASS",
+        "WARN",
+        "FAIL",
+        "SKIPPED"
+      ],
+      "title": "GateStatus",
+      "type": "string"
+    },
+    "JudgeRecord": {
+      "additionalProperties": false,
+      "description": "Everything §8.5 asks to log about an LLM-as-a-judge call (no chain-of-thought).",
+      "properties": {
+        "judge_name": {
+          "title": "Judge Name",
+          "type": "string"
+        },
+        "model_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model Id"
+        },
+        "model_version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model Version"
+        },
+        "temperature": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Temperature"
+        },
+        "prompt_version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Prompt Version"
+        },
+        "prompt_hash": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Prompt Hash"
+        },
+        "input_hash": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Input Hash",
+          "type": "string"
+        },
+        "raw_output": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Raw Output"
+        },
+        "verdict": {
+          "$ref": "#/$defs/JudgeVerdict"
+        },
+        "cited_evidence_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Cited Evidence Ids",
+          "type": "array"
+        },
+        "qualifiers_complete": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Qualifiers Complete"
+        },
+        "missing_conditions": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Missing Conditions",
+          "type": "array"
+        },
+        "error_code": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Error Code"
+        },
+        "cached": {
+          "default": false,
+          "title": "Cached",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "judge_name",
+        "input_hash",
+        "verdict"
+      ],
+      "title": "JudgeRecord",
+      "type": "object"
+    },
+    "JudgeVerdict": {
+      "description": "Support type of the evidence for the proposed content (§8.5) + ABSTAIN/ERROR.",
+      "enum": [
+        "SUPPORTS",
+        "REFUTES",
+        "INSUFFICIENT",
+        "ABSTAIN",
+        "ERROR"
+      ],
+      "title": "JudgeVerdict",
+      "type": "string"
+    },
+    "RiskLevel": {
+      "enum": [
+        "LOW",
+        "MEDIUM",
+        "HIGH"
+      ],
+      "title": "RiskLevel",
+      "type": "string"
+    },
+    "TemporalStatus": {
+      "description": "Temporal validity of the evidence's document version (§8.1 dimension 5, §15.1).",
+      "enum": [
+        "CURRENT_UNCONFIRMED",
+        "SUPERSEDED",
+        "RETRACTED_BY_SOURCE",
+        "UNKNOWN"
+      ],
+      "title": "TemporalStatus",
+      "type": "string"
+    },
+    "UpdateAction": {
+      "description": "Action space of the Enrichment module (§7.2).\n\nATTACH_EVIDENCE is a code-level split [ĐỀ XUẤT]: §7.4 requires that a\nduplicate with new evidence only *adds evidence*; that is still a graph\nchange, so it needs its own atomic, reversible proposal.",
+      "enum": [
+        "LINK",
+        "ENRICH_LEXICAL",
+        "ENRICH_DESCRIPTION",
+        "ENRICH_CLAIM",
+        "CREATE_PROVISIONAL",
+        "MERGE_LOCAL",
+        "ATTACH_EVIDENCE",
+        "VERIFY_MORE",
+        "HUMAN_REVIEW",
+        "REJECT",
+        "NO_OP"
+      ],
+      "title": "UpdateAction",
+      "type": "string"
+    },
+    "ValidationChecks": {
+      "additionalProperties": false,
+      "description": "The §11.5 `checks` block: one signal per dimension, never merged into one score (§15.1).",
+      "properties": {
+        "schema_valid": {
+          "title": "Schema Valid",
+          "type": "boolean"
+        },
+        "evidence_grounded": {
+          "title": "Evidence Grounded",
+          "type": "boolean"
+        },
+        "source_policy_passed": {
+          "title": "Source Policy Passed",
+          "type": "boolean"
+        },
+        "semantic_consistency": {
+          "enum": [
+            "PASS",
+            "FAIL",
+            "UNCERTAIN",
+            "NOT_EVALUATED"
+          ],
+          "title": "Semantic Consistency",
+          "type": "string"
+        },
+        "independent_corroboration": {
+          "$ref": "#/$defs/CorroborationStatus"
+        },
+        "temporal_status": {
+          "$ref": "#/$defs/TemporalStatus"
+        }
+      },
+      "required": [
+        "schema_valid",
+        "evidence_grounded",
+        "source_policy_passed",
+        "semantic_consistency",
+        "independent_corroboration",
+        "temporal_status"
+      ],
+      "title": "ValidationChecks",
+      "type": "object"
+    },
+    "ValidationDecision": {
+      "description": "Outcome of one validation run (§8.3, §11.5). Ordered by severity in `DECISION_SEVERITY`.",
+      "enum": [
+        "ACCEPTED",
+        "PENDING_REVIEW",
+        "NEEDS_MORE_EVIDENCE",
+        "REJECTED"
+      ],
+      "title": "ValidationDecision",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "1.0",
+      "default": "1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "validation_run_id": {
+      "title": "Validation Run Id",
+      "type": "string"
+    },
+    "validation_key": {
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Validation Key",
+      "type": "string"
+    },
+    "proposal_id": {
+      "title": "Proposal Id",
+      "type": "string"
+    },
+    "proposal_idempotency_key": {
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Proposal Idempotency Key",
+      "type": "string"
+    },
+    "action": {
+      "$ref": "#/$defs/UpdateAction"
+    },
+    "checks": {
+      "$ref": "#/$defs/ValidationChecks"
+    },
+    "gates": {
+      "items": {
+        "$ref": "#/$defs/GateResult"
+      },
+      "title": "Gates",
+      "type": "array"
+    },
+    "risk_level": {
+      "$ref": "#/$defs/RiskLevel"
+    },
+    "decision": {
+      "$ref": "#/$defs/ValidationDecision"
+    },
+    "reasons": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Reasons",
+      "type": "array"
+    },
+    "review_required": {
+      "title": "Review Required",
+      "type": "boolean"
+    },
+    "review_reasons": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Review Reasons",
+      "type": "array"
+    },
+    "policy_version": {
+      "title": "Policy Version",
+      "type": "string"
+    },
+    "config_hash": {
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Config Hash",
+      "type": "string"
+    },
+    "evaluator_version": {
+      "title": "Evaluator Version",
+      "type": "string"
+    },
+    "kg_revision_validated": {
+      "minimum": 0,
+      "title": "Kg Revision Validated",
+      "type": "integer"
+    },
+    "mesh_snapshot_id": {
+      "title": "Mesh Snapshot Id",
+      "type": "string"
+    },
+    "judge": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/JudgeRecord"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "audit_sample": {
+      "default": false,
+      "title": "Audit Sample",
+      "type": "boolean"
+    },
+    "validated_at": {
+      "title": "Validated At",
+      "type": "string"
+    }
+  },
+  "required": [
+    "validation_run_id",
+    "validation_key",
+    "proposal_id",
+    "proposal_idempotency_key",
+    "action",
+    "checks",
+    "gates",
+    "risk_level",
+    "decision",
+    "review_required",
+    "policy_version",
+    "config_hash",
+    "evaluator_version",
+    "kg_revision_validated",
+    "mesh_snapshot_id",
+    "validated_at"
+  ],
+  "title": "ValidationResult",
+  "type": "object"
+}

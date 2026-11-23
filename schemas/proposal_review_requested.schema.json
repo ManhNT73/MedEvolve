@@ -1,0 +1,98 @@
+{
+  "$defs": {
+    "ReviewTaskKind": {
+      "enum": [
+        "PRE_APPLY",
+        "POST_ACCEPT_AUDIT"
+      ],
+      "title": "ReviewTaskKind",
+      "type": "string"
+    },
+    "RiskLevel": {
+      "enum": [
+        "LOW",
+        "MEDIUM",
+        "HIGH"
+      ],
+      "title": "RiskLevel",
+      "type": "string"
+    },
+    "UpdateAction": {
+      "description": "Action space of the Enrichment module (§7.2).\n\nATTACH_EVIDENCE is a code-level split [ĐỀ XUẤT]: §7.4 requires that a\nduplicate with new evidence only *adds evidence*; that is still a graph\nchange, so it needs its own atomic, reversible proposal.",
+      "enum": [
+        "LINK",
+        "ENRICH_LEXICAL",
+        "ENRICH_DESCRIPTION",
+        "ENRICH_CLAIM",
+        "CREATE_PROVISIONAL",
+        "MERGE_LOCAL",
+        "ATTACH_EVIDENCE",
+        "VERIFY_MORE",
+        "HUMAN_REVIEW",
+        "REJECT",
+        "NO_OP"
+      ],
+      "title": "UpdateAction",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "event_type": {
+      "const": "proposal.review.requested",
+      "default": "proposal.review.requested",
+      "title": "Event Type",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "1.0",
+      "default": "1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "event_id": {
+      "title": "Event Id",
+      "type": "string"
+    },
+    "review_task_id": {
+      "title": "Review Task Id",
+      "type": "string"
+    },
+    "kind": {
+      "$ref": "#/$defs/ReviewTaskKind"
+    },
+    "proposal_id": {
+      "title": "Proposal Id",
+      "type": "string"
+    },
+    "validation_run_id": {
+      "title": "Validation Run Id",
+      "type": "string"
+    },
+    "action": {
+      "$ref": "#/$defs/UpdateAction"
+    },
+    "risk_level": {
+      "$ref": "#/$defs/RiskLevel"
+    },
+    "reasons": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Reasons",
+      "type": "array"
+    }
+  },
+  "required": [
+    "event_id",
+    "review_task_id",
+    "kind",
+    "proposal_id",
+    "validation_run_id",
+    "action",
+    "risk_level",
+    "reasons"
+  ],
+  "title": "ProposalReviewRequested",
+  "type": "object"
+}

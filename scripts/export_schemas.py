@@ -14,11 +14,21 @@ sys.path.insert(0, str(ROOT))
 
 from medevolve.domain.proposal import UpdateProposal  # noqa: E402
 from medevolve.domain.schemas import AlignmentResult, ExtractionResult  # noqa: E402
+from medevolve.domain.validation import (  # noqa: E402
+    ProposalAccepted,
+    ProposalReviewRequested,
+    ReviewTask,
+    ValidationResult,
+)
 
 MODELS = {
     "extraction": ExtractionResult,
     "alignment": AlignmentResult,
     "update_proposal": UpdateProposal,
+    "validation_result": ValidationResult,
+    "review_task": ReviewTask,
+    "proposal_accepted": ProposalAccepted,
+    "proposal_review_requested": ProposalReviewRequested,
 }
 
 

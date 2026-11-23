@@ -1,0 +1,110 @@
+{
+  "$defs": {
+    "RiskLevel": {
+      "enum": [
+        "LOW",
+        "MEDIUM",
+        "HIGH"
+      ],
+      "title": "RiskLevel",
+      "type": "string"
+    },
+    "UpdateAction": {
+      "description": "Action space of the Enrichment module (§7.2).\n\nATTACH_EVIDENCE is a code-level split [ĐỀ XUẤT]: §7.4 requires that a\nduplicate with new evidence only *adds evidence*; that is still a graph\nchange, so it needs its own atomic, reversible proposal.",
+      "enum": [
+        "LINK",
+        "ENRICH_LEXICAL",
+        "ENRICH_DESCRIPTION",
+        "ENRICH_CLAIM",
+        "CREATE_PROVISIONAL",
+        "MERGE_LOCAL",
+        "ATTACH_EVIDENCE",
+        "VERIFY_MORE",
+        "HUMAN_REVIEW",
+        "REJECT",
+        "NO_OP"
+      ],
+      "title": "UpdateAction",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Consumed by Module 6. `expected_kg_revision` is what the apply call must send (§12.3).",
+  "properties": {
+    "event_type": {
+      "const": "proposal.accepted",
+      "default": "proposal.accepted",
+      "title": "Event Type",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "1.0",
+      "default": "1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "event_id": {
+      "title": "Event Id",
+      "type": "string"
+    },
+    "proposal_id": {
+      "title": "Proposal Id",
+      "type": "string"
+    },
+    "idempotency_key": {
+      "title": "Idempotency Key",
+      "type": "string"
+    },
+    "action": {
+      "$ref": "#/$defs/UpdateAction"
+    },
+    "status": {
+      "enum": [
+        "ACCEPTED",
+        "APPROVED_BY_HUMAN"
+      ],
+      "title": "Status",
+      "type": "string"
+    },
+    "validation_run_id": {
+      "title": "Validation Run Id",
+      "type": "string"
+    },
+    "review_task_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Review Task Id"
+    },
+    "expected_kg_revision": {
+      "title": "Expected Kg Revision",
+      "type": "integer"
+    },
+    "mesh_snapshot_id": {
+      "title": "Mesh Snapshot Id",
+      "type": "string"
+    },
+    "risk_level": {
+      "$ref": "#/$defs/RiskLevel"
+    }
+  },
+  "required": [
+    "event_id",
+    "proposal_id",
+    "idempotency_key",
+    "action",
+    "status",
+    "validation_run_id",
+    "expected_kg_revision",
+    "mesh_snapshot_id",
+    "risk_level"
+  ],
+  "title": "ProposalAccepted",
+  "type": "object"
+}

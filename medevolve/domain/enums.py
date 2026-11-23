@@ -185,3 +185,104 @@ class ReasonCode(StrEnum):
     UNSUPPORTED_EXTRACTION = "UNSUPPORTED_EXTRACTION"
     PREDICATE_NOT_ALLOWED = "PREDICATE_NOT_ALLOWED"
     ALIGNMENT_MESH_SNAPSHOT_MISMATCH = "ALIGNMENT_MESH_SNAPSHOT_MISMATCH"
+
+
+# ------------------------------------------------------------------ Module 5
+
+
+class ValidationDecision(StrEnum):
+    """Outcome of one validation run (§8.3, §11.5). Ordered by severity in `DECISION_SEVERITY`."""
+
+    ACCEPTED = "ACCEPTED"
+    PENDING_REVIEW = "PENDING_REVIEW"
+    NEEDS_MORE_EVIDENCE = "NEEDS_MORE_EVIDENCE"
+    REJECTED = "REJECTED"
+
+
+# The most severe disposition of any gate wins: a proposal that must be rejected is
+# not sent to reviewers, and one that lacks evidence is not reviewed until it has it.
+DECISION_SEVERITY: dict[ValidationDecision, int] = {
+    ValidationDecision.ACCEPTED: 0,
+    ValidationDecision.PENDING_REVIEW: 1,
+    ValidationDecision.NEEDS_MORE_EVIDENCE: 2,
+    ValidationDecision.REJECTED: 3,
+}
+
+
+class GateId(StrEnum):
+    """Layered checks of §8.2."""
+
+    V0_SCHEMA = "V0_SCHEMA"
+    V1_EVIDENCE_SPAN = "V1_EVIDENCE_SPAN"
+    V2_PROVENANCE = "V2_PROVENANCE"
+    V3_ONTOLOGY = "V3_ONTOLOGY"
+    V4_SEMANTIC = "V4_SEMANTIC"
+    V5_RISK = "V5_RISK"
+    V6_GRAPH_INTEGRITY = "V6_GRAPH_INTEGRITY"
+
+
+class GateStatus(StrEnum):
+    PASS = "PASS"
+    WARN = "WARN"
+    FAIL = "FAIL"
+    SKIPPED = "SKIPPED"
+
+
+class JudgeVerdict(StrEnum):
+    """Support type of the evidence for the proposed content (§8.5) + ABSTAIN/ERROR."""
+
+    SUPPORTS = "SUPPORTS"
+    REFUTES = "REFUTES"
+    INSUFFICIENT = "INSUFFICIENT"
+    # The judge cannot decide (e.g. lexical baseline on a paraphrase): a human must.
+    ABSTAIN = "ABSTAIN"
+    # Model unavailable / output unusable. Never treated as support.
+    ERROR = "ERROR"
+
+
+class TemporalStatus(StrEnum):
+    """Temporal validity of the evidence's document version (§8.1 dimension 5, §15.1)."""
+
+    # The version is the source's current one; the source was not re-checked for this decision.
+    CURRENT_UNCONFIRMED = "CURRENT_UNCONFIRMED"
+    SUPERSEDED = "SUPERSEDED"
+    RETRACTED_BY_SOURCE = "RETRACTED_BY_SOURCE"
+    UNKNOWN = "UNKNOWN"
+
+
+class CorroborationStatus(StrEnum):
+    """Cross-source corroboration (§8.1 dimension 4, §15.2). Never assumed independent (D7)."""
+
+    CORROBORATED = "CORROBORATED"
+    SINGLE_SOURCE = "SINGLE_SOURCE"
+    CONFLICTING = "CONFLICTING"
+    UNKNOWN = "UNKNOWN"
+
+
+class ActorRole(StrEnum):
+    """Roles allowed to move proposals through the state machine (§12.4)."""
+
+    AGENT_WORKER = "agent_worker"
+    VALIDATOR_SERVICE = "validator_service"
+    CLINICAL_REVIEWER = "clinical_reviewer"
+    KG_WRITER = "kg_writer"
+    ADMIN = "admin"
+
+
+class ReviewTaskKind(StrEnum):
+    # Blocks apply until a reviewer decides.
+    PRE_APPLY = "PRE_APPLY"
+    # Random audit of an auto-accepted proposal (§8.5); does not block apply.
+    POST_ACCEPT_AUDIT = "POST_ACCEPT_AUDIT"
+
+
+class ReviewTaskStatus(StrEnum):
+    OPEN = "OPEN"
+    DECIDED = "DECIDED"
+    # A later validation run replaced the basis of this task.
+    SUPERSEDED = "SUPERSEDED"
+
+
+class ReviewDecision(StrEnum):
+    APPROVE = "APPROVE"
+    REJECT = "REJECT"

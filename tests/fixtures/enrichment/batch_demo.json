@@ -80,7 +80,7 @@
             "chunk_id": "chunk_vi_001",
             "start_char": 76,
             "end_char": 124,
-            "text_hash": "1c4b28c8cda1a1c67504ce40c63660f0cd5eddc3a38d9936455ec42caf4bae75",
+            "text_hash": "23338ec23fc27239cfc2a5b4a8c7fe434c3be200d5337881a3979162094e3403",
             "stance": "SUPPORTS"
           },
           {
@@ -274,7 +274,7 @@
             "chunk_id": "chunk_zh_001",
             "start_char": 19,
             "end_char": 30,
-            "text_hash": "eb2cb87b4a18616a348a3855a0c7976465f29ff52acf6734de6f8e9fe3acd501",
+            "text_hash": "14d4eee0a671119254e6be4b88c839143ce06a7f2c42562c2bdcfda574c95aec",
             "stance": "SUPPORTS"
           }
         ],

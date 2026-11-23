@@ -1,4 +1,4 @@
-"""Interfaces Module 4 reads from / writes to.
+"""Interfaces modules 4–5 read from / write to.
 
 Real implementations (Neo4j/PostgreSQL) come later; `persistence/memory.py`
 provides in-memory versions so modules 4–6 can be built and tested before
@@ -9,11 +9,15 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
-from medevolve.domain.enums import Language, Polarity
+from medevolve.domain.enums import Language, Polarity, ProposalStatus
 from medevolve.domain.proposal import UpdateProposal
 from medevolve.domain.refs import Ref
+
+if TYPE_CHECKING:
+    from medevolve.domain.schemas import AlignmentResult, ExtractionResult
+    from medevolve.domain.validation import AuditEntry, ReviewTask, ValidationResult
 
 # --------------------------------------------------------------- KG views
 
@@ -78,6 +82,10 @@ class KGSnapshotReader(Protocol):
 
     def find_local_concepts_by_label(self, label_norm: str, language: Language) -> Sequence[LocalConceptView]: ...
 
+    def entity_exists(self, ref: Ref) -> bool:
+        """Any graph entity (concept, lexical term, description, claim) at this revision. Used by Module 5."""
+        ...
+
 
 # ----------------------------------------------------------- proposal ledger
 
@@ -98,7 +106,129 @@ class ProposalLedger(Protocol):
         ...
 
 
+class ProposalStore(ProposalLedger, Protocol):
+    """Ledger + the status operations Module 5 needs. Status changes are compare-and-set."""
+
+    def get(self, proposal_id: str) -> UpdateProposal | None: ...
+
+    def compare_and_set_status(
+        self, proposal_id: str, expected: ProposalStatus, new: ProposalStatus
+    ) -> UpdateProposal:
+        """Raise `ConcurrentStatusChange` if the stored status is not `expected`."""
+        ...
+
+    def find_by_status(self, status: ProposalStatus) -> list[UpdateProposal]: ...
+
+    def find_by_dedup_key(self, dedup_key: str) -> list[UpdateProposal]: ...
+
+    def find_by_document_version(self, document_version_id: str) -> list[UpdateProposal]: ...
+
+    def find_duplicates_of(self, proposal_id: str) -> list[UpdateProposal]:
+        """NO_OP proposals whose payload.duplicate_of_proposal_id is `proposal_id`."""
+        ...
+
+
 class Outbox(Protocol):
     def enqueue(self, event_type: str, aggregate_id: str, payload: dict) -> bool:
         """Returns False if an event with the same id was already enqueued."""
+        ...
+
+
+# -------------------------------------------------- upstream records (Module 5)
+
+VersionStatus = Literal["CURRENT", "SUPERSEDED", "SOURCE_REMOVED", "RETRACTED"]
+
+
+@dataclass(frozen=True)
+class ChunkView:
+    """Module 1 `DocumentChunk`: evidence offsets are code points into `text` (§11.2)."""
+
+    chunk_id: str
+    document_version_id: str
+    text: str
+    text_hash: str
+
+
+@dataclass(frozen=True)
+class DocumentVersionView:
+    document_version_id: str
+    document_id: str
+    source_id: str
+    language: str
+    status: VersionStatus
+    superseded_by: str | None = None
+
+
+@dataclass(frozen=True)
+class SourceView:
+    source_id: str
+    trust_tier: str
+    approved: bool
+    enabled: bool
+    allow_store: bool
+    license_policy: str | None = None
+    # Sources copying the same origin share a cluster (§15.2). None = independence unknown.
+    source_cluster_id: str | None = None
+
+
+class UpstreamRecords(Protocol):
+    """Read-only access to what modules 1–3 persisted (PostgreSQL in production)."""
+
+    def get_extraction(self, extraction_run_id: str) -> ExtractionResult | None: ...
+
+    def get_alignment(self, alignment_run_id: str) -> AlignmentResult | None: ...
+
+    def get_chunk(self, chunk_id: str) -> ChunkView | None: ...
+
+    def get_document_version(self, document_version_id: str) -> DocumentVersionView | None: ...
+
+    def get_source(self, source_id: str) -> SourceView | None: ...
+
+
+# ----------------------------------------------------- Module 5 repositories
+
+
+class ValidationRepository(Protocol):
+    """`validation_runs` (§10.5). Results are immutable; a revalidation is a new run."""
+
+    def get(self, validation_run_id: str) -> ValidationResult | None: ...
+
+    def get_by_key(self, validation_key: str) -> ValidationResult | None: ...
+
+    def save(self, result: ValidationResult) -> tuple[ValidationResult, bool]: ...
+
+    def latest_for(self, proposal_id: str) -> ValidationResult | None: ...
+
+    def for_proposal(self, proposal_id: str) -> list[ValidationResult]: ...
+
+
+class ReviewRepository(Protocol):
+    """`review_tasks` (§10.5)."""
+
+    def get(self, review_task_id: str) -> ReviewTask | None: ...
+
+    def add(self, task: ReviewTask) -> tuple[ReviewTask, bool]: ...
+
+    def replace(self, task: ReviewTask) -> None: ...
+
+    def for_proposal(self, proposal_id: str) -> list[ReviewTask]: ...
+
+    def open_tasks(self) -> list[ReviewTask]: ...
+
+
+class AuditLog(Protocol):
+    def append(self, entry: AuditEntry) -> bool:
+        """Append-only. Returns False if the same entry id was already recorded."""
+        ...
+
+    def for_proposal(self, proposal_id: str) -> list[AuditEntry]: ...
+
+
+class ProcessedEvents(Protocol):
+    """Consumer-side dedup for at-least-once delivery (§13.2). Mark only after the work is durable."""
+
+    def is_processed(self, consumer: str, event_id: str) -> bool: ...
+
+    def mark_processed(self, consumer: str, event_id: str) -> bool:
+        """True the first time this consumer sees the event."""
         ...
