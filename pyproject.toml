@@ -25,6 +25,7 @@ include = ["medevolve*"]
 "medevolve.ingestion" = ["migrations/*.sql", "prompts/*.txt"]
 "medevolve.extraction" = ["prompts/*.txt", "prompts/*.json", "rules/*.yaml", "ui/*.html"]
 "medevolve.validation" = ["prompts/*.txt"]
+"medevolve.alignment" = ["prompts/*.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

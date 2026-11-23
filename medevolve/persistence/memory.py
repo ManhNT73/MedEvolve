@@ -23,7 +23,7 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from medevolve.domain.enums import (
     DEDUP_BLOCKING_STATUSES,
@@ -51,6 +51,9 @@ from medevolve.domain.refs import Ref, concept_ref_from_uri
 from medevolve.domain.schemas import AlignmentResult, ExtractionResult
 from medevolve.domain.validation import AuditEntry, ReviewTask, ValidationResult
 
+if TYPE_CHECKING:
+    from medevolve.alignment.records import AlignmentRunRecord
+
 
 class InMemoryKGSnapshot:
     def __init__(self, data: dict[str, Any]):
@@ -72,6 +75,7 @@ class InMemoryKGSnapshot:
                 label_norm=normalize_surface(lc["preferred_label"]),
                 language=Language(lc["language"]),
                 status=lc.get("status", "PROVISIONAL"),
+                preferred_label=lc["preferred_label"],
             )
             self._concepts.add(concept_ref_from_uri(view.local_concept_id))
             self._local_by_label[(view.label_norm, view.language)].append(view)
@@ -154,6 +158,14 @@ class InMemoryKGSnapshot:
 
     def entity_exists(self, ref: Ref) -> bool:
         return ref in self._concepts or ref in self._entities
+
+    # ---------------------------------------------- AlignmentKGReader (Module 3)
+
+    def all_lexical_terms(self) -> list[LexicalTermView]:
+        return [t for terms in self._terms.values() for t in terms]
+
+    def all_local_concepts(self) -> list[LocalConceptView]:
+        return [c for concepts in self._local_by_label.values() for c in concepts]
 
 
 class InMemoryProposalLedger:
@@ -419,3 +431,35 @@ class InMemoryProcessedEvents:
             return False
         self._seen.add(key)
         return True
+
+
+class InMemoryAlignmentRepository:
+    """Mirrors `alignment_runs` (§10.5): UNIQUE(alignment_key); records are immutable."""
+
+    def __init__(self) -> None:
+        self._by_key: dict[str, AlignmentRunRecord] = {}
+        self._key_by_id: dict[str, str] = {}
+
+    def __len__(self) -> int:
+        return len(self._by_key)
+
+    def all(self) -> list[AlignmentRunRecord]:
+        return list(self._by_key.values())
+
+    def get(self, alignment_run_id: str) -> AlignmentRunRecord | None:
+        key = self._key_by_id.get(alignment_run_id)
+        return self._by_key.get(key) if key else None
+
+    def get_by_key(self, alignment_key: str) -> AlignmentRunRecord | None:
+        return self._by_key.get(alignment_key)
+
+    def save(self, record: AlignmentRunRecord) -> tuple[AlignmentRunRecord, bool]:
+        existing = self._by_key.get(record.alignment_key)
+        if existing is not None:
+            return existing, False
+        self._by_key[record.alignment_key] = record
+        self._key_by_id[record.result.alignment_run_id] = record.alignment_key
+        return record, True
+
+    def for_extraction(self, extraction_run_id: str) -> list[AlignmentRunRecord]:
+        return [r for r in self._by_key.values() if r.request.extraction_run_id == extraction_run_id]

@@ -15,6 +15,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from medevolve.domain.enums import (
     RESOLVABLE_MAPPING_TYPES,
+    AdjudicationCertainty,
+    AlignmentStatus,
     CandidateRelation,
     ClaimExtractionStatus,
     Language,
@@ -158,10 +160,24 @@ class ExtractionResult(ContractModel):
 
 class AlignmentCandidate(ContractModel):
     target_uri: str = Field(min_length=1)
-    # Retriever score, NOT a probability of correctness (§11.3, §15.1).
+    # Retriever score, NOT a probability of correctness (§11.3, §15.1). Module 3 stores the
+    # reciprocal-rank-fusion score of all retrieval methods here; per-method scores are in
+    # `method_scores`.
     retrieval_score: float | None = None
     semantic_relation: CandidateRelation = CandidateRelation.UNKNOWN
+    # Primary retrieval method (the best-ranked one when several found the candidate).
     method: str = Field(min_length=1)
+    # ---- [ĐỀ XUẤT] Module 3 additions; all optional so older producers stay valid.
+    # Native record type kept from the source vocabulary (§2.1): DESCRIPTOR / SCR / LOCAL_CONCEPT.
+    record_type: str | None = None
+    label: str | None = None
+    # The indexed surface (term, alias or label) that matched best.
+    matched_surface: str | None = None
+    methods: list[str] = Field(default_factory=list)
+    method_scores: dict[str, float] = Field(default_factory=dict)
+    retrieval_rank: int | None = Field(default=None, ge=1)
+    # Adjudicator certainty, stored apart from retrieval_score and never summed with it (§6.3).
+    adjudication_certainty: AdjudicationCertainty | None = None
 
     @model_validator(mode="after")
     def _uri(self) -> AlignmentCandidate:
@@ -187,9 +203,19 @@ class AlignmentResult(ContractModel):
     retrieval_methods: list[str] = Field(default_factory=list)
     model_version: str | None = None
     prompt_version: str | None = None
+    # ---- [ĐỀ XUẤT] Module 3 additions (§6.5); optional so older producers stay valid.
+    extraction_run_id: str | None = None
+    alignment_status: AlignmentStatus = AlignmentStatus.ADJUDICATED
+    # Name/version of the adjudicator that produced the verdict (rule baseline or LLM agent).
+    adjudicator: str | None = None
+    # Stable hash of every input of the decision; alignment_run_id = uuid5(alignment_key).
+    alignment_key: str | None = Field(default=None, pattern=SHA256_PATTERN)
+    reason_codes: list[str] = Field(default_factory=list)
+    uncertainty_notes: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _consistency(self) -> AlignmentResult:
+        _unique([c.target_uri for c in self.candidates], "candidate target_uri")
         if self.mapping_type in RESOLVABLE_MAPPING_TYPES and self.selected_target_uri is None:
             raise ValueError(f"{self.mapping_type} alignment must have selected_target_uri")
         if self.mapping_type is MappingType.NIL and self.selected_target_uri is not None:

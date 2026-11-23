@@ -45,6 +45,25 @@ class CandidateRelation(StrEnum):
     UNKNOWN = "UNKNOWN"
 
 
+class AlignmentStatus(StrEnum):
+    """How the alignment verdict was reached (§6.5 `alignment_status`) [ĐỀ XUẤT]."""
+
+    # The configured adjudicator (rules or LLM agent) produced the verdict.
+    ADJUDICATED = "ADJUDICATED"
+    # The adjudicator could not decide between candidates; verdict is AMBIGUOUS and needs review.
+    ABSTAINED = "ABSTAINED"
+    # The configured adjudicator failed; the deterministic baseline verdict is used and review is required.
+    DEGRADED = "DEGRADED"
+
+
+class AdjudicationCertainty(StrEnum):
+    """Ordinal certainty of the semantic adjudicator for one candidate. NOT a probability (§15.1)."""
+
+    HIGH = "HIGH"
+    MEDIUM = "MEDIUM"
+    LOW = "LOW"
+
+
 class Stance(StrEnum):
     SUPPORTS = "SUPPORTS"
     REFUTES = "REFUTES"

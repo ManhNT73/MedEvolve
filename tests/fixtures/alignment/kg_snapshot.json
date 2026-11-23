@@ -1,0 +1,202 @@
+{
+  "_note": "KG snapshot for the Module 3 demo: projection of tests/fixtures/alignment/mesh_snapshot.json (all terms) + local layer. Placeholder IDs.",
+  "revision": 45,
+  "mesh_snapshot_id": "mesh-2026-snapshot-A",
+  "mesh_records": [
+    {
+      "mesh_uri": "mesh:PLACEHOLDER_ACETAMINOPHEN",
+      "terms": [
+        {
+          "label": "Acetaminophen",
+          "lang": "en"
+        },
+        {
+          "label": "Paracetamol",
+          "lang": "en"
+        },
+        {
+          "label": "APAP",
+          "lang": "en"
+        },
+        {
+          "label": "对乙酰氨基酚",
+          "lang": "zh"
+        }
+      ]
+    },
+    {
+      "mesh_uri": "mesh:PLACEHOLDER_CHILD",
+      "terms": [
+        {
+          "label": "Child",
+          "lang": "en"
+        },
+        {
+          "label": "Children",
+          "lang": "en"
+        }
+      ]
+    },
+    {
+      "mesh_uri": "mesh:PLACEHOLDER_COLD_TEMPERATURE",
+      "terms": [
+        {
+          "label": "Cold Temperature",
+          "lang": "en"
+        },
+        {
+          "label": "Cold",
+          "lang": "en"
+        }
+      ]
+    },
+    {
+      "mesh_uri": "mesh:PLACEHOLDER_COMMON_COLD",
+      "terms": [
+        {
+          "label": "Common Cold",
+          "lang": "en"
+        },
+        {
+          "label": "Cold",
+          "lang": "en"
+        },
+        {
+          "label": "Coryza",
+          "lang": "en"
+        }
+      ]
+    },
+    {
+      "mesh_uri": "mesh:PLACEHOLDER_COVID19",
+      "terms": [
+        {
+          "label": "COVID-19",
+          "lang": "en"
+        },
+        {
+          "label": "COVID 19",
+          "lang": "en"
+        },
+        {
+          "label": "2019 Novel Coronavirus Disease",
+          "lang": "en"
+        },
+        {
+          "label": "新型冠状病毒肺炎",
+          "lang": "zh"
+        }
+      ]
+    },
+    {
+      "mesh_uri": "mesh:PLACEHOLDER_DENGUE",
+      "terms": [
+        {
+          "label": "Dengue",
+          "lang": "en"
+        },
+        {
+          "label": "Dengue Fever",
+          "lang": "en"
+        },
+        {
+          "label": "Break Bone Fever",
+          "lang": "en"
+        },
+        {
+          "label": "登革热",
+          "lang": "zh"
+        },
+        {
+          "label": "Severe Dengue",
+          "lang": "en"
+        },
+        {
+          "label": "Dengue Hemorrhagic Fever",
+          "lang": "en"
+        }
+      ]
+    },
+    {
+      "mesh_uri": "mesh:PLACEHOLDER_DENGUE_VIRUS",
+      "terms": [
+        {
+          "label": "Dengue Virus",
+          "lang": "en"
+        },
+        {
+          "label": "Dengue Viruses",
+          "lang": "en"
+        }
+      ]
+    },
+    {
+      "mesh_uri": "mesh:PLACEHOLDER_FEVER",
+      "terms": [
+        {
+          "label": "Fever",
+          "lang": "en"
+        },
+        {
+          "label": "Pyrexia",
+          "lang": "en"
+        },
+        {
+          "label": "发热",
+          "lang": "zh"
+        },
+        {
+          "label": "Postoperative Fever",
+          "lang": "en"
+        }
+      ]
+    },
+    {
+      "mesh_uri": "mesh:PLACEHOLDER_SCR_COMPOUND",
+      "terms": [
+        {
+          "label": "Fixture Compound X",
+          "lang": "en"
+        },
+        {
+          "label": "FCX",
+          "lang": "en"
+        }
+      ]
+    },
+    {
+      "mesh_uri": "mesh:PLACEHOLDER_VIRUS_DISEASES",
+      "terms": [
+        {
+          "label": "Virus Diseases",
+          "lang": "en"
+        },
+        {
+          "label": "Viral Diseases",
+          "lang": "en"
+        },
+        {
+          "label": "Viral Infections",
+          "lang": "en"
+        }
+      ]
+    }
+  ],
+  "local_concepts": [],
+  "lexical_terms": [
+    {
+      "term_id": "lt_001",
+      "surface": "sốt xuất huyết",
+      "lang": "vi",
+      "term_type": "SYNONYM",
+      "denotes": [
+        "mesh:PLACEHOLDER_DENGUE"
+      ],
+      "evidence_ids": [
+        "ev_old_001"
+      ]
+    }
+  ],
+  "descriptions": [],
+  "claims": []
+}

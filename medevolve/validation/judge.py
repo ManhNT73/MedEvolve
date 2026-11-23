@@ -17,19 +17,24 @@ Two judges share the `SemanticJudge` protocol:
 from __future__ import annotations
 
 import json
-import os
 import re
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
-import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from medevolve.domain.enums import JudgeVerdict, Language
 from medevolve.domain.hashing import sha256_hex, stable_hash
 from medevolve.domain.normalization import normalize_surface
 from medevolve.domain.validation import JudgeRecord
+from medevolve.llm import (  # noqa: F401  (re-exported for existing callers)
+    ChatClient,
+    ChatCompletion,
+    InMemoryResponseCache,
+    OpenRouterChatClient,
+    ResponseCache,
+    strip_json_fence,
+)
 from medevolve.validation.config import JudgeConfig
 
 PROMPT_DIR = Path(__file__).parent / "prompts"
@@ -101,72 +106,9 @@ class LexicalGroundingJudge:
 # ---------------------------------------------------------------------- LLM
 
 
-@dataclass(frozen=True)
-class ChatCompletion:
-    text: str
-    model_version: str | None = None
-
-
-class ChatClient(Protocol):
-    def complete(
-        self, *, model: str, messages: list[dict[str, str]], temperature: float, max_tokens: int
-    ) -> ChatCompletion: ...
-
-
-class OpenRouterChatClient:
-    """Minimal OpenAI-compatible client (same endpoint/env var as the Module 1 controller)."""
-
-    def __init__(
-        self,
-        *,
-        provider: str | None = None,
-        api_key: str | None = None,
-        base_url: str = "https://openrouter.ai/api/v1",
-        timeout_seconds: float = 60,
-        client: httpx.Client | None = None,
-    ):
-        self.provider = provider
-        self.api_key = api_key or os.environ.get("OPENROUTER_API_KEY")
-        if not self.api_key:
-            raise RuntimeError("OPENROUTER_API_KEY is required for the LLM judge")
-        self.client = client or httpx.Client(base_url=base_url, timeout=timeout_seconds, trust_env=False)
-
-    def complete(
-        self, *, model: str, messages: list[dict[str, str]], temperature: float, max_tokens: int
-    ) -> ChatCompletion:
-        body: dict[str, Any] = {
-            "model": model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-            "response_format": {"type": "json_object"},
-        }
-        if self.provider:
-            body["provider"] = {"order": [self.provider], "allow_fallbacks": False, "require_parameters": True}
-        response = self.client.post("/chat/completions", json=body, headers={"Authorization": "Bearer " + self.api_key})
-        response.raise_for_status()
-        data = response.json()
-        return ChatCompletion(text=data["choices"][0]["message"]["content"] or "", model_version=data.get("model"))
-
-
-class JudgeCache(Protocol):
-    def get(self, key: str) -> str | None: ...
-
-    def put(self, key: str, raw_output: str) -> None: ...
-
-
-class InMemoryJudgeCache:
-    def __init__(self) -> None:
-        self._data: dict[str, str] = {}
-
-    def __len__(self) -> int:
-        return len(self._data)
-
-    def get(self, key: str) -> str | None:
-        return self._data.get(key)
-
-    def put(self, key: str, raw_output: str) -> None:
-        self._data[key] = raw_output
+# Kept as aliases: the cache is shared with other LLM callers (medevolve.llm).
+JudgeCache = ResponseCache
+InMemoryJudgeCache = InMemoryResponseCache
 
 
 class _JudgeOutput(BaseModel):
@@ -177,9 +119,6 @@ class _JudgeOutput(BaseModel):
     qualifiers_complete: bool | None = None
     missing_conditions: list[str] = Field(default_factory=list)
     note: str = ""
-
-
-_FENCE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
 
 
 def load_prompt(prompt_version: str) -> str:
@@ -271,7 +210,7 @@ class LLMSemanticJudge:
     @staticmethod
     def _parse(raw: str, request: JudgeRequest) -> tuple[_JudgeOutput | None, str | None]:
         try:
-            out = _JudgeOutput.model_validate(json.loads(_FENCE.sub("", raw)))
+            out = _JudgeOutput.model_validate(json.loads(strip_json_fence(raw)))
         except (ValueError, ValidationError):
             return None, "JUDGE_OUTPUT_INVALID"
         known = {q.evidence_span_id for q in request.evidence}

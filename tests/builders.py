@@ -379,3 +379,130 @@ def judge_reply(verdict: str = "SUPPORTS", cite: str | None = None, **extra: Any
                             "missing_conditions": [], "note": "", **extra})
 
     return reply
+
+
+# ------------------------------------------------------------------ Module 3
+
+ALIGNMENT_FIXTURES = __import__("pathlib").Path(__file__).resolve().parent / "fixtures" / "alignment"
+
+
+def alignment_mesh(mesh_snapshot_id: str | None = None):
+    """The Module 3 fixture MeSH snapshot (placeholder IDs), optionally re-pinned to another id."""
+    import json as _json
+
+    from medevolve.mesh import mesh_snapshot_from_data
+
+    data = _json.loads((ALIGNMENT_FIXTURES / "mesh_snapshot.json").read_text(encoding="utf-8"))
+    if mesh_snapshot_id is not None:
+        data["mesh_snapshot_id"] = mesh_snapshot_id
+    return mesh_snapshot_from_data(data, source_name="mesh_snapshot.json")
+
+
+def alignment_kg(mesh=None, *, revision: int = KG_REVISION, lexical_terms=(), local_concepts=()) -> InMemoryKGSnapshot:
+    """KG snapshot whose MeSH projection is the given snapshot (all terms), plus local layer items."""
+    from medevolve.mesh import kg_mesh_records
+
+    mesh = mesh or alignment_mesh()
+    return InMemoryKGSnapshot(
+        {
+            "revision": revision,
+            "mesh_snapshot_id": mesh.snapshot_id,
+            "mesh_records": kg_mesh_records(mesh),
+            "lexical_terms": list(lexical_terms),
+            "local_concepts": list(local_concepts),
+        }
+    )
+
+
+VI_DENGUE_ALIAS = {"term_id": "lt_sxh", "surface": "sốt xuất huyết", "lang": "vi", "term_type": "SYNONYM",
+                   "denotes": ["mesh:PLACEHOLDER_DENGUE"], "evidence_ids": ["ev_old_001"]}
+
+
+def align_request(surface: str, entity_type: str = "DISEASE_OR_SYNDROME", language: str = "vi", **extra: Any):
+    from medevolve.alignment import AlignmentRequest
+
+    fields: dict[str, Any] = dict(
+        extraction_run_id="ext_align", extraction_schema_version="1.0", document_version_id="dv_align",
+        mention_id=extra.pop("mention_id", "m1"), surface=surface, entity_type=entity_type, language=language,
+    )
+    fields.update(extra)
+    return AlignmentRequest(**fields)
+
+
+class AlignmentHarness:
+    """Module 3 service over in-memory stores; `config`/`kg` can be swapped between runs."""
+
+    def __init__(self, *, mesh=None, kg=None, config=None, **service_kw: Any):
+        from medevolve.persistence.memory import InMemoryAlignmentRepository
+
+        self.mesh = mesh or alignment_mesh()
+        self.kg = kg or alignment_kg(self.mesh)
+        self.config = config
+        self.repository = InMemoryAlignmentRepository()
+        self.outbox = InMemoryOutbox()
+        self.service_kw = service_kw
+
+    def service(self, **kw: Any):
+        from medevolve.alignment import AlignmentService
+
+        return AlignmentService(self.mesh, self.kg, self.repository, self.outbox, config=kw.pop("config", self.config),
+                                **{**self.service_kw, **kw})
+
+    def align(self, surface: str, entity_type: str = "DISEASE_OR_SYNDROME", language: str = "vi", **kw: Any):
+        record, _ = self.service().align_one(align_request(surface, entity_type, language, **kw))
+        return record.result
+
+    def events(self, event_type: str = "alignment.completed") -> list[dict]:
+        return [e["payload"] for e in self.outbox.events if e["event_type"] == event_type]
+
+
+class ScriptedChat:
+    """Stands in for the alignment-agent LLM: returns scripted replies in order (str, dict, callable or Exception)."""
+
+    def __init__(self, *replies: Any, model_version: str = "agent-model-2026-01"):
+        self.replies = list(replies)
+        self.model_version = model_version
+        self.calls: list[list[dict]] = []
+
+    def complete(self, *, model, messages, temperature, max_tokens):
+        import json as _json
+
+        from medevolve.llm import ChatCompletion
+
+        self.calls.append([dict(m) for m in messages])
+        if not self.replies:
+            raise AssertionError("ScriptedChat ran out of replies")
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        if callable(reply):
+            reply = reply(messages)
+        if isinstance(reply, dict):
+            reply = _json.dumps(reply, ensure_ascii=False)
+        return ChatCompletion(text=reply, model_version=self.model_version, usage={"prompt_tokens": 100, "completion_tokens": 20})
+
+
+def agent_config(**agent_overrides: Any):
+    """Alignment policy with the LLM agent adjudicator (scripted client in tests)."""
+    from medevolve.alignment import AlignmentPolicyConfig
+
+    on_failure = agent_overrides.pop("on_failure", "FAIL")
+    data = AlignmentPolicyConfig().model_dump(mode="json")
+    data["adjudication"].update(kind="llm_agent", on_failure=on_failure)
+    data["adjudication"]["agent"].update({"model": "test/agent-model", **agent_overrides})
+    return AlignmentPolicyConfig.model_validate(data)
+
+
+def candidate_id(messages: list[dict], target_label: str) -> str:
+    """The local id (`cN`) the agent was shown for the candidate with this preferred label."""
+    import json as _json
+
+    for message in messages:
+        if message["role"] != "user":
+            continue
+        payload = _json.loads(message["content"])
+        cards = payload.get("candidates") or payload.get("observation", {}).get("new_candidates", [])
+        for card in cards:
+            if card["preferred_label"] == target_label:
+                return card["candidate_id"]
+    raise AssertionError(f"no candidate labelled {target_label!r} was shown")

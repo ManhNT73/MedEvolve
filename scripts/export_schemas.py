@@ -12,6 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from medevolve.domain.events import AlignmentCompleted  # noqa: E402
 from medevolve.domain.proposal import UpdateProposal  # noqa: E402
 from medevolve.domain.schemas import AlignmentResult, ExtractionResult  # noqa: E402
 from medevolve.domain.validation import (  # noqa: E402
@@ -24,6 +25,7 @@ from medevolve.domain.validation import (  # noqa: E402
 MODELS = {
     "extraction": ExtractionResult,
     "alignment": AlignmentResult,
+    "alignment_completed": AlignmentCompleted,
     "update_proposal": UpdateProposal,
     "validation_result": ValidationResult,
     "review_task": ReviewTask,

@@ -16,6 +16,7 @@ from medevolve.domain.proposal import UpdateProposal
 from medevolve.domain.refs import Ref
 
 if TYPE_CHECKING:
+    from medevolve.alignment.records import AlignmentRunRecord
     from medevolve.domain.schemas import AlignmentResult, ExtractionResult
     from medevolve.domain.validation import AuditEntry, ReviewTask, ValidationResult
 
@@ -59,6 +60,7 @@ class LocalConceptView:
     label_norm: str
     language: Language
     status: str
+    preferred_label: str | None = None
 
 
 class KGSnapshotReader(Protocol):
@@ -85,6 +87,28 @@ class KGSnapshotReader(Protocol):
     def entity_exists(self, ref: Ref) -> bool:
         """Any graph entity (concept, lexical term, description, claim) at this revision. Used by Module 5."""
         ...
+
+
+class AlignmentKGReader(KGSnapshotReader, Protocol):
+    """What Module 3 additionally needs: enumerate the accepted local layer to index it once per batch."""
+
+    def all_lexical_terms(self) -> Sequence[LexicalTermView]: ...
+
+    def all_local_concepts(self) -> Sequence[LocalConceptView]: ...
+
+
+class AlignmentRepository(Protocol):
+    """`alignment_runs` + `mapping_candidates` (§10.5). Runs are immutable; UNIQUE(alignment_key)."""
+
+    def get(self, alignment_run_id: str) -> AlignmentRunRecord | None: ...
+
+    def get_by_key(self, alignment_key: str) -> AlignmentRunRecord | None: ...
+
+    def save(self, record: AlignmentRunRecord) -> tuple[AlignmentRunRecord, bool]:
+        """Insert unless the alignment key exists. Returns (stored, created)."""
+        ...
+
+    def for_extraction(self, extraction_run_id: str) -> list[AlignmentRunRecord]: ...
 
 
 # ----------------------------------------------------------- proposal ledger

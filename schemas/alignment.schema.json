@@ -1,5 +1,15 @@
 {
   "$defs": {
+    "AdjudicationCertainty": {
+      "description": "Ordinal certainty of the semantic adjudicator for one candidate. NOT a probability (§15.1).",
+      "enum": [
+        "HIGH",
+        "MEDIUM",
+        "LOW"
+      ],
+      "title": "AdjudicationCertainty",
+      "type": "string"
+    },
     "AlignmentCandidate": {
       "additionalProperties": false,
       "properties": {
@@ -28,6 +38,80 @@
           "minLength": 1,
           "title": "Method",
           "type": "string"
+        },
+        "record_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Record Type"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Label"
+        },
+        "matched_surface": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Matched Surface"
+        },
+        "methods": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Methods",
+          "type": "array"
+        },
+        "method_scores": {
+          "additionalProperties": {
+            "type": "number"
+          },
+          "title": "Method Scores",
+          "type": "object"
+        },
+        "retrieval_rank": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Retrieval Rank"
+        },
+        "adjudication_certainty": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AdjudicationCertainty"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -36,6 +120,16 @@
       ],
       "title": "AlignmentCandidate",
       "type": "object"
+    },
+    "AlignmentStatus": {
+      "description": "How the alignment verdict was reached (§6.5 `alignment_status`) [ĐỀ XUẤT].",
+      "enum": [
+        "ADJUDICATED",
+        "ABSTAINED",
+        "DEGRADED"
+      ],
+      "title": "AlignmentStatus",
+      "type": "string"
     },
     "CandidateRelation": {
       "description": "Per-candidate semantic verdict from the alignment adjudicator.",
@@ -157,6 +251,61 @@
       ],
       "default": null,
       "title": "Prompt Version"
+    },
+    "extraction_run_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Extraction Run Id"
+    },
+    "alignment_status": {
+      "$ref": "#/$defs/AlignmentStatus",
+      "default": "ADJUDICATED"
+    },
+    "adjudicator": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Adjudicator"
+    },
+    "alignment_key": {
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Alignment Key"
+    },
+    "reason_codes": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Reason Codes",
+      "type": "array"
+    },
+    "uncertainty_notes": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Uncertainty Notes",
+      "type": "array"
     }
   },
   "required": [
