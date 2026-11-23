@@ -6,9 +6,11 @@ callers own prompts, output parsing, caching keys and budgets.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Protocol
 
 import httpx
@@ -67,6 +69,53 @@ class OpenRouterChatClient:
         )
 
 
+class AnswerPending(RuntimeError):
+    """The request was written to the exchange; run again once it has been answered."""
+
+
+class ExchangeChatClient:
+    """The model runs outside this process (e.g. a Claude Code sub-agent) and answers through files.
+
+    Each request is written to `<dir>/pending/<key>.json` (model, messages, max_tokens) and raises
+    `AnswerPending`; the responder writes the raw answer to `<dir>/answers/<key>.txt`; the next run
+    reads it. `key` = hash of model + messages + max_tokens, so a re-run asks the same question with the
+    same key. Every answer file counts toward `max_answers` (the request cap); no new request is written
+    once answered + still-pending requests reach it.
+    """
+
+    def __init__(self, directory: str | Path, *, max_answers: int, responder: str) -> None:
+        self.dir, self.max_answers, self.responder = Path(directory), max_answers, responder
+        self.pending_dir, self.answers_dir = self.dir / "pending", self.dir / "answers"
+
+    def answered(self) -> list[str]:
+        return sorted(p.stem for p in self.answers_dir.glob("*.txt")) if self.answers_dir.exists() else []
+
+    def waiting(self) -> list[str]:
+        done = set(self.answered())
+        found = sorted(p.stem for p in self.pending_dir.glob("*.json")) if self.pending_dir.exists() else []
+        return [k for k in found if k not in done]
+
+    def complete(
+        self, *, model: str, messages: list[dict[str, str]], temperature: float, max_tokens: int
+    ) -> ChatCompletion:
+        import hashlib
+
+        request = {"model": model, "max_tokens": max_tokens, "messages": messages}
+        key = hashlib.sha256(json.dumps(request, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:24]
+        answer = self.answers_dir / f"{key}.txt"
+        if answer.exists():
+            return ChatCompletion(text=answer.read_text(encoding="utf-8"), model_version=self.responder)
+        if (self.pending_dir / f"{key}.json").exists():
+            raise AnswerPending(key)
+        if len(self.answered()) + len(self.waiting()) >= self.max_answers:
+            raise RequestCapExceeded(f"request cap reached ({self.max_answers} answers incl. pending)")
+        self.pending_dir.mkdir(parents=True, exist_ok=True)
+        (self.pending_dir / f"{key}.json").write_text(
+            json.dumps({"key": key, "answer_file": f"answers/{key}.txt", **request}, ensure_ascii=False, indent=2),
+            encoding="utf-8")
+        raise AnswerPending(key)
+
+
 class ResponseCache(Protocol):
     def get(self, key: str) -> str | None: ...
 
@@ -85,6 +134,79 @@ class InMemoryResponseCache:
 
     def put(self, key: str, raw_output: str) -> None:
         self._data[key] = raw_output
+
+
+class FileResponseCache(InMemoryResponseCache):
+    """JSON-file cache so live runs can be repeated without paying again for the same calls.
+
+    Keys already include model + prompt hash + input hash (callers build them), so a change of
+    model or prompt never hits a stale entry. Written atomically after every put.
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        super().__init__()
+        self.path = Path(path)
+        if self.path.exists():
+            self._data.update(json.loads(self.path.read_text(encoding="utf-8")))
+
+    def put(self, key: str, raw_output: str) -> None:
+        super().put(key, raw_output)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(json.dumps(self._data, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self.path)
+
+
+class RequestCapExceeded(RuntimeError):
+    pass
+
+
+class CappedChatClient:
+    """Hard cap on model requests across runs: the count lives in a JSON ledger next to the outputs.
+
+    A slot is taken (and written) BEFORE the request is sent, so a crash or timeout never lets a run
+    exceed the cap. Cached answers never reach this client, so they cost nothing.
+    """
+
+    def __init__(self, inner: ChatClient, *, max_requests: int, ledger_path: str | Path) -> None:
+        self.inner, self.max_requests, self.path = inner, max_requests, Path(ledger_path)
+        self.calls: list[dict[str, Any]] = (
+            json.loads(self.path.read_text(encoding="utf-8"))["calls"] if self.path.exists() else []
+        )
+
+    @property
+    def used(self) -> int:
+        return len(self.calls)
+
+    def _save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(json.dumps({"max_requests": self.max_requests, "calls": self.calls}, indent=2), encoding="utf-8")
+        os.replace(tmp, self.path)
+
+    def complete(
+        self, *, model: str, messages: list[dict[str, str]], temperature: float, max_tokens: int
+    ) -> ChatCompletion:
+        if self.used >= self.max_requests:
+            raise RequestCapExceeded(f"request cap reached ({self.used}/{self.max_requests}, ledger {self.path})")
+        entry: dict[str, Any] = {"n": self.used + 1, "model": model, "status": "SENT"}
+        self.calls.append(entry)
+        self._save()
+        try:
+            result = self.inner.complete(model=model, messages=messages, temperature=temperature, max_tokens=max_tokens)
+        except Exception as exc:
+            entry["status"] = f"ERROR:{type(exc).__name__}"
+            response = getattr(exc, "response", None)
+            if response is not None:  # httpx.HTTPStatusError: keep what the endpoint said (never our headers)
+                entry["http_status"] = response.status_code
+                entry["error_body"] = response.text[:1000]
+            else:
+                entry["error"] = str(exc)[:300]
+            self._save()
+            raise
+        entry.update(status="OK", model_version=result.model_version, usage=result.usage)
+        self._save()
+        return result
 
 
 _FENCE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)

@@ -26,7 +26,7 @@ from medevolve.alignment.adjudication import (
     RuleAdjudicator,
     enforce_invariants,
 )
-from medevolve.alignment.config import AlignmentPolicyConfig
+from medevolve.alignment.config import AgentConfig, AlignmentPolicyConfig
 from medevolve.alignment.embedding import Embedder
 from medevolve.alignment.inputs import (
     AlignmentRequest,
@@ -76,11 +76,23 @@ def build_adjudicator(
     if config.adjudication.kind == "rule":
         return RuleAdjudicator(config)
     from medevolve.alignment.agent import LLMAlignmentAgent
+
+    return LLMAlignmentAgent(chat_client or build_chat_client(config.adjudication.agent), config, cache=cache)
+
+
+def build_chat_client(agent: AgentConfig) -> ChatClient:
+    """Client for `adjudication.agent`: an OpenAI-compatible endpoint (OpenRouter by default, or
+    `base_url`, e.g. a local router). The key comes from the env var `api_key_env`."""
+    import os
+
     from medevolve.llm import OpenRouterChatClient
 
-    agent = config.adjudication.agent
-    client = chat_client or OpenRouterChatClient(provider=agent.provider, timeout_seconds=agent.request_timeout_seconds)
-    return LLMAlignmentAgent(client, config, cache=cache)
+    api_key = os.environ.get(agent.api_key_env)
+    if not api_key:
+        raise RuntimeError(f"{agent.api_key_env} is required for LLM calls")
+    endpoint = {"base_url": agent.base_url} if agent.base_url else {}
+    return OpenRouterChatClient(provider=agent.provider, api_key=api_key,
+                                timeout_seconds=agent.request_timeout_seconds, **endpoint)
 
 
 class AlignmentService:

@@ -11,7 +11,7 @@ from medevolve.evaluation.metrics import GoldMention, alignment_accuracy, graph_
 from medevolve.evaluation.variants import Variant, lexical_aligner, validation_config_for
 from medevolve.evolution.config import EvolutionPolicyConfig
 from medevolve.mesh import MeshSnapshot, mesh_snapshot_from_data
-from medevolve.orchestration.cycle import CycleRunner, PrecomputedAligner, PrecomputedExtractor, ReviewPolicy
+from medevolve.orchestration.cycle import Aligner, CycleRunner, PrecomputedAligner, PrecomputedExtractor, ReviewPolicy
 from medevolve.orchestration.stream import RecordStream
 from medevolve.persistence.graph_memory import InMemoryGraphStore
 from medevolve.persistence.memory import InMemoryUpstreamStore
@@ -38,11 +38,14 @@ def run_experiment(
     n_cycles: int | None = None,
     mesh: MeshSnapshot | None = None,
     judge: SemanticJudge | None = None,
+    aligner: Aligner | None = None,
     on_cycle: Any = None,
 ) -> ExperimentRun:
     """Same records, cycles and MeSH release for every variant; only the named component changes.
 
     `review` stands for the reviewers acting between cycles (None: deferred proposals stay pending).
+    `aligner` replaces the stream's precomputed alignments in the FULL/WO_VALIDATION variants (e.g. a
+    `ServiceAligner` running Module 3 live on G_{t-1}); WO_ALIGNMENT always uses lexical matching.
     """
     validation = validation_config_for(variant, validation_config)
     upstream = InMemoryUpstreamStore()
@@ -50,7 +53,7 @@ def run_experiment(
         upstream.add_source(source)
     if variant is Variant.WO_ALIGNMENT:
         aligner = lexical_aligner(mesh or mesh_snapshot_from_data(kg_fixture, source_name="kg-fixture"))
-    else:
+    elif aligner is None:
         aligner = PrecomputedAligner(stream.alignments)
     runner = CycleRunner(
         graph=InMemoryGraphStore.from_kg_fixture(copy.deepcopy(kg_fixture)), upstream=upstream,

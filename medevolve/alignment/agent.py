@@ -149,7 +149,8 @@ class LLMAlignmentAgent:
             "name": self.name,
             "model": a.model,
             "provider": a.provider,
-            "temperature": a.temperature,
+            # Same model name behind another router may be a different model: keep their answers apart.
+            **({"base_url": a.base_url} if a.base_url else {}),            "temperature": a.temperature,
             "max_output_tokens": a.max_output_tokens,
             "prompt_version": a.prompt_version,
             "prompt_hash": self.prompt_hash,

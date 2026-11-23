@@ -96,6 +96,10 @@ class AgentConfig(_Strict):
 
     model: str | None = None
     provider: str | None = None
+    # OpenAI-compatible endpoint (None = OpenRouter) and the env var holding its key; e.g. a local
+    # router at http://localhost:20128/v1. The key itself never goes into config or logs.
+    base_url: str | None = None
+    api_key_env: str = "OPENROUTER_API_KEY"
     temperature: float = Field(default=0, ge=0, le=2)
     max_output_tokens: int = Field(default=900, ge=100)
     prompt_version: str = "alignment-agent-v1"
