@@ -14,6 +14,7 @@ from pydantic import BaseModel
 PROPOSAL_NAMESPACE = uuid.UUID("6f0d7c1e-6a43-4b0e-9a55-3c0f5b6e7a01")
 LOCAL_CONCEPT_NAMESPACE = uuid.UUID("0b9f2d4c-1e7a-4c8b-8d3e-5a6f7b8c9d02")
 EVENT_NAMESPACE = uuid.UUID("a7c3e5f1-2b4d-4e6f-8a9b-0c1d2e3f4a03")
+VALIDATION_NAMESPACE = uuid.UUID("c41e8b27-9d3a-4f5c-b6e2-7a8d9c0b1e04")
 
 LOCAL_CONCEPT_PREFIX = "MEDE:LC:"
 
@@ -49,6 +50,11 @@ def proposal_id_from_key(idempotency_key: str) -> str:
 def local_concept_id_from_key(dedup_key: str) -> str:
     """Deterministic `MEDE:LC:<UUID>` (§9.5) so dependents can reference it before apply."""
     return LOCAL_CONCEPT_PREFIX + str(uuid.uuid5(LOCAL_CONCEPT_NAMESPACE, dedup_key))
+
+
+def validation_id_for(kind: str, *parts: str) -> str:
+    """Deterministic IDs for validation runs, review tasks and audit entries (Module 5)."""
+    return str(uuid.uuid5(VALIDATION_NAMESPACE, kind + ":" + stable_hash(list(parts))))
 
 
 def event_id_for(event_type: str, aggregate_id: str) -> str:

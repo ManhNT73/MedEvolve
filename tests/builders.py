@@ -11,9 +11,20 @@ import hashlib
 from typing import Any
 
 from medevolve.domain.enums import MappingType
+from medevolve.domain.ports import DocumentVersionView, SourceView
 from medevolve.domain.schemas import AlignmentResult, ExtractionResult
 from medevolve.enrichment import EnrichmentPolicyConfig, EnrichmentService
-from medevolve.persistence.memory import InMemoryKGSnapshot, InMemoryOutbox, InMemoryProposalLedger
+from medevolve.persistence.memory import (
+    InMemoryAuditLog,
+    InMemoryKGSnapshot,
+    InMemoryOutbox,
+    InMemoryProcessedEvents,
+    InMemoryProposalLedger,
+    InMemoryReviewRepository,
+    InMemoryUpstreamStore,
+    InMemoryValidationRepository,
+)
+from medevolve.validation import ReviewService, SemanticJudge, ValidationPolicyConfig, ValidationService
 
 MESH_SNAPSHOT = "mesh-test-snapshot"
 KG_REVISION = 45
@@ -58,11 +69,17 @@ class ExtractionBuilder:
         self.descriptions: list[dict] = []
         self.claims: list[dict] = []
         self.spans: list[dict] = []
+        self._texts: list[str] = []
         self._offset = 0
+
+    def chunk_text(self) -> str:
+        """The chunk's normalized text: evidence texts joined by one space (offsets are code points)."""
+        return " ".join(self._texts)
 
     def evidence(self, evidence_id: str, text: str, stance: str = "SUPPORTS") -> str:
         start = self._offset
         self._offset += len(text) + 1
+        self._texts.append(text)
         self.spans.append(
             {
                 "evidence_id": evidence_id,
@@ -75,15 +92,25 @@ class ExtractionBuilder:
         )
         return evidence_id
 
-    def mention(self, mention_id: str, surface: str, entity_type: str = "DISEASE_OR_SYNDROME", **extra: Any) -> str:
-        ev = self.evidence(f"ev_{mention_id}", f"context for {surface}")
+    def mention(
+        self,
+        mention_id: str,
+        surface: str,
+        entity_type: str = "DISEASE_OR_SYNDROME",
+        *,
+        context: str | None = None,
+        **extra: Any,
+    ) -> str:
+        text = context if context is not None else f"context for {surface}"
+        ev = self.evidence(f"ev_{mention_id}", text)
+        start = self.spans[-1]["start_char"] + text.index(surface)
         self.mentions.append(
             {
                 "mention_id": mention_id,
                 "surface": surface,
                 "entity_type": entity_type,
-                "start_char": 0,
-                "end_char": len(surface),
+                "start_char": start,
+                "end_char": start + len(surface),
                 "evidence_id": ev,
                 **extra,
             }
@@ -117,7 +144,8 @@ class ExtractionBuilder:
         **extra: Any,
     ) -> str:
         if evidence_ids is None:
-            evidence_ids = [self.evidence(f"ev_{claim_id}", f"{subject} {predicate} {obj}")]
+            text = extra.pop("evidence_text", None) or f"{subject} {predicate} {obj}"
+            evidence_ids = [self.evidence(f"ev_{claim_id}", text)]
         self.claims.append(
             {
                 "claim_candidate_id": claim_id,
@@ -208,3 +236,146 @@ def one(result, action):
     found = by_action(result, action)
     assert len(found) == 1, f"expected one {action}, got {[p.action for p in result.proposals]}"
     return found[0]
+
+
+# ------------------------------------------------------------------ Module 5
+
+TRUSTED_TIER = "TIER_TEST_TRUSTED"
+SOURCE_ID = "src_test"
+
+
+def auto_accept_config(**overrides: Any) -> ValidationPolicyConfig:
+    """Auto-accept on and the fixture source trusted: isolates the gate under test."""
+    return ValidationPolicyConfig(enable_auto_accept=True, auto_accept_trust_tiers=[TRUSTED_TIER], **overrides)
+
+
+def make_source(**overrides: Any) -> SourceView:
+    fields = dict(
+        source_id=SOURCE_ID,
+        trust_tier=TRUSTED_TIER,
+        approved=True,
+        enabled=True,
+        allow_store=True,
+        license_policy="CC-BY-4.0 (fixture)",
+        source_cluster_id="cluster_test",
+    )
+    fields.update(overrides)
+    return SourceView(**fields)
+
+
+class Pipeline:
+    """Module 4 + Module 5 over shared in-memory stores, standing in for modules 1–3 upstream."""
+
+    def __init__(
+        self,
+        kg: InMemoryKGSnapshot | None = None,
+        *,
+        validation_config: ValidationPolicyConfig | None = None,
+        enrichment_config: EnrichmentPolicyConfig | None = None,
+        judge: SemanticJudge | None = None,
+        source: SourceView | None = None,
+    ):
+        self.kg = kg or kg_snapshot()
+        self.ledger = InMemoryProposalLedger()
+        self.outbox = InMemoryOutbox()
+        self.upstream = InMemoryUpstreamStore()
+        self.validations = InMemoryValidationRepository()
+        self.reviews = InMemoryReviewRepository()
+        self.audit = InMemoryAuditLog()
+        self.processed = InMemoryProcessedEvents()
+        self.validation_config = validation_config or auto_accept_config()
+        self.enrichment_config = enrichment_config
+        self.judge = judge
+        self.upstream.add_source(source or make_source())
+
+    def register(self, builder: ExtractionBuilder, extraction: ExtractionResult, alignments: list[AlignmentResult],
+                 *, source_id: str = SOURCE_ID) -> None:
+        """What modules 1–3 would have persisted for this chunk."""
+        self.upstream.add_extraction(extraction)
+        for a in alignments:
+            self.upstream.add_alignment(a)
+        self.upstream.add_chunk(extraction.chunk_id, extraction.document_version_id, builder.chunk_text())
+        if self.upstream.get_document_version(extraction.document_version_id) is None:
+            self.upstream.add_document_version(
+                DocumentVersionView(
+                    document_version_id=extraction.document_version_id,
+                    document_id=f"doc_{extraction.document_version_id}",
+                    source_id=source_id,
+                    language=extraction.language.value,
+                    status="CURRENT",
+                )
+            )
+
+    def enrich(self, builder: ExtractionBuilder, alignments: list[AlignmentResult], **kw: Any):
+        extraction = builder.build()
+        self.register(builder, extraction, alignments, **kw)
+        service = EnrichmentService(self.kg, self.ledger, self.outbox, config=self.enrichment_config)
+        return service.propose(extraction, alignments)
+
+    def validator(self, kg: InMemoryKGSnapshot | None = None, **kw: Any) -> ValidationService:
+        return ValidationService(
+            kg=kg or self.kg,
+            ledger=self.ledger,
+            upstream=self.upstream,
+            validations=self.validations,
+            reviews=self.reviews,
+            audit=self.audit,
+            outbox=self.outbox,
+            processed=self.processed,
+            config=kw.pop("config", self.validation_config),
+            judge=kw.pop("judge", self.judge),
+            **kw,
+        )
+
+    def reviewer(self) -> ReviewService:
+        return ReviewService(
+            ledger=self.ledger, validations=self.validations, reviews=self.reviews, audit=self.audit, outbox=self.outbox
+        )
+
+    def validate_all(self, **kw: Any):
+        return self.validator(**kw).validate_ready()
+
+    def events(self, event_type: str) -> list[dict]:
+        return [e["payload"] for e in self.outbox.events if e["event_type"] == event_type]
+
+    def status_of(self, proposal_id: str):
+        return self.ledger.get(proposal_id).status
+
+
+def tamper(pipeline: Pipeline, proposal, **updates: Any):
+    """Overwrite a stored proposal WITHOUT contract validation (simulates a corrupted/forged row)."""
+    payload_updates = updates.pop("payload", None)
+    if payload_updates is not None:
+        updates["payload"] = {**proposal.payload, **payload_updates}
+    forged = proposal.model_copy(update=updates)
+    pipeline.ledger._by_idem[proposal.idempotency_key] = forged
+    return forged
+
+
+class FakeChat:
+    """Stands in for the judge LLM. `reply` maps the request messages to the raw model text."""
+
+    def __init__(self, reply, model_version: str = "judge-model-2026-01"):
+        self.reply = reply
+        self.model_version = model_version
+        self.calls: list[list[dict]] = []
+
+    def complete(self, *, model, messages, temperature, max_tokens):
+        from medevolve.validation.judge import ChatCompletion
+
+        self.calls.append(messages)
+        text = self.reply(messages) if callable(self.reply) else self.reply
+        return ChatCompletion(text=text, model_version=self.model_version)
+
+
+def judge_reply(verdict: str = "SUPPORTS", cite: str | None = None, **extra: Any):
+    """A well-formed judge answer citing the first evidence span of the request (or `cite`)."""
+    import json as _json
+
+    def reply(messages):
+        evidence = _json.loads(messages[-1]["content"])["evidence"]
+        ids = [cite or evidence[0]["evidence_span_id"]] if verdict != "INSUFFICIENT" else []
+        return _json.dumps({"verdict": verdict, "evidence_span_ids": ids, "qualifiers_complete": True,
+                            "missing_conditions": [], "note": "", **extra})
+
+    return reply

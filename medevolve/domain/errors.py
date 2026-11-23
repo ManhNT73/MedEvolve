@@ -11,3 +11,11 @@ class StaleSnapshotError(RuntimeError):
 
 class OfficialMeshMutationError(ValueError):
     """A change would modify official NLM MeSH content (forbidden, §9.2 rule 1)."""
+
+
+class ConcurrentStatusChange(RuntimeError):
+    """A proposal's status changed between read and write (compare-and-set failed)."""
+
+
+class ReviewConflict(RuntimeError):
+    """A review task was already decided differently, superseded, or is not the actor's to decide."""

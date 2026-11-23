@@ -22,6 +22,7 @@ include = ["medevolve*"]
 
 [tool.setuptools.package-data]
 "medevolve.ingestion" = ["migrations/*.sql", "prompts/*.txt"]
+"medevolve.validation" = ["prompts/*.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

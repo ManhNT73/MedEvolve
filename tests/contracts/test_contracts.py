@@ -116,9 +116,9 @@ def test_payload_must_match_action():
 
 def test_published_json_schemas_are_up_to_date():
     """Run `python scripts/export_schemas.py` after changing a contract model."""
-    from medevolve.domain.proposal import UpdateProposal as P
+    from scripts.export_schemas import MODELS
 
-    for name, model in [("extraction", ExtractionResult), ("alignment", AlignmentResult), ("update_proposal", P)]:
+    for name, model in MODELS.items():
         path = ROOT / "schemas" / f"{name}.schema.json"
         assert path.exists(), f"missing {path}"
         assert json.loads(path.read_text(encoding="utf-8")) == model.model_json_schema(), f"{path.name} is stale"
