@@ -1,0 +1,30 @@
+schema_version: '1.0'
+state_db: data/state.sqlite
+artifact_root: data/artifacts
+registry: configs/source_registry.yaml
+adapter_dir: configs/source_adapters
+gold_dir: data/gold
+report_dir: data/reports
+llm:
+  model: tencent/hy4-flash
+  provider: tencent/fp8
+  max_cost_usd: 1
+  input_price_per_million: 0.07
+  output_price_per_million: 0.281
+  max_output_tokens: 4000
+  temperature: 0
+  prompt_version: monitoring-acquisition-v3
+  tool_choice_mode: auto
+  send_parallel_tool_calls: false
+  reasoning_enabled: false
+  max_response_repairs: 2
+  request_timeout_seconds: 90
+limits:
+  max_requests: 100
+  max_rendered_pages: 5
+  max_decisions: 20
+  max_tokens: 40000
+  max_repairs: 2
+  no_progress_steps: 3
+  deadline_seconds: 1800
+  max_cost_usd: 1

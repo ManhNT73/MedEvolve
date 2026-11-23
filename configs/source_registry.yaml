@@ -1,0 +1,36 @@
+schema_version: '1.0'
+sources:
+- source_id: youmed_vi
+  name: YouMed
+  base_url: https://youmed.vn/tin-tuc/trieu-chung-benh/
+  language: vi
+  content_types:
+  - disease_entry
+  - symptom_entry
+  - article
+  policy:
+    allowed_hosts:
+    - youmed.vn
+    allowed_paths:
+    - /tin-tuc/benh-bach-hau-nhan-biet-som-va-phong-tranh/
+    - /tin-tuc/tac-ruot-nguyen-nhan-va-dieu-tri/
+    - /tin-tuc/chung-kho-doc-nguyen-nhan-chan-doan-va-can-thiep/
+    - /tin-tuc/hac-lao-co-the-chua-khoi-tan-goc-hay-khong/
+    - /tin-tuc/benh-addison-nguyen-nhan-trieu-chung-va-dieu-tri/
+    discovery_urls:
+    - https://youmed.vn/tin-tuc/trieu-chung-benh/
+    approved: true
+    license_policy: 'USER_OVERRIDE_UNVERIFIED: User explicitly requested proceeding
+      with the pilot without rights confirmation. External use, storage and provider
+      permissions have not been verified.'
+    allow_store: true
+    allow_provider: true
+    enabled: true
+    timeout_seconds: 15.0
+    max_attempts: 1
+    limits:
+      max_requests: 30
+      max_rendered_pages: 2
+      max_cost_usd: 1.0
+    respect_robots: true
+    min_delay_seconds: 2

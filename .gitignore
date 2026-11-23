@@ -6,6 +6,8 @@ __pycache__/
 build/
 dist/
 out/
+data/
+.env
+configs/local.yaml
 CLAUDE.md
 917127943_1473746481558339_4034439069681110766_n.png
-

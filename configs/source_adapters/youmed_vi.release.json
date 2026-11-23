@@ -1,0 +1,90 @@
+{
+  "candidate_hash": "d98aa6d4483d3702db7373c403021d733d0b2f4a768f1fbbdad1af3d2f31e0d6",
+  "fixture_hash": "f80e8d53d0c550f414034a71af5f543ee310fafc8f833fcb0ba35b2115199f0d",
+  "passed": true,
+  "outcomes": [
+    {
+      "checks": {
+        "block_types": true,
+        "critical": true,
+        "gate": true,
+        "metadata": true,
+        "tables": true,
+        "text": true,
+        "title": true
+      },
+      "fixture_id": "sample-01",
+      "passed": true
+    },
+    {
+      "checks": {
+        "block_types": true,
+        "critical": true,
+        "gate": true,
+        "metadata": true,
+        "tables": true,
+        "text": true,
+        "title": true
+      },
+      "fixture_id": "sample-02",
+      "passed": true
+    },
+    {
+      "checks": {
+        "block_types": true,
+        "critical": true,
+        "gate": true,
+        "metadata": true,
+        "tables": true,
+        "text": true,
+        "title": true
+      },
+      "fixture_id": "sample-03",
+      "passed": true
+    },
+    {
+      "checks": {
+        "block_types": true,
+        "critical": true,
+        "gate": true,
+        "metadata": true,
+        "tables": true,
+        "text": true,
+        "title": true
+      },
+      "fixture_id": "sample-04",
+      "passed": true
+    },
+    {
+      "checks": {
+        "block_types": true,
+        "critical": true,
+        "gate": true,
+        "metadata": true,
+        "tables": true,
+        "text": true,
+        "title": true
+      },
+      "fixture_id": "sample-05",
+      "passed": true
+    },
+    {
+      "checks": {
+        "block_types": true,
+        "critical": true,
+        "gate": true,
+        "metadata": true,
+        "tables": true,
+        "text": true,
+        "title": true
+      },
+      "fixture_id": "negative-listing",
+      "passed": true
+    }
+  ],
+  "annotator": "user (confirmed in conversation)",
+  "source_id": "youmed_vi",
+  "template_id": "disease-article",
+  "reviewed_on": "2026-11-23",
+  "scope": "five reviewed articles and one negative listing fixture"
+}
