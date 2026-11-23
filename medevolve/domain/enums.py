@@ -13,6 +13,9 @@ class Language(StrEnum):
     VI = "vi"
     ZH = "zh"
     EN = "en"
+    # Module 2 marks a record "mixed" when its text mixes languages; Module 5 does not accept it
+    # unless configured (supported_languages).
+    MIXED = "mixed"
 
 
 class MappingType(StrEnum):
@@ -65,20 +68,21 @@ class AdjudicationCertainty(StrEnum):
 
 
 class Stance(StrEnum):
+    """Stance of one evidence span towards one record (Module 2 `EvidenceLink.stance`)."""
+
     SUPPORTS = "SUPPORTS"
     REFUTES = "REFUTES"
+    # Context (heading, table header, attribution) that neither supports nor refutes on its own.
+    CONTEXT_ONLY = "CONTEXT_ONLY"
     INSUFFICIENT = "INSUFFICIENT"
 
 
 class Polarity(StrEnum):
+    """Module 2 polarity vocabulary. UNDETERMINED never reaches an export (READY records only)."""
+
     POSITIVE = "POSITIVE"
     NEGATIVE = "NEGATIVE"
-    UNCERTAIN = "UNCERTAIN"
-
-
-class ClaimExtractionStatus(StrEnum):
-    SUPPORTED = "SUPPORTED"
-    UNSUPPORTED_EXTRACTION = "UNSUPPORTED_EXTRACTION"
+    UNDETERMINED = "UNDETERMINED"
 
 
 class RefKind(StrEnum):
@@ -204,6 +208,10 @@ class ReasonCode(StrEnum):
     UNSUPPORTED_EXTRACTION = "UNSUPPORTED_EXTRACTION"
     PREDICATE_NOT_ALLOWED = "PREDICATE_NOT_ALLOWED"
     ALIGNMENT_MESH_SNAPSHOT_MISMATCH = "ALIGNMENT_MESH_SNAPSHOT_MISMATCH"
+    # Module 2 2.0: the source states the relation as a question/hypothesis, not as reported knowledge.
+    ASSERTION_NOT_STORABLE = "ASSERTION_NOT_STORABLE"
+    # Module 2 2.0: the author reports the claim in order to refute it.
+    AUTHOR_REFUTES_CLAIM = "AUTHOR_REFUTES_CLAIM"
 
 
 # ------------------------------------------------------------------ Module 5

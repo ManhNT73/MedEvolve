@@ -41,12 +41,11 @@ class EnrichmentPolicyConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     policy_name: str = "rule-based-baseline"
-    policy_version: str = "enrichment-policy-v1"
+    policy_version: str = "enrichment-policy-v2"
     mapping_type_actions: dict[MappingType, MentionStrategy] = Field(
         default_factory=lambda: dict(DEFAULT_MAPPING_TYPE_ACTIONS)
     )
     default_term_type: str = "SYNONYM"
-    default_description_type: str = "GENERAL"
     # §5.3 MVP relation set — NOT final; must be agreed with domain experts (decision D4).
     allowed_predicates: list[str] = Field(
         default_factory=lambda: [
@@ -63,6 +62,14 @@ class EnrichmentPolicyConfig(BaseModel):
     high_risk_predicates: list[str] = Field(
         default_factory=lambda: ["TREATMENT_CONTEXT", "CONTRAINDICATION", "ADVERSE_EFFECT", "HAS_RISK_FACTOR"]
     )
+    # Module 2 2.0 assertion: how the source states a relation. Only these become KG claims; a
+    # question or hypothesis is not reported knowledge. Placeholder until decision D4.
+    storable_modalities: list[str] = Field(default_factory=lambda: ["ASSERTED", "POSSIBLE"])
+    storable_statement_kinds: list[str] = Field(
+        default_factory=lambda: ["DESCRIPTIVE", "REPORTED_CLAIM", "RECOMMENDATION"]
+    )
+    # Source-reported recommendations are stored with provenance but always reviewed (§8.4, D6).
+    high_risk_statement_kinds: list[str] = Field(default_factory=lambda: ["RECOMMENDATION"])
     honor_alignment_requires_review: bool = True
     enable_local_merge_detection: bool = True
     base_risk: dict[UpdateAction, RiskLevel] = Field(default_factory=lambda: dict(DEFAULT_BASE_RISK))
@@ -79,6 +86,8 @@ class EnrichmentPolicyConfig(BaseModel):
             # An exact match must not spawn a duplicate local concept.
             if strategy is MentionStrategy.CREATE_PROVISIONAL and mapping_type in RESOLVABLE_MAPPING_TYPES:
                 raise ValueError(f"{mapping_type} cannot map to CREATE_PROVISIONAL")
+        if not_storable := set(self.high_risk_statement_kinds) - set(self.storable_statement_kinds):
+            raise ValueError(f"high_risk_statement_kinds not storable: {sorted(not_storable)}")
         if not_allowed := set(self.high_risk_predicates) - set(self.allowed_predicates):
             raise ValueError(f"high_risk_predicates not in allowed_predicates: {sorted(not_allowed)}")
         if missing_risk := set(UpdateAction) - set(self.base_risk):

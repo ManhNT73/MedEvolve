@@ -108,7 +108,6 @@ def request_for_gold(row: GoldAlignment, *, max_context_chars: int = 600):
     context, offset = context_window(row.source_text, start, start + len(row.entity_mention), max_context_chars)
     return AlignmentRequest(
         extraction_run_id=f"gold:{row.instance_id}",
-        extraction_schema_version="1.0",
         document_version_id=f"gold:{row.instance_id}",
         mention_id=row.instance_id,
         surface=row.entity_mention,

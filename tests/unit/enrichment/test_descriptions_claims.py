@@ -3,6 +3,7 @@
 from builders import DENGUE, FEVER, ExtractionBuilder, Harness, alignment, by_action, kg_snapshot, one
 
 from medevolve.domain.enums import ReasonCode, RefKind, ReviewFlag, RiskLevel, UpdateAction
+from medevolve.enrichment import EnrichmentPolicyConfig
 
 
 def test_scenario_a_vi_description_for_existing_mesh_record():
@@ -14,7 +15,7 @@ def test_scenario_a_vi_description_for_existing_mesh_record():
 
     p = one(result, UpdateAction.ENRICH_DESCRIPTION)
     assert p.target_ref.kind is RefKind.MESH_RECORD and p.target_ref.id == DENGUE
-    assert p.payload["language"] == "vi" and p.payload["description_type"] == "GENERAL"
+    assert p.payload["language"] == "vi" and p.payload["description_type"] == "DEFINITION"
     assert p.risk_hint is RiskLevel.MEDIUM
     assert not by_action(result, UpdateAction.CREATE_PROVISIONAL)  # no new disease node
 
@@ -23,7 +24,8 @@ def test_existing_description_same_content_is_no_op_or_attach():
     text = "Mô tả   ví dụ cho fixture."
     kg = kg_snapshot(
         descriptions=[
-            {"description_id": "desc_1", "target": DENGUE, "text": "Mô tả ví dụ cho fixture.", "lang": "vi", "evidence_ids": ["ev_x"]}
+            {"description_id": "desc_1", "target": DENGUE, "text": "Mô tả ví dụ cho fixture.", "lang": "vi",
+             "description_type": "DEFINITION", "evidence_ids": ["ev_x"]}
         ]
     )
     ext = ExtractionBuilder()
@@ -68,10 +70,10 @@ def test_description_of_unresolved_subject_waits_then_targets_provisional_after_
     assert [p.action for p in second.new_proposals] == [UpdateAction.ENRICH_DESCRIPTION]
 
 
-def test_description_without_evidence_is_rejected_not_dropped():
+def test_description_citing_only_context_is_rejected_not_dropped():
     ext = ExtractionBuilder()
     ext.mention("m1", "Sốt xuất huyết Dengue")
-    ext.description("d1", "m1", "Không có bằng chứng.", evidence_ids=[])
+    ext.description("d1", "m1", "Không có bằng chứng.", stance="CONTEXT_ONLY")
     result = Harness().run(ext.build(), [alignment("m1", "EXACT", DENGUE)])
     p = one(result, UpdateAction.REJECT)
     assert ReasonCode.UNSUPPORTED_EXTRACTION in p.decision_trace.reason_codes
@@ -80,7 +82,7 @@ def test_description_without_evidence_is_rejected_not_dropped():
 def _claim_setup(**claim_kwargs):
     ext = ExtractionBuilder(language="zh")
     ext.mention("m1", "登革热")
-    ext.mention("m2", "发热", entity_type="SIGN_OR_SYMPTOM")
+    ext.mention("m2", "发热", entity_type="SYMPTOM_OR_SIGN")
     ext.claim("c1", "m1", claim_kwargs.pop("predicate", "HAS_SYMPTOM"), "m2", **claim_kwargs)
     return ext.build(), [alignment("m1", "EXACT", DENGUE), alignment("m2", "EXACT", FEVER)]
 
@@ -102,20 +104,18 @@ def test_high_risk_predicate_is_flagged_high():
     assert ReviewFlag.HIGH_RISK_CLAIM in p.review_flags
 
 
-def test_claim_without_evidence_is_rejected():
-    extraction, alignments = _claim_setup(evidence_ids=[])
+def test_claim_citing_only_context_is_rejected():
+    """2.0: a claim whose evidence links are all CONTEXT_ONLY has no direct support (§5.4)."""
+    extraction, alignments = _claim_setup(stance="CONTEXT_ONLY")
     p = one(Harness().run(extraction, alignments), UpdateAction.REJECT)
     assert ReasonCode.UNSUPPORTED_EXTRACTION in p.decision_trace.reason_codes
 
 
-def test_claim_marked_unsupported_by_extractor_is_rejected():
-    extraction, alignments = _claim_setup(extraction_status="UNSUPPORTED_EXTRACTION")
-    one(Harness().run(extraction, alignments), UpdateAction.REJECT)
-
-
-def test_claim_with_predicate_outside_mvp_set_is_rejected():
-    extraction, alignments = _claim_setup(predicate="CURES")
-    p = one(Harness().run(extraction, alignments), UpdateAction.REJECT)
+def test_claim_with_predicate_outside_enrichment_set_is_rejected():
+    # Module 2's registry already limits predicates; Module 4 may narrow it further.
+    config = EnrichmentPolicyConfig(allowed_predicates=["HAS_SYMPTOM"], high_risk_predicates=[])
+    extraction, alignments = _claim_setup(predicate="ASSOCIATION")
+    p = one(Harness(config=config).run(extraction, alignments), UpdateAction.REJECT)
     assert ReasonCode.PREDICATE_NOT_ALLOWED in p.decision_trace.reason_codes
 
 
@@ -158,7 +158,7 @@ def test_identical_claim_with_new_evidence_only_attaches_evidence():
 def test_claim_with_unresolved_object_waits_on_its_proposal():
     ext = ExtractionBuilder()
     ext.mention("m1", "Sốt xuất huyết Dengue")
-    ext.mention("m2", "sốt cao", entity_type="SIGN_OR_SYMPTOM")
+    ext.mention("m2", "sốt cao", entity_type="SYMPTOM_OR_SIGN")
     ext.claim("c1", "m1", "HAS_SYMPTOM", "m2")
     result = Harness().run(ext.build(), [alignment("m1", "EXACT", DENGUE), alignment("m2", "NARROWER", FEVER)])
 

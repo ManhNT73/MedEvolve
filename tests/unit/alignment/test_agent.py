@@ -118,7 +118,7 @@ def test_model_may_refuse_an_exact_term_but_that_is_reviewed():
 def test_search_on_final_step_or_garbage_fails_without_result():
     h = harness(ScriptedChat("not json", {"action": "SEARCH", "queries": [{"text": "x"}]}), max_steps=2)
     batch = h.service().align_requests([align_request("Dengue")], extraction_run_id="ext_align",
-                                       document_version_id="dv_align", extraction_schema_version="1.0")
+                                       document_version_id="dv_align")
     assert not batch.results and batch.failures[0].code == "AGENT_OUTPUT_INVALID:SEARCH_ON_FINAL_STEP"
     assert not batch.failures[0].retryable and batch.event is None and h.events() == []
 
@@ -135,7 +135,7 @@ def test_provider_error_is_retryable_and_retry_succeeds():
     chat = ScriptedChat(httpx.ConnectError("down"))
     h = harness(chat)
     req = align_request("Dengue")
-    kw = dict(extraction_run_id="ext_align", document_version_id="dv_align", extraction_schema_version="1.0")
+    kw = dict(extraction_run_id="ext_align", document_version_id="dv_align")
     first = h.service().align_requests([req], **kw)
     assert first.failures[0].retryable and first.failures[0].code.startswith("AGENT_PROVIDER_ERROR")
     assert len(h.repository) == 0 and h.events() == []
@@ -166,7 +166,7 @@ def test_call_budget_is_shared_across_mentions():
     service = AlignmentService(h.mesh, h.kg, h.repository, h.outbox, config=config, adjudicator=agent)
     batch = service.align_requests(
         [align_request("Dengue"), align_request("Fever", "SYMPTOM_OR_SIGN", mention_id="m2")],
-        extraction_run_id="ext_align", document_version_id="dv_align", extraction_schema_version="1.0",
+        extraction_run_id="ext_align", document_version_id="dv_align",
     )
     assert len(batch.results) == 1
     assert batch.failures[0].code == "AGENT_BUDGET_EXHAUSTED" and batch.failures[0].retryable

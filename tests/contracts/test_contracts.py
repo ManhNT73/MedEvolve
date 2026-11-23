@@ -19,25 +19,28 @@ def test_mention_must_reference_existing_evidence():
     ext = ExtractionBuilder()
     ext.mention("m1", "Dengue")
     data = ext.build().model_dump(mode="json")
-    data["mentions"][0]["evidence_id"] = "ev_missing"
-    with pytest.raises(ValidationError, match="unknown evidence"):
+    data["mentions"][0]["evidence_ids"] = ["ev_missing"]
+    with pytest.raises(ValidationError, match="DANGLING_REFERENCE"):
         ExtractionResult.model_validate(data)
 
 
-def test_extraction_rejects_unknown_fields_and_versions():
+def test_extraction_is_module2_schema_2_0_only():
     data = ExtractionBuilder().build().model_dump(mode="json")
     with pytest.raises(ValidationError):
         ExtractionResult.model_validate({**data, "surprise": 1})
     with pytest.raises(ValidationError):
-        ExtractionResult.model_validate({**data, "schema_version": "2.0"})
+        ExtractionResult.model_validate({**data, "schema_version": "1.0"})
+    # The chunk-level 1.0 shape (root chunk_id) is no longer accepted downstream.
+    with pytest.raises(ValidationError):
+        ExtractionResult.model_validate({**data, "chunk_id": "chunk_001"})
 
 
-def test_evidence_hash_must_be_sha256_hex():
+def test_evidence_quote_hash_must_match_the_quote():
     ext = ExtractionBuilder()
     ext.mention("m1", "Dengue")
     data = ext.build().model_dump(mode="json")
-    data["evidence_spans"][0]["text_hash"] = "SHA256_HEX_STRING"
-    with pytest.raises(ValidationError):
+    data["evidence_spans"][0]["quote_hash"] = sha("something else")
+    with pytest.raises(ValidationError, match="EVIDENCE_HASH_OR_LENGTH_MISMATCH"):
         ExtractionResult.model_validate(data)
 
 

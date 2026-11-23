@@ -79,7 +79,7 @@ class ValidationPolicyConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     policy_name: str = "layered-gates-baseline"
-    policy_version: str = "validation-v1"
+    policy_version: str = "validation-v2"
     # Version of the gate code; part of the key like policy_version (§10.5 validation_runs).
     evaluator_version: str = "validation-gates-v1"
 
@@ -116,6 +116,8 @@ class ValidationPolicyConfig(BaseModel):
     high_risk_predicates: list[str] = Field(
         default_factory=lambda: ["TREATMENT_CONTEXT", "CONTRAINDICATION", "ADVERSE_EFFECT", "HAS_RISK_FACTOR"]
     )
+    # Module 2 2.0 statement kinds that always need a human, independent of Module 4's config.
+    high_risk_statement_kinds: list[str] = Field(default_factory=lambda: ["RECOMMENDATION"])
     base_risk: dict[UpdateAction, RiskLevel] = Field(default_factory=lambda: dict(DEFAULT_BASE_RISK))
     flag_risk: dict[str, RiskLevel] = Field(default_factory=lambda: dict(DEFAULT_FLAG_RISK))
     # Module 4 hints that always need a human.

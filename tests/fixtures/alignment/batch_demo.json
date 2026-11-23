@@ -1,200 +1,502 @@
 {
-  "_note": "Stand-in for Module 2 output (shared ExtractionResult 1.0 + chunk text). Fixture text, not verified medical statements.",
+  "_note": "Stand-in for Module 2 output (ExtractionResult 2.0 + normalized document text). Fixture text, not verified medical statements.",
   "items": [
     {
       "extraction": {
-        "schema_version": "1.0",
+        "schema_version": "2.0",
         "extraction_run_id": "ext_align_vi_001",
         "document_version_id": "dv_align_vi_001",
-        "chunk_id": "chunk_align_vi_001",
+        "source_id": "src_test",
         "language": "vi",
+        "input_manifest_hash": "48a2eaf118fbabf20f24951239d32a68f9bdee42a25442f27438a97344921e20",
+        "chunk_manifest_hash": "aaeba6afe35c1e6b49620c454ad938857ff10c7d9a787c9971d5374812fb04ed",
+        "extraction_profile_hash": "1900eab6c028483d7126599ee6f50de0d27907b5c65fa90524580b4b0f9852b0",
+        "offset_unit": "unicode_code_point",
+        "offset_origin": "normalized_document",
+        "extraction_status": "COMPLETED",
+        "epistemic_status": "SOURCE_REPORTED",
+        "validation_status": "NOT_EVALUATED",
+        "source_currentness": "CURRENT",
         "mentions": [
           {
+            "start_char": 0,
+            "end_char": 21,
             "mention_id": "m_vi_001",
             "surface": "Sốt xuất huyết Dengue",
             "entity_type": "DISEASE_OR_SYNDROME",
-            "start_char": 0,
-            "end_char": 21,
-            "evidence_id": "ev_m_vi_001",
-            "term_type": null
+            "language": "vi",
+            "origin_chunk_ids": [
+              "chunk_align_vi_001"
+            ],
+            "evidence_ids": [
+              "ev_m_vi_001"
+            ],
+            "extraction_status": "READY_FOR_ALIGNMENT"
           },
           {
+            "start_char": 99,
+            "end_char": 111,
             "mention_id": "m_vi_002",
             "surface": "virus Dengue",
             "entity_type": "PATHOGEN",
-            "start_char": 99,
-            "end_char": 111,
-            "evidence_id": "ev_m_vi_002",
-            "term_type": null
+            "language": "vi",
+            "origin_chunk_ids": [
+              "chunk_align_vi_001"
+            ],
+            "evidence_ids": [
+              "ev_m_vi_002"
+            ],
+            "extraction_status": "READY_FOR_ALIGNMENT"
           },
           {
+            "start_char": 144,
+            "end_char": 158,
             "mention_id": "m_vi_003",
             "surface": "sốt xuất huyết",
             "entity_type": "DISEASE_OR_SYNDROME",
-            "start_char": 144,
-            "end_char": 158,
-            "evidence_id": "ev_m_vi_003",
-            "term_type": null
+            "language": "vi",
+            "origin_chunk_ids": [
+              "chunk_align_vi_001"
+            ],
+            "evidence_ids": [
+              "ev_m_vi_003"
+            ],
+            "extraction_status": "READY_FOR_ALIGNMENT"
           },
           {
+            "start_char": 187,
+            "end_char": 198,
             "mention_id": "m_vi_004",
             "surface": "paracetamol",
             "entity_type": "DRUG_OR_CHEMICAL",
-            "start_char": 187,
-            "end_char": 198,
-            "evidence_id": "ev_m_vi_004",
-            "term_type": null
+            "language": "vi",
+            "origin_chunk_ids": [
+              "chunk_align_vi_001"
+            ],
+            "evidence_ids": [
+              "ev_m_vi_004"
+            ],
+            "extraction_status": "READY_FOR_ALIGNMENT"
           },
           {
+            "start_char": 259,
+            "end_char": 270,
             "mention_id": "m_vi_005",
             "surface": "sốt siêu vi",
             "entity_type": "DISEASE_OR_SYNDROME",
-            "start_char": 259,
-            "end_char": 270,
-            "evidence_id": "ev_m_vi_005",
-            "term_type": null
+            "language": "vi",
+            "origin_chunk_ids": [
+              "chunk_align_vi_001"
+            ],
+            "evidence_ids": [
+              "ev_m_vi_005"
+            ],
+            "extraction_status": "READY_FOR_ALIGNMENT"
           }
         ],
+        "mention_links": [],
         "descriptions": [],
         "claims": [],
         "evidence_spans": [
           {
-            "evidence_id": "ev_m_vi_001",
-            "chunk_id": "chunk_align_vi_001",
             "start_char": 0,
             "end_char": 75,
-            "text_hash": "7aaf0de25a349f26aa19413fd234a1a372cd9c1ec137b2d5276d47eadf656569",
-            "stance": "SUPPORTS"
+            "evidence_id": "ev_m_vi_001",
+            "document_version_id": "dv_align_vi_001",
+            "quote": "Sốt xuất huyết Dengue là bệnh truyền nhiễm cấp tính do virus Dengue gây ra.",
+            "quote_hash": "7aaf0de25a349f26aa19413fd234a1a372cd9c1ec137b2d5276d47eadf656569",
+            "origin_chunk_ids": [
+              "chunk_align_vi_001"
+            ],
+            "block_ids": [
+              "block_1"
+            ],
+            "raw_locators": [
+              {
+                "artifact_uri": "artifact://sha256/0000000000000000000000000000000000000000000000000000000000000000",
+                "type": "XPATH",
+                "value": "/html/body/p",
+                "parser_version": "html-v1",
+                "mapping_version": "map-v1",
+                "page": null,
+                "bbox": null
+              }
+            ],
+            "grounding_status": "EXACT"
           },
           {
-            "evidence_id": "ev_m_vi_002",
-            "chunk_id": "chunk_align_vi_001",
             "start_char": 76,
             "end_char": 122,
-            "text_hash": "421e157223e9f6db9350f1cf0898e14d362f022c727bc3cfe35382b5d6e8e8d0",
-            "stance": "SUPPORTS"
+            "evidence_id": "ev_m_vi_002",
+            "document_version_id": "dv_align_vi_001",
+            "quote": "Bệnh lây khi muỗi mang virus Dengue đốt người.",
+            "quote_hash": "421e157223e9f6db9350f1cf0898e14d362f022c727bc3cfe35382b5d6e8e8d0",
+            "origin_chunk_ids": [
+              "chunk_align_vi_001"
+            ],
+            "block_ids": [
+              "block_1"
+            ],
+            "raw_locators": [
+              {
+                "artifact_uri": "artifact://sha256/0000000000000000000000000000000000000000000000000000000000000000",
+                "type": "XPATH",
+                "value": "/html/body/p",
+                "parser_version": "html-v1",
+                "mapping_version": "map-v1",
+                "page": null,
+                "bbox": null
+              }
+            ],
+            "grounding_status": "EXACT"
           },
           {
-            "evidence_id": "ev_m_vi_003",
-            "chunk_id": "chunk_align_vi_001",
             "start_char": 123,
             "end_char": 168,
-            "text_hash": "c805822fda3e83528fa14c64d825b910d5ce8cfe4659567d12bfebbd0263a78e",
-            "stance": "SUPPORTS"
+            "evidence_id": "ev_m_vi_003",
+            "document_version_id": "dv_align_vi_001",
+            "quote": "Mùa mưa là thời điểm sốt xuất huyết gia tăng.",
+            "quote_hash": "c805822fda3e83528fa14c64d825b910d5ce8cfe4659567d12bfebbd0263a78e",
+            "origin_chunk_ids": [
+              "chunk_align_vi_001"
+            ],
+            "block_ids": [
+              "block_1"
+            ],
+            "raw_locators": [
+              {
+                "artifact_uri": "artifact://sha256/0000000000000000000000000000000000000000000000000000000000000000",
+                "type": "XPATH",
+                "value": "/html/body/p",
+                "parser_version": "html-v1",
+                "mapping_version": "map-v1",
+                "page": null,
+                "bbox": null
+              }
+            ],
+            "grounding_status": "EXACT"
           },
           {
-            "evidence_id": "ev_m_vi_004",
-            "chunk_id": "chunk_align_vi_001",
             "start_char": 169,
             "end_char": 217,
-            "text_hash": "4781fbfe5f2340b2e5fc7d9515d994ad510d3b2caaa679a0a3eb87feaecac525",
-            "stance": "SUPPORTS"
+            "evidence_id": "ev_m_vi_004",
+            "document_version_id": "dv_align_vi_001",
+            "quote": "Bài viết nhắc đến paracetamol trong phần hạ sốt.",
+            "quote_hash": "4781fbfe5f2340b2e5fc7d9515d994ad510d3b2caaa679a0a3eb87feaecac525",
+            "origin_chunk_ids": [
+              "chunk_align_vi_001"
+            ],
+            "block_ids": [
+              "block_1"
+            ],
+            "raw_locators": [
+              {
+                "artifact_uri": "artifact://sha256/0000000000000000000000000000000000000000000000000000000000000000",
+                "type": "XPATH",
+                "value": "/html/body/p",
+                "parser_version": "html-v1",
+                "mapping_version": "map-v1",
+                "page": null,
+                "bbox": null
+              }
+            ],
+            "grounding_status": "EXACT"
           },
           {
-            "evidence_id": "ev_m_vi_005",
-            "chunk_id": "chunk_align_vi_001",
             "start_char": 218,
             "end_char": 271,
-            "text_hash": "b7bad00091f5e56976c7aa2f1e47b5c97e097f6a8aa20daf048d8162d1cecafb",
-            "stance": "SUPPORTS"
+            "evidence_id": "ev_m_vi_005",
+            "document_version_id": "dv_align_vi_001",
+            "quote": "Nhiều người gọi chung các cơn sốt này là sốt siêu vi.",
+            "quote_hash": "b7bad00091f5e56976c7aa2f1e47b5c97e097f6a8aa20daf048d8162d1cecafb",
+            "origin_chunk_ids": [
+              "chunk_align_vi_001"
+            ],
+            "block_ids": [
+              "block_1"
+            ],
+            "raw_locators": [
+              {
+                "artifact_uri": "artifact://sha256/0000000000000000000000000000000000000000000000000000000000000000",
+                "type": "XPATH",
+                "value": "/html/body/p",
+                "parser_version": "html-v1",
+                "mapping_version": "map-v1",
+                "page": null,
+                "bbox": null
+              }
+            ],
+            "grounding_status": "EXACT"
           }
         ],
+        "coverage": {
+          "required_units": 1,
+          "passed_units": 1,
+          "empty_valid_units": 0,
+          "unresolved_units": 0
+        },
+        "gate_report": {
+          "status": "PASS",
+          "issues": []
+        },
+        "uncertainty_notes": [],
         "model_metadata": {
-          "model_id": "stub",
-          "prompt_version": "extraction-v1",
-          "schema_version": "1.0"
+          "provider": "stub",
+          "model_id": "stub-extractor",
+          "model_revision": "fixture-v1",
+          "prompt_hash": "cf07194ee232eb531e15f690000d19846dea69cf05504782658afcfacb9228a2",
+          "examples_hash": "c590b3c924c35c2f241746522284e4709df490d73a38aaa7d6de4ed1eac2f546",
+          "schema_hash": "df0ad6e43880f09c90ebf95f19110178aba6890df0010ebda7485029e2b543b4",
+          "registry_hash": "872491a30d60d598962de6e7b834ab76b2aa65fbab102c6ebaaae6acdc238822",
+          "parameters": {},
+          "tool_versions": {},
+          "trace_uri": "artifact://sha256/0000000000000000000000000000000000000000000000000000000000000000"
         }
       },
-      "chunk_text": "Sốt xuất huyết Dengue là bệnh truyền nhiễm cấp tính do virus Dengue gây ra. Bệnh lây khi muỗi mang virus Dengue đốt người. Mùa mưa là thời điểm sốt xuất huyết gia tăng. Bài viết nhắc đến paracetamol trong phần hạ sốt. Nhiều người gọi chung các cơn sốt này là sốt siêu vi."
+      "document_text": "Sốt xuất huyết Dengue là bệnh truyền nhiễm cấp tính do virus Dengue gây ra. Bệnh lây khi muỗi mang virus Dengue đốt người. Mùa mưa là thời điểm sốt xuất huyết gia tăng. Bài viết nhắc đến paracetamol trong phần hạ sốt. Nhiều người gọi chung các cơn sốt này là sốt siêu vi."
     },
     {
       "extraction": {
-        "schema_version": "1.0",
+        "schema_version": "2.0",
         "extraction_run_id": "ext_align_zh_001",
         "document_version_id": "dv_align_zh_001",
-        "chunk_id": "chunk_align_zh_001",
+        "source_id": "src_test",
         "language": "zh",
+        "input_manifest_hash": "48a2eaf118fbabf20f24951239d32a68f9bdee42a25442f27438a97344921e20",
+        "chunk_manifest_hash": "aaeba6afe35c1e6b49620c454ad938857ff10c7d9a787c9971d5374812fb04ed",
+        "extraction_profile_hash": "1900eab6c028483d7126599ee6f50de0d27907b5c65fa90524580b4b0f9852b0",
+        "offset_unit": "unicode_code_point",
+        "offset_origin": "normalized_document",
+        "extraction_status": "COMPLETED",
+        "epistemic_status": "SOURCE_REPORTED",
+        "validation_status": "NOT_EVALUATED",
+        "source_currentness": "CURRENT",
         "mentions": [
           {
+            "start_char": 0,
+            "end_char": 3,
             "mention_id": "m_zh_001",
             "surface": "登革热",
             "entity_type": "DISEASE_OR_SYNDROME",
-            "start_char": 0,
-            "end_char": 3,
-            "evidence_id": "ev_m_zh_001",
-            "term_type": null
+            "language": "zh",
+            "origin_chunk_ids": [
+              "chunk_align_zh_001"
+            ],
+            "evidence_ids": [
+              "ev_m_zh_001"
+            ],
+            "extraction_status": "READY_FOR_ALIGNMENT"
           },
           {
+            "start_char": 27,
+            "end_char": 29,
             "mention_id": "m_zh_002",
             "surface": "发热",
             "entity_type": "SYMPTOM_OR_SIGN",
-            "start_char": 27,
-            "end_char": 29,
-            "evidence_id": "ev_m_zh_002",
-            "term_type": null
+            "language": "zh",
+            "origin_chunk_ids": [
+              "chunk_align_zh_001"
+            ],
+            "evidence_ids": [
+              "ev_m_zh_002"
+            ],
+            "extraction_status": "READY_FOR_ALIGNMENT"
           },
           {
+            "start_char": 43,
+            "end_char": 48,
             "mention_id": "m_zh_003",
             "surface": "病毒性发热",
             "entity_type": "SYMPTOM_OR_SIGN",
-            "start_char": 43,
-            "end_char": 48,
-            "evidence_id": "ev_m_zh_003",
-            "term_type": null
+            "language": "zh",
+            "origin_chunk_ids": [
+              "chunk_align_zh_001"
+            ],
+            "evidence_ids": [
+              "ev_m_zh_003"
+            ],
+            "extraction_status": "READY_FOR_ALIGNMENT"
           },
           {
+            "start_char": 50,
+            "end_char": 52,
             "mention_id": "m_zh_004",
             "surface": "头痛",
             "entity_type": "SYMPTOM_OR_SIGN",
-            "start_char": 50,
-            "end_char": 52,
-            "evidence_id": "ev_m_zh_004",
-            "term_type": null
+            "language": "zh",
+            "origin_chunk_ids": [
+              "chunk_align_zh_001"
+            ],
+            "evidence_ids": [
+              "ev_m_zh_004"
+            ],
+            "extraction_status": "READY_FOR_ALIGNMENT"
           }
         ],
+        "mention_links": [],
         "descriptions": [],
-        "claims": [],
+        "claims": [
+          {
+            "claim_candidate_id": "c_zh_001",
+            "subject_mention_id": "m_zh_001",
+            "predicate": "HAS_SYMPTOM",
+            "object_mention_id": "m_zh_002",
+            "relation_surface": null,
+            "polarity": "POSITIVE",
+            "modality": "ASSERTED",
+            "statement_kind": "DESCRIPTIVE",
+            "qualifiers": [],
+            "evidence_links": [
+              {
+                "evidence_id": "ev_m_zh_002",
+                "field_path": "predicate",
+                "role": "RELATION_CUE",
+                "stance": "SUPPORTS"
+              }
+            ],
+            "source_context": {
+              "document_version_id": "dv_align_zh_001",
+              "source_id": "src_test",
+              "published_at": null,
+              "updated_at_source": null,
+              "attribution": "DOCUMENT_AUTHOR",
+              "author_stance": "ASSERTS",
+              "citation_refs": []
+            },
+            "extraction_status": "READY_FOR_ALIGNMENT"
+          }
+        ],
         "evidence_spans": [
           {
-            "evidence_id": "ev_m_zh_001",
-            "chunk_id": "chunk_align_zh_001",
             "start_char": 0,
             "end_char": 20,
-            "text_hash": "9952d2ff6f183030b2bb2d49ee64af1c4a32bc62aaf5714d25a481f02dd4b850",
-            "stance": "SUPPORTS"
+            "evidence_id": "ev_m_zh_001",
+            "document_version_id": "dv_align_zh_001",
+            "quote": "登革热是一种由登革病毒引起的急性传染病。",
+            "quote_hash": "9952d2ff6f183030b2bb2d49ee64af1c4a32bc62aaf5714d25a481f02dd4b850",
+            "origin_chunk_ids": [
+              "chunk_align_zh_001"
+            ],
+            "block_ids": [
+              "block_1"
+            ],
+            "raw_locators": [
+              {
+                "artifact_uri": "artifact://sha256/0000000000000000000000000000000000000000000000000000000000000000",
+                "type": "XPATH",
+                "value": "/html/body/p",
+                "parser_version": "html-v1",
+                "mapping_version": "map-v1",
+                "page": null,
+                "bbox": null
+              }
+            ],
+            "grounding_status": "EXACT"
           },
           {
-            "evidence_id": "ev_m_zh_002",
-            "chunk_id": "chunk_align_zh_001",
             "start_char": 21,
             "end_char": 33,
-            "text_hash": "104c87f026953dba4669dc9495052642b5ada42c9adcbc179ed140795c5b9619",
-            "stance": "SUPPORTS"
+            "evidence_id": "ev_m_zh_002",
+            "document_version_id": "dv_align_zh_001",
+            "quote": "常见表现包括发热和头痛。",
+            "quote_hash": "104c87f026953dba4669dc9495052642b5ada42c9adcbc179ed140795c5b9619",
+            "origin_chunk_ids": [
+              "chunk_align_zh_001"
+            ],
+            "block_ids": [
+              "block_1"
+            ],
+            "raw_locators": [
+              {
+                "artifact_uri": "artifact://sha256/0000000000000000000000000000000000000000000000000000000000000000",
+                "type": "XPATH",
+                "value": "/html/body/p",
+                "parser_version": "html-v1",
+                "mapping_version": "map-v1",
+                "page": null,
+                "bbox": null
+              }
+            ],
+            "grounding_status": "EXACT"
           },
           {
-            "evidence_id": "ev_m_zh_003",
-            "chunk_id": "chunk_align_zh_001",
             "start_char": 34,
             "end_char": 49,
-            "text_hash": "f3b4d49d11147f648c9b9ce12c9f1a7b656770e77e4062312d2a93f942f9bba7",
-            "stance": "SUPPORTS"
+            "evidence_id": "ev_m_zh_003",
+            "document_version_id": "dv_align_zh_001",
+            "quote": "有人把这类情况称为病毒性发热。",
+            "quote_hash": "f3b4d49d11147f648c9b9ce12c9f1a7b656770e77e4062312d2a93f942f9bba7",
+            "origin_chunk_ids": [
+              "chunk_align_zh_001"
+            ],
+            "block_ids": [
+              "block_1"
+            ],
+            "raw_locators": [
+              {
+                "artifact_uri": "artifact://sha256/0000000000000000000000000000000000000000000000000000000000000000",
+                "type": "XPATH",
+                "value": "/html/body/p",
+                "parser_version": "html-v1",
+                "mapping_version": "map-v1",
+                "page": null,
+                "bbox": null
+              }
+            ],
+            "grounding_status": "EXACT"
           },
           {
-            "evidence_id": "ev_m_zh_004",
-            "chunk_id": "chunk_align_zh_001",
             "start_char": 50,
             "end_char": 57,
-            "text_hash": "73114a4da78237fe6b561315259e9e7820fcec8816167be2a937043a45cf2f86",
-            "stance": "SUPPORTS"
+            "evidence_id": "ev_m_zh_004",
+            "document_version_id": "dv_align_zh_001",
+            "quote": "头痛也较常见。",
+            "quote_hash": "73114a4da78237fe6b561315259e9e7820fcec8816167be2a937043a45cf2f86",
+            "origin_chunk_ids": [
+              "chunk_align_zh_001"
+            ],
+            "block_ids": [
+              "block_1"
+            ],
+            "raw_locators": [
+              {
+                "artifact_uri": "artifact://sha256/0000000000000000000000000000000000000000000000000000000000000000",
+                "type": "XPATH",
+                "value": "/html/body/p",
+                "parser_version": "html-v1",
+                "mapping_version": "map-v1",
+                "page": null,
+                "bbox": null
+              }
+            ],
+            "grounding_status": "EXACT"
           }
         ],
+        "coverage": {
+          "required_units": 1,
+          "passed_units": 1,
+          "empty_valid_units": 0,
+          "unresolved_units": 0
+        },
+        "gate_report": {
+          "status": "PASS",
+          "issues": []
+        },
+        "uncertainty_notes": [],
         "model_metadata": {
-          "model_id": "stub",
-          "prompt_version": "extraction-v1",
-          "schema_version": "1.0"
+          "provider": "stub",
+          "model_id": "stub-extractor",
+          "model_revision": "fixture-v1",
+          "prompt_hash": "cf07194ee232eb531e15f690000d19846dea69cf05504782658afcfacb9228a2",
+          "examples_hash": "c590b3c924c35c2f241746522284e4709df490d73a38aaa7d6de4ed1eac2f546",
+          "schema_hash": "df0ad6e43880f09c90ebf95f19110178aba6890df0010ebda7485029e2b543b4",
+          "registry_hash": "872491a30d60d598962de6e7b834ab76b2aa65fbab102c6ebaaae6acdc238822",
+          "parameters": {},
+          "tool_versions": {},
+          "trace_uri": "artifact://sha256/0000000000000000000000000000000000000000000000000000000000000000"
         }
       },
-      "chunk_text": "登革热是一种由登革病毒引起的急性传染病。 常见表现包括发热和头痛。 有人把这类情况称为病毒性发热。 头痛也较常见。"
+      "document_text": "登革热是一种由登革病毒引起的急性传染病。 常见表现包括发热和头痛。 有人把这类情况称为病毒性发热。 头痛也较常见。"
     }
   ]
 }

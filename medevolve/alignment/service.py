@@ -30,7 +30,6 @@ from medevolve.alignment.config import AlignmentPolicyConfig
 from medevolve.alignment.embedding import Embedder
 from medevolve.alignment.inputs import (
     AlignmentRequest,
-    requests_from_chunk_extraction,
     requests_from_document_extraction,
 )
 from medevolve.alignment.records import AgentStep, AlignmentRunRecord, RetrievalLog
@@ -45,7 +44,6 @@ from medevolve.llm import ChatClient, ResponseCache
 from medevolve.mesh.snapshot import MeshSnapshot
 
 if TYPE_CHECKING:
-    from medevolve.domain.schemas import ExtractionResult as ChunkExtraction
     from medevolve.extraction.models import ExtractionResult as DocumentExtraction
 
 
@@ -128,25 +126,13 @@ class AlignmentService:
             document_version_id=result.document_version_id, extraction_schema_version="2.0",
         )
 
-    def align_chunk_extraction(
-        self, extraction: ChunkExtraction, *, chunk_text: str | None = None
-    ) -> AlignmentBatchResult:
-        """Shared `ExtractionResult` 1.0 (chunk-level; what Module 4 consumes)."""
-        requests = requests_from_chunk_extraction(
-            extraction, chunk_text=chunk_text, max_context_chars=self.config.adjudication.agent.max_context_chars
-        )
-        return self.align_requests(
-            requests, extraction_run_id=extraction.extraction_run_id,
-            document_version_id=extraction.document_version_id, extraction_schema_version="1.0",
-        )
-
     def align_requests(
         self,
         requests: list[AlignmentRequest],
         *,
         extraction_run_id: str,
         document_version_id: str,
-        extraction_schema_version: str,
+        extraction_schema_version: str = "2.0",
     ) -> AlignmentBatchResult:
         batch = AlignmentBatchResult(extraction_run_id, document_version_id)
         for request in requests:

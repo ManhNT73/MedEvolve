@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from typing import Any
 
 from medevolve.domain.hashing import sha256_hex, stable_hash
 
@@ -32,17 +33,27 @@ def description_content_hash(text: str) -> str:
     return sha256_hex(normalize_text(text))
 
 
-def normalize_qualifiers(qualifiers: dict[str, str]) -> dict[str, str]:
-    """Drop empty qualifiers, normalize keys and values for comparison."""
-    out: dict[str, str] = {}
-    for key, value in qualifiers.items():
-        if value is None:
-            continue
-        norm_value = normalize_surface(str(value))
-        if norm_value:
-            out[normalize_surface(key)] = norm_value
-    return dict(sorted(out.items()))
+def normalize_qualifiers(qualifiers: Any) -> list[list[str]]:
+    """Comparable form of a claim's conditions (§7.4): sorted [type, applies_to, value] triples.
+
+    Accepts Module 2 2.0 qualifiers (objects/dicts with type, applies_to, value_text) or the
+    legacy `{type: value}` mapping of KG fixtures (applies_to = CLAIM). Order and duplicates of
+    identical triples do not matter; empty values are dropped.
+    """
+    items: list[tuple[str, str, str]] = []
+    if isinstance(qualifiers, dict):
+        items = [(str(k), "CLAIM", str(v)) for k, v in qualifiers.items() if v is not None]
+    else:
+        for q in qualifiers or []:
+            q = q if isinstance(q, dict) else q.model_dump()
+            items.append((str(q["type"]), str(q.get("applies_to") or "CLAIM"), str(q.get("value_text") or "")))
+    out = {
+        (normalize_surface(t), a.upper(), normalize_surface(v))
+        for t, a, v in items
+        if normalize_surface(v)
+    }
+    return [list(x) for x in sorted(out)]
 
 
-def qualifiers_hash(qualifiers: dict[str, str]) -> str:
+def qualifiers_hash(qualifiers: Any) -> str:
     return stable_hash(normalize_qualifiers(qualifiers))

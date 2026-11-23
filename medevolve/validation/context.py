@@ -14,7 +14,7 @@ from typing import Any
 from medevolve.domain.enums import ProposalStatus, RefKind
 from medevolve.domain.hashing import sha256_hex
 from medevolve.domain.ports import (
-    ChunkView,
+    DocumentTextView,
     DocumentVersionView,
     ProposalStore,
     SourceView,
@@ -35,19 +35,19 @@ from medevolve.domain.schemas import (
 class ResolvedEvidence:
     evidence_id: str
     span: EvidenceSpan | None
-    chunk: ChunkView | None
-    # chunk.text[start:end] in code points, never re-normalized (handoff contract); None if out of range.
+    # Normalized text of the span's document version (Module 2 2.0 offsets are document-absolute).
+    document: DocumentTextView | None
+    # document.text[start:end] in code points, never re-normalized (handoff contract); None if out of range.
     quote: str | None
 
     @property
     def fingerprint(self) -> dict[str, Any]:
         return {
             "id": self.evidence_id,
-            "span": [self.span.chunk_id, self.span.start_char, self.span.end_char, self.span.text_hash]
+            "span": [self.span.document_version_id, self.span.start_char, self.span.end_char, self.span.quote_hash]
             if self.span
             else None,
-            "chunk_hash": self.chunk.text_hash if self.chunk else None,
-            "chunk_version": self.chunk.document_version_id if self.chunk else None,
+            "document_text_hash": self.document.text_hash if self.document else None,
             "quote_hash": sha256_hex(self.quote) if self.quote is not None else None,
         }
 
@@ -131,11 +131,11 @@ def gather_inputs(proposal: UpdateProposal, upstream: UpstreamRecords, ledger: P
     evidence: dict[str, ResolvedEvidence] = {}
     for evidence_id in proposal.evidence_ids:
         span = spans.get(evidence_id)
-        chunk = upstream.get_chunk(span.chunk_id) if span else None
+        document = upstream.get_document_text(span.document_version_id) if span else None
         quote = None
-        if span and chunk and span.end_char <= len(chunk.text):
-            quote = chunk.text[span.start_char : span.end_char]
-        evidence[evidence_id] = ResolvedEvidence(evidence_id, span, chunk, quote)
+        if span and document and span.end_char <= len(document.text):
+            quote = document.text[span.start_char : span.end_char]
+        evidence[evidence_id] = ResolvedEvidence(evidence_id, span, document, quote)
 
     related: list[RelatedProposal] = []
     if proposal.dedup_key:
@@ -149,7 +149,7 @@ def gather_inputs(proposal: UpdateProposal, upstream: UpstreamRecords, ledger: P
         for p in ledger.find_duplicates_of(proposal.proposal_id)
     ]
 
-    version_ids = {proposal.document_version_id, *(e.chunk.document_version_id for e in evidence.values() if e.chunk)}
+    version_ids = {proposal.document_version_id, *(e.span.document_version_id for e in evidence.values() if e.span)}
     version_ids |= {r.document_version_id for r in related}
     versions = {v: upstream.get_document_version(v) for v in sorted(version_ids)}
     source_ids = {v.source_id for v in versions.values() if v}

@@ -37,9 +37,9 @@ from medevolve.domain.errors import ConcurrentStatusChange
 from medevolve.domain.hashing import event_id_for, sha256_hex
 from medevolve.domain.normalization import description_content_hash, normalize_surface, qualifiers_hash
 from medevolve.domain.ports import (
-    ChunkView,
     ClaimView,
     DescriptionView,
+    DocumentTextView,
     DocumentVersionView,
     LexicalTermView,
     LocalConceptView,
@@ -123,6 +123,7 @@ class InMemoryKGSnapshot:
                 polarity=Polarity(c.get("polarity", "POSITIVE")),
                 qualifiers_hash=qualifiers_hash(c.get("qualifiers", {})),
                 evidence_ids=frozenset(c.get("evidence_ids", [])),
+                modality=c.get("modality", "ASSERTED"),
             )
             self._claims[(view.subject_ref, view.predicate, view.object_ref)].append(view)
 
@@ -260,7 +261,7 @@ class InMemoryOutbox:
 
 
 class InMemoryUpstreamStore:
-    """What modules 1–3 persisted: extractions, alignments, chunks, document versions, sources.
+    """What modules 1–3 persisted: extractions, alignments, document texts, versions, sources.
 
     Fixture format (JSON):
 
@@ -269,14 +270,15 @@ class InMemoryUpstreamStore:
                    "allow_store": true, "license_policy": "...", "source_cluster_id": null}],
       "document_versions": [{"document_version_id": "dv_1", "document_id": "d1", "source_id": "s1",
                              "language": "vi", "status": "CURRENT"}],
-      "chunks": [{"chunk_id": "c1", "document_version_id": "dv_1", "text": "..."}]
+      "document_texts": [{"document_version_id": "dv_1", "text": "<normalized document text>"}],
+      "extractions": [<ExtractionResult 2.0>], "alignments": [<AlignmentResult>]
     }
     """
 
     def __init__(self) -> None:
         self._extractions: dict[str, ExtractionResult] = {}
         self._alignments: dict[str, AlignmentResult] = {}
-        self._chunks: dict[str, ChunkView] = {}
+        self._texts: dict[str, DocumentTextView] = {}
         self._versions: dict[str, DocumentVersionView] = {}
         self._sources: dict[str, SourceView] = {}
 
@@ -291,8 +293,12 @@ class InMemoryUpstreamStore:
             self.add_source(SourceView(**src))
         for dv in data.get("document_versions", []):
             self.add_document_version(DocumentVersionView(**dv))
-        for chunk in data.get("chunks", []):
-            self.add_chunk(chunk["chunk_id"], chunk["document_version_id"], chunk["text"])
+        for doc in data.get("document_texts", []):
+            self.add_document_text(doc["document_version_id"], doc["text"])
+        for extraction in data.get("extractions", []):
+            self.add_extraction(ExtractionResult.model_validate(extraction))
+        for alignment in data.get("alignments", []):
+            self.add_alignment(AlignmentResult.model_validate(alignment))
 
     def add_extraction(self, extraction: ExtractionResult) -> None:
         self._extractions[extraction.extraction_run_id] = extraction
@@ -300,8 +306,8 @@ class InMemoryUpstreamStore:
     def add_alignment(self, alignment: AlignmentResult) -> None:
         self._alignments[alignment.alignment_run_id] = alignment
 
-    def add_chunk(self, chunk_id: str, document_version_id: str, text: str, text_hash: str | None = None) -> None:
-        self._chunks[chunk_id] = ChunkView(chunk_id, document_version_id, text, text_hash or sha256_hex(text))
+    def add_document_text(self, document_version_id: str, text: str, text_hash: str | None = None) -> None:
+        self._texts[document_version_id] = DocumentTextView(document_version_id, text, text_hash or sha256_hex(text))
 
     def add_document_version(self, view: DocumentVersionView) -> None:
         self._versions[view.document_version_id] = view
@@ -324,8 +330,8 @@ class InMemoryUpstreamStore:
     def get_alignment(self, alignment_run_id: str) -> AlignmentResult | None:
         return self._alignments.get(alignment_run_id)
 
-    def get_chunk(self, chunk_id: str) -> ChunkView | None:
-        return self._chunks.get(chunk_id)
+    def get_document_text(self, document_version_id: str) -> DocumentTextView | None:
+        return self._texts.get(document_version_id)
 
     def get_document_version(self, document_version_id: str) -> DocumentVersionView | None:
         return self._versions.get(document_version_id)

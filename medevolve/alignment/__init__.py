@@ -12,7 +12,6 @@ from medevolve.alignment.config import AlignmentPolicyConfig, load_alignment_con
 from medevolve.alignment.embedding import Embedder, OpenAICompatibleEmbedder
 from medevolve.alignment.inputs import (
     AlignmentRequest,
-    requests_from_chunk_extraction,
     requests_from_document_extraction,
 )
 from medevolve.alignment.records import AgentStep, AlignmentRunRecord
@@ -46,6 +45,5 @@ __all__ = [
     "build_adjudicator",
     "enforce_invariants",
     "load_alignment_config",
-    "requests_from_chunk_extraction",
     "requests_from_document_extraction",
 ]

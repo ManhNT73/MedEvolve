@@ -3,7 +3,7 @@
 # anything here changes: it is part of every decision/idempotency key.
 enrichment:
   policy_name: rule-based-baseline
-  policy_version: enrichment-policy-v1
+  policy_version: enrichment-policy-v2
 
   # Mention strategy per alignment mapping_type (§6.3).
   # Invariants enforced on load: only EXACT/SYNONYM may LINK; EXACT/SYNONYM never CREATE_PROVISIONAL.
@@ -17,8 +17,9 @@ enrichment:
     AMBIGUOUS: HUMAN_REVIEW
     COMPOSITE: HUMAN_REVIEW
 
+  # Term type of a new lexical term; Module 2 ABBREVIATION_OF links give ABBREVIATION instead.
   default_term_type: SYNONYM
-  default_description_type: GENERAL
+  # Description type comes from Module 2 2.0 (DEFINITION / CHARACTERIZATION).
 
   # §5.3 MVP relation set — placeholder until decision D4 is agreed with experts.
   allowed_predicates:
@@ -36,6 +37,13 @@ enrichment:
     - CONTRAINDICATION
     - ADVERSE_EFFECT
     - HAS_RISK_FACTOR
+
+  # Module 2 2.0 assertion (modality / statement kind). Only these become KG claims; questions and
+  # hypotheses are rejected as ASSERTION_NOT_STORABLE. Placeholder until decision D4.
+  storable_modalities: [ASSERTED, POSSIBLE]
+  storable_statement_kinds: [DESCRIPTIVE, REPORTED_CLAIM, RECOMMENDATION]
+  # Source-reported recommendations are kept with provenance but always reviewed (§8.4, D6).
+  high_risk_statement_kinds: [RECOMMENDATION]
 
   honor_alignment_requires_review: true
   enable_local_merge_detection: true

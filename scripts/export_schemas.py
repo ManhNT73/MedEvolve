@@ -1,5 +1,8 @@
 """Write JSON Schemas for the module-boundary contracts into `schemas/` (spec §22).
 
+The extraction contract (2.0) is owned and exported by Module 2:
+`python -m medevolve.extraction schemas --output schemas/extraction` (result.v2.schema.json).
+
 Usage: python scripts/export_schemas.py
 """
 
@@ -14,7 +17,7 @@ sys.path.insert(0, str(ROOT))
 
 from medevolve.domain.events import AlignmentCompleted  # noqa: E402
 from medevolve.domain.proposal import UpdateProposal  # noqa: E402
-from medevolve.domain.schemas import AlignmentResult, ExtractionResult  # noqa: E402
+from medevolve.domain.schemas import AlignmentResult  # noqa: E402
 from medevolve.domain.validation import (  # noqa: E402
     ProposalAccepted,
     ProposalReviewRequested,
@@ -23,7 +26,6 @@ from medevolve.domain.validation import (  # noqa: E402
 )
 
 MODELS = {
-    "extraction": ExtractionResult,
     "alignment": AlignmentResult,
     "alignment_completed": AlignmentCompleted,
     "update_proposal": UpdateProposal,

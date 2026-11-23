@@ -4,7 +4,7 @@
 # part of every validation key, so old results are not silently reused under a new policy.
 validation:
   policy_name: layered-gates-baseline
-  policy_version: validation-v1
+  policy_version: validation-v2
   evaluator_version: validation-gates-v1
 
   supported_languages: [vi, zh]
@@ -33,6 +33,9 @@ validation:
     - CONTRAINDICATION
     - ADVERSE_EFFECT
     - HAS_RISK_FACTOR
+
+  # Module 2 2.0 statement kinds that always go to human review (source-reported recommendations).
+  high_risk_statement_kinds: [RECOMMENDATION]
 
   # §15.3 example risk policy (not clinically approved). Module 4's risk_hint can only raise it.
   base_risk:

@@ -14,8 +14,8 @@ Usage:
   python scripts/run_alignment.py --mesh-desc-xml desc2026.xml [--mesh-supp-xml supp2026.xml] \
       --mesh-snapshot-id mesh-2026-... --kg kg.json --batch ...
 
-Batch file: {"items": [{"extraction": <ExtractionResult 1.0>, "chunk_text": "<normalized chunk text>"}, ...]}
-`--enrich` feeds the alignments of a 1.0 batch to Module 4 (the shape Module 4 consumes).
+Batch file: {"items": [{"extraction": <Module 2 ExtractionResult 2.0>, "document_text": "<normalized text>"}, ...]}
+`--enrich` feeds the same 2.0 results and their alignments to Module 4.
 With `adjudication.kind: llm_agent` in the policy, OPENROUTER_API_KEY must be set.
 """
 
@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from medevolve.alignment import AlignmentService, load_alignment_config  # noqa: E402
-from medevolve.domain.schemas import ExtractionResult  # noqa: E402
+from medevolve.domain.schemas import ExtractionResult  # noqa: E402  (Module 2 contract 2.0)
 from medevolve.mesh import kg_mesh_records, load_mesh_json, load_nlm_xml  # noqa: E402
 from medevolve.persistence.memory import (  # noqa: E402
     InMemoryAlignmentRepository,
@@ -75,7 +75,7 @@ def main() -> int:
     parser.add_argument("--policy", type=Path, default=ROOT / "configs" / "alignment_policy.yaml")
     parser.add_argument("--out", type=Path, help="write the alignment run records as JSONL")
     parser.add_argument("--repeat", type=int, default=1, help="re-run the same input N times (idempotency check)")
-    parser.add_argument("--enrich", action="store_true", help="run Module 4 on the alignments (1.0 batch only)")
+    parser.add_argument("--enrich", action="store_true", help="run Module 4 on the results and their alignments")
     args = parser.parse_args()
 
     if hasattr(sys.stdout, "reconfigure"):
@@ -97,20 +97,18 @@ def main() -> int:
     items: list[tuple[ExtractionResult, str | None]] = []
     if args.batch:
         data = json.loads(args.batch.read_text(encoding="utf-8"))
-        items = [(ExtractionResult.model_validate(i["extraction"]), i.get("chunk_text")) for i in data["items"]]
+        items = [(ExtractionResult.model_validate(i["extraction"]), i.get("document_text")) for i in data["items"]]
 
     batches = []
     for attempt in range(1, args.repeat + 1):
         print(f"=== run {attempt} ===")
         batches = []
         if args.m2_result:
-            from medevolve.extraction.models import ExtractionResult as M2Result
-
-            result = M2Result.model_validate_json(args.m2_result.read_text(encoding="utf-8"))
+            result = ExtractionResult.model_validate_json(args.m2_result.read_text(encoding="utf-8"))
             text = args.document_text.read_text(encoding="utf-8") if args.document_text else None
-            batches.append((None, service.align_document_extraction(result, document_text=text)))
-        for extraction, chunk_text in items:
-            batches.append((extraction, service.align_chunk_extraction(extraction, chunk_text=chunk_text)))
+            items = [(result, text)]
+        for extraction, document_text in items:
+            batches.append((extraction, service.align_document_extraction(extraction, document_text=document_text)))
         for _, batch in batches:
             print(f"[{batch.extraction_run_id}] new={len(batch.new_records)} replayed={len(batch.replayed_run_ids)} "
                   f"failed={len(batch.failures)} event={'yes' if batch.event else 'no'}")
@@ -139,9 +137,6 @@ def main() -> int:
         enrichment = EnrichmentService(kg, ledger, InMemoryOutbox())
         print("\n=== Module 4 on these alignments ===")
         for extraction, batch in batches:
-            if extraction is None:
-                print("  (skipped: Module 4 consumes the shared ExtractionResult 1.0, not Module 2's 2.0)")
-                continue
             proposals = enrichment.propose(extraction, batch.results)
             for p in proposals.new_proposals:
                 target = f"{p.target_ref.kind.value}:{p.target_ref.id}" if p.target_ref else "-"

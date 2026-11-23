@@ -1,6 +1,11 @@
-"""Module 4 core: ExtractionResult + AlignmentResult + KG snapshot -> UpdateProposals.
+"""Module 4 core: ExtractionResult 2.0 + AlignmentResult + KG snapshot -> UpdateProposals.
 
-Processing order per extraction chunk:
+Input is Module 2's document-level `ExtractionResult` 2.0. Its assertion structure is kept, not
+flattened: claim modality / statement kind / author stance / attribution and the list of qualifiers
+(with `applies_to`) go into the claim payload and identity; evidence stance is read per record from
+the evidence links.
+
+Processing order per extraction result:
   1. mentions     -> LINK / ENRICH_LEXICAL / CREATE_PROVISIONAL / MERGE_LOCAL / review
   2. descriptions -> ENRICH_DESCRIPTION on the subject mention's resolved concept
   3. claims       -> ENRICH_CLAIM between resolved subject/object concepts
@@ -26,9 +31,10 @@ from pydantic import BaseModel
 from medevolve.domain.enums import (
     MUTATING_ACTIONS,
     CandidateRelation,
-    ClaimExtractionStatus,
+    Language,
     MappingType,
     MentionStrategy,
+    Polarity,
     ProposalStatus,
     ReasonCode,
     RefKind,
@@ -38,12 +44,21 @@ from medevolve.domain.enums import (
     UpdateAction,
 )
 from medevolve.domain.errors import ContractViolation, StaleSnapshotError
+from medevolve.domain.extraction import (
+    claim_evidence,
+    claim_stances,
+    description_evidence,
+    has_direct_support,
+    link_stances,
+    mention_term_types,
+)
 from medevolve.domain.hashing import local_concept_id_from_key, proposal_id_from_key, stable_hash
 from medevolve.domain.normalization import description_content_hash, normalize_surface, qualifiers_hash
 from medevolve.domain.ports import KGSnapshotReader, ProposalLedger
 from medevolve.domain.proposal import (
     AttachEvidencePayload,
     CandidateMapping,
+    ClaimQualifier,
     CreateProvisionalPayload,
     DecisionTrace,
     EnrichClaimPayload,
@@ -148,6 +163,8 @@ class _ItemCtx:
     review_flags: tuple[str, ...] = ()
     features: dict[str, Any] = field(default_factory=dict)
     supersedes: tuple[str, ...] = ()
+    # Stance of each cited span towards this item (Module 2 evidence links); mentions: SUPPORTS.
+    stances: dict[str, Stance] = field(default_factory=dict)
 
     def spec(
         self,
@@ -194,7 +211,8 @@ class _Run:
         ledger: ProposalLedger,
     ):
         self.extraction = extraction
-        self.language = extraction.language
+        self.language = Language(extraction.language)
+        self.term_types = mention_term_types(extraction)
         self.alignments = alignments
         self.kg = kg
         self.ledger = ledger
@@ -211,7 +229,7 @@ class _Run:
         self._replayed_ids: set[str] = set()
 
     def fingerprints(self, evidence_ids: list[str]) -> list[str]:
-        return sorted(f"{e}:{self.spans[e].text_hash}" for e in set(evidence_ids))
+        return sorted(f"{e}:{self.spans[e].quote_hash}" for e in set(evidence_ids))
 
     def by_idempotency(self, key: str) -> UpdateProposal | None:
         return self._by_idem.get(key) or self.ledger.get_by_idempotency_key(key)
@@ -455,7 +473,7 @@ class ProposalGenerator:
                     features={"kg_match": "EXISTS_SAME_EVIDENCE"},
                 ),
             )
-        stances = {e: run.spans[e].stance for e in new_evidence}
+        stances = {e: ctx.stances.get(e, Stance.SUPPORTS) for e in new_evidence}
         flags = list(extra_flags or [])
         risk = risk_if_new_evidence
         if any(s is Stance.REFUTES for s in stances.values()):
@@ -499,7 +517,7 @@ class ProposalGenerator:
             run.add_pending("MENTION", mention.mention_id, "ALIGNMENT_MISSING")
             return
         key = self._decision_key(
-            run, "MENTION", mention.mention_id, [mention.evidence_id], alignment_run_ids=(alignment.alignment_run_id,)
+            run, "MENTION", mention.mention_id, list(mention.evidence_ids), alignment_run_ids=(alignment.alignment_run_id,)
         )
         proposals = run.replay(key)
         if proposals is None:
@@ -530,7 +548,7 @@ class ProposalGenerator:
                 item_kind="MENTION",
                 subject_ref=mention_ref(mention.mention_id),
                 decision_key=key,
-                evidence_ids=[mention.evidence_id],
+                evidence_ids=list(mention.evidence_ids),
                 rule_id="guard:mesh-snapshot-mismatch",
                 alignment_run_id=alignment.alignment_run_id,
                 features=features,
@@ -557,7 +575,7 @@ class ProposalGenerator:
             item_kind="MENTION",
             subject_ref=mention_ref(mention.mention_id),
             decision_key=key,
-            evidence_ids=[mention.evidence_id],
+            evidence_ids=list(mention.evidence_ids),
             rule_id=decision.rule_id,
             alignment_run_id=alignment.alignment_run_id,
             reason_codes=decision.reason_codes,
@@ -605,7 +623,7 @@ class ProposalGenerator:
     ) -> list[UpdateProposal]:
         language = run.language
         surface_norm = normalize_surface(mention.surface)
-        term_type = mention.term_type or self.config.default_term_type
+        term_type = run.term_types.get(mention.mention_id, self.config.default_term_type)
         lookup = dd.lookup_lexical(run.kg, target, surface_norm, language)
 
         if lookup.official_term:
@@ -790,13 +808,15 @@ class ProposalGenerator:
 
     def _process_description(self, run: _Run, desc: DescriptionCandidate) -> None:
         subject = Ref(kind=RefKind.DESCRIPTION_CANDIDATE, id=desc.description_candidate_id)
-        base = dict(item_kind="DESCRIPTION", subject_ref=subject, evidence_ids=list(desc.evidence_ids))
+        evidence_ids = description_evidence(desc)
+        stances = link_stances(desc.evidence_links)
+        base = dict(item_kind="DESCRIPTION", subject_ref=subject, evidence_ids=evidence_ids, stances=stances)
 
-        if not desc.evidence_ids:
-            key = self._decision_key(run, "DESCRIPTION", desc.description_candidate_id, [], resolution="UNSUPPORTED")
+        if not has_direct_support(stances):
+            key = self._decision_key(run, "DESCRIPTION", desc.description_candidate_id, evidence_ids, resolution="UNSUPPORTED")
             if run.replay(key) is None:
                 ctx = _ItemCtx(**base, decision_key=key, rule_id="description:unsupported")
-                self._reject(run, ctx, ReasonCode.UNSUPPORTED_EXTRACTION, "Description has no evidence span.")
+                self._reject(run, ctx, ReasonCode.UNSUPPORTED_EXTRACTION, "Description cites only context, no supporting span.")
             return
 
         resolution = run.resolutions.get(desc.subject_mention_id)
@@ -804,7 +824,7 @@ class ProposalGenerator:
             run.add_pending("DESCRIPTION", desc.description_candidate_id, "SUBJECT_MENTION_NOT_ALIGNED")
             return
         key = self._decision_key(
-            run, "DESCRIPTION", desc.description_candidate_id, desc.evidence_ids, resolution=resolution.signature()
+            run, "DESCRIPTION", desc.description_candidate_id, evidence_ids, resolution=resolution.signature()
         )
         if run.replay(key) is not None:
             return
@@ -816,10 +836,11 @@ class ProposalGenerator:
             supersedes=self._superseded(run, subject, key),
             features={"subject_resolved": resolution.concept_ref is not None},
         )
-        description_type = desc.description_type or self.config.default_description_type
+        description_type = desc.description_type
+        language = Language(desc.language)
         content_hash = description_content_hash(desc.text)
         payload = EnrichDescriptionPayload(
-            text=desc.text, content_hash=content_hash, language=desc.language, description_type=description_type
+            text=desc.text, content_hash=content_hash, language=language, description_type=description_type
         )
 
         if resolution.concept_ref is None:
@@ -840,7 +861,7 @@ class ProposalGenerator:
             return
 
         target = resolution.concept_ref
-        existing = dd.lookup_description(run.kg, target, desc.language, description_type, content_hash)
+        existing = dd.lookup_description(run.kg, target, language, description_type, content_hash)
         if existing is not None:
             self._existing_entity(
                 run,
@@ -857,7 +878,7 @@ class ProposalGenerator:
                 payload,
                 target_ref=target,
                 reason_codes=[ReasonCode.NEW_DESCRIPTION],
-                dedup_key=dd.description_dedup_key(target, description_type, content_hash, desc.language),
+                dedup_key=dd.description_dedup_key(target, description_type, content_hash, language),
             ),
             check_pending=True,
         )
@@ -866,28 +887,27 @@ class ProposalGenerator:
 
     def _process_claim(self, run: _Run, claim: ClaimCandidate) -> None:
         subject = Ref(kind=RefKind.CLAIM_CANDIDATE, id=claim.claim_candidate_id)
-        base = dict(item_kind="CLAIM", subject_ref=subject, evidence_ids=list(claim.evidence_ids))
+        evidence_ids = claim_evidence(claim)
+        stances = claim_stances(claim)
+        base = dict(item_kind="CLAIM", subject_ref=subject, evidence_ids=evidence_ids, stances=stances)
 
-        if claim.extraction_status is ClaimExtractionStatus.UNSUPPORTED_EXTRACTION or not claim.evidence_ids:
-            key = self._decision_key(
-                run, "CLAIM", claim.claim_candidate_id, claim.evidence_ids, resolution="UNSUPPORTED"
-            )
+        def reject_once(resolution: str, rule_id: str, reason: ReasonCode, detail: str) -> None:
+            key = self._decision_key(run, "CLAIM", claim.claim_candidate_id, evidence_ids, resolution=resolution)
             if run.replay(key) is None:
-                ctx = _ItemCtx(**base, decision_key=key, rule_id="claim:unsupported")
-                self._reject(
-                    run, ctx, ReasonCode.UNSUPPORTED_EXTRACTION, "Claim lacks direct evidence; not verified knowledge."
-                )
+                self._reject(run, _ItemCtx(**base, decision_key=key, rule_id=rule_id), reason, detail)
+
+        if not has_direct_support(stances):
+            reject_once("UNSUPPORTED", "claim:unsupported", ReasonCode.UNSUPPORTED_EXTRACTION,
+                        "Claim cites only context, no supporting span; not verified knowledge.")
             return
-
         if not self.policy.is_predicate_allowed(claim.predicate):
-            key = self._decision_key(
-                run, "CLAIM", claim.claim_candidate_id, claim.evidence_ids, resolution="PREDICATE_NOT_ALLOWED"
-            )
-            if run.replay(key) is None:
-                ctx = _ItemCtx(**base, decision_key=key, rule_id="claim:predicate-not-allowed")
-                self._reject(
-                    run, ctx, ReasonCode.PREDICATE_NOT_ALLOWED, f"Predicate {claim.predicate!r} is not in the MVP set."
-                )
+            reject_once("PREDICATE_NOT_ALLOWED", "claim:predicate-not-allowed", ReasonCode.PREDICATE_NOT_ALLOWED,
+                        f"Predicate {claim.predicate!r} is not in the enrichment relation set.")
+            return
+        if not self.policy.is_storable_assertion(claim.modality, claim.statement_kind):
+            reject_once("ASSERTION_NOT_STORABLE", "claim:assertion-not-storable", ReasonCode.ASSERTION_NOT_STORABLE,
+                        f"Source states it as {claim.modality}/{claim.statement_kind}; "
+                        "the policy does not store that as a claim.")
             return
 
         s_res = run.resolutions.get(claim.subject_mention_id)
@@ -899,42 +919,63 @@ class ProposalGenerator:
             run,
             "CLAIM",
             claim.claim_candidate_id,
-            claim.evidence_ids,
+            evidence_ids,
             resolution={"subject": s_res.signature(), "object": o_res.signature()},
         )
         if run.replay(key) is not None:
             return
 
-        high_risk = self.policy.is_high_risk_predicate(claim.predicate)
-        stances = {e: run.spans[e].stance for e in claim.evidence_ids}
+        polarity = Polarity(claim.polarity)
+        author_refutes = claim.source_context.author_stance == "REFUTES"
+        high_risk = self.policy.is_high_risk_predicate(claim.predicate) or self.policy.is_high_risk_statement_kind(
+            claim.statement_kind
+        )
         flags: list[str] = []
+        reasons: list[str] = []
         if high_risk:
             flags.append(ReviewFlag.HIGH_RISK_CLAIM)
-        if any(s is Stance.REFUTES for s in stances.values()):
+        if any(s is Stance.REFUTES for s in stances.values()) or author_refutes:
             flags.append(ReviewFlag.MIXED_EVIDENCE_STANCE)
+        if author_refutes:
+            reasons.append(ReasonCode.AUTHOR_REFUTES_CLAIM)
         ctx = _ItemCtx(
             **base,
             decision_key=key,
             rule_id="claim:baseline",
+            reason_codes=tuple(reasons),
             review_flags=tuple(flags),
             supersedes=self._superseded(run, subject, key),
             features={
                 "predicate": claim.predicate,
-                "high_risk_predicate": high_risk,
+                "modality": claim.modality,
+                "statement_kind": claim.statement_kind,
+                "author_stance": claim.source_context.author_stance,
+                "high_risk": high_risk,
                 "subject_resolved": s_res.concept_ref is not None,
                 "object_resolved": o_res.concept_ref is not None,
                 "n_qualifiers": len(claim.qualifiers),
             },
         )
-        claim_risk = RiskLevel.HIGH if high_risk else self.policy.base_risk(UpdateAction.ENRICH_CLAIM)
-        q_hash = qualifiers_hash(claim.qualifiers)
+        claim_risk = RiskLevel.HIGH if (high_risk or author_refutes) else self.policy.base_risk(UpdateAction.ENRICH_CLAIM)
+        qualifiers = [
+            ClaimQualifier(type=q.type, value_text=q.value_text, applies_to=q.applies_to, evidence_ids=sorted(q.evidence_ids))
+            for q in claim.qualifiers
+        ]
+        q_hash = qualifiers_hash(qualifiers)
+        assertion = {
+            "polarity": polarity,
+            "modality": claim.modality,
+            "statement_kind": claim.statement_kind,
+            "author_stance": claim.source_context.author_stance,
+            "attribution": claim.source_context.attribution,
+        }
 
         if s_res.concept_ref is None or o_res.concept_ref is None:
-            reasons = []
+            unresolved = []
             if s_res.concept_ref is None:
-                reasons.append(ReasonCode.SUBJECT_UNRESOLVED)
+                unresolved.append(ReasonCode.SUBJECT_UNRESOLVED)
             if o_res.concept_ref is None:
-                reasons.append(ReasonCode.OBJECT_UNRESOLVED)
+                unresolved.append(ReasonCode.OBJECT_UNRESOLVED)
             pending = NonMutatingPayload(
                 item_kind="CLAIM",
                 reason_detail="Claim endpoints are not resolved to concepts in this snapshot.",
@@ -943,8 +984,8 @@ class ProposalGenerator:
                     "subject": s_res.concept_ref.key() if s_res.concept_ref else None,
                     "predicate": claim.predicate,
                     "object": o_res.concept_ref.key() if o_res.concept_ref else None,
-                    "polarity": claim.polarity.value,
-                    "qualifiers": dict(claim.qualifiers),
+                    **{k: str(v) for k, v in assertion.items()},
+                    "qualifiers": [q.model_dump(mode="json") for q in qualifiers],
                 },
             )
             self._emit(
@@ -952,7 +993,7 @@ class ProposalGenerator:
                 ctx.spec(
                     UpdateAction.VERIFY_MORE,
                     pending,
-                    reason_codes=reasons,
+                    reason_codes=unresolved,
                     depends_on=[*s_res.depends_on, *o_res.depends_on],
                     risk_hint=claim_risk,
                 ),
@@ -960,7 +1001,7 @@ class ProposalGenerator:
             return
 
         s_ref, o_ref = s_res.concept_ref, o_res.concept_ref
-        lookup = dd.lookup_claims(run.kg, s_ref, claim.predicate, o_ref, claim.polarity, q_hash)
+        lookup = dd.lookup_claims(run.kg, s_ref, claim.predicate, o_ref, polarity, q_hash, claim.modality)
         if lookup.exact is not None:
             self._existing_entity(
                 run,
@@ -976,8 +1017,8 @@ class ProposalGenerator:
             subject_ref=s_ref,
             predicate=claim.predicate,
             object_ref=o_ref,
-            polarity=claim.polarity,
-            qualifiers=dict(claim.qualifiers),
+            **assertion,
+            qualifiers=qualifiers,
             qualifiers_hash=q_hash,
             evidence_stances=stances,
             related_claim_ids=[c.claim_id for c in lookup.related],
@@ -990,9 +1031,9 @@ class ProposalGenerator:
                 payload,
                 target_ref=s_ref,
                 reason_codes=[ReasonCode.NEW_CLAIM],
-                dedup_key=dd.claim_dedup_key(s_ref, claim.predicate, o_ref, claim.polarity, q_hash),
+                dedup_key=dd.claim_dedup_key(s_ref, claim.predicate, o_ref, polarity, claim.modality, q_hash),
                 review_flags=conflict_flags,
-                risk_hint=RiskLevel.HIGH if (high_risk or lookup.conflicting) else claim_risk,
+                risk_hint=RiskLevel.HIGH if (lookup.conflicting or claim_risk is RiskLevel.HIGH) else claim_risk,
             ),
             check_pending=True,
         )

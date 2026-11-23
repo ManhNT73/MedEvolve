@@ -37,7 +37,7 @@ def _claim_pipeline(predicate: str, judge_verdict: str = "SUPPORTS"):
     pl = Pipeline(judge=LLMSemanticJudge(FakeChat(judge_reply(judge_verdict)), JudgeConfig(kind="llm", model="judge-x")))
     ext = ExtractionBuilder()
     ext.mention("m1", "Sốt xuất huyết Dengue")
-    ext.mention("m2", "sốt", entity_type="SIGN_OR_SYMPTOM")
+    ext.mention("m2", "sốt", entity_type="SYMPTOM_OR_SIGN")
     ext.claim("c1", "m1", predicate, "m2")
     result = pl.enrich(ext, [alignment("m1", "EXACT", DENGUE), alignment("m2", "EXACT", FEVER)])
     return pl, one(result, UpdateAction.ENRICH_CLAIM)
@@ -185,7 +185,8 @@ def test_change_already_in_newer_kg_revision_is_rejected_not_blindly_accepted():
     ext.description("d1", "m1", "Mô tả ví dụ cho fixture.")
     p = one(pl.enrich(ext, [alignment("m1", "EXACT", DENGUE)]), UpdateAction.ENRICH_DESCRIPTION)
     newer = kg_snapshot(revision=KG_REVISION + 1, descriptions=[
-        {"description_id": "desc_applied", "target": DENGUE, "text": "Mô tả ví dụ cho fixture.", "lang": "vi"}
+        {"description_id": "desc_applied", "target": DENGUE, "text": "Mô tả ví dụ cho fixture.", "lang": "vi",
+         "description_type": "DEFINITION"}
     ])
     out = pl.validator(kg=newer).validate(p.proposal_id)
     assert out.result.decision is ValidationDecision.REJECTED

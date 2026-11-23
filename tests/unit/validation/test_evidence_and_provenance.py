@@ -41,8 +41,8 @@ def test_span_that_does_not_match_source_text_rejects():
     pl = Pipeline()
     ext, p = _lexical(pl)
     extraction = ext.build()
-    forged = ext.chunk_text().replace("context", "kontext")
-    pl.upstream.add_chunk(extraction.chunk_id, extraction.document_version_id, forged)
+    forged = ext.document_text().replace("context", "kontext")
+    pl.upstream.add_document_text(extraction.document_version_id, forged)
     out = pl.validator().validate(p.proposal_id)
     assert out.result.decision is ValidationDecision.REJECTED
     assert "EVIDENCE_HASH_MISMATCH" in out.result.gate(GateId.V1_EVIDENCE_SPAN).codes
@@ -53,7 +53,7 @@ def test_span_that_does_not_match_source_text_rejects():
 def test_missing_source_text_or_extraction_rejects():
     pl = Pipeline()
     _, p = _lexical(pl)
-    pl.upstream._chunks.clear()
+    pl.upstream._texts.clear()
     out = pl.validator().validate(p.proposal_id)
     assert "SOURCE_TEXT_NOT_FOUND" in out.result.reasons
 
@@ -63,7 +63,7 @@ def test_missing_source_text_or_extraction_rejects():
     assert "EXTRACTION_NOT_FOUND" in pl2.validator().validate(p2.proposal_id).result.reasons
 
 
-def test_mention_offsets_are_checked_against_the_chunk():
+def test_mention_offsets_are_checked_against_the_document_text():
     pl = Pipeline()
     ext = ExtractionBuilder()
     ext.mention("m1", "Sốt xuất huyết Dengue")
@@ -90,7 +90,7 @@ def test_vietnamese_combining_diacritics_use_code_points_without_renormalizing()
     pl2 = Pipeline()
     ext2, p2 = _lexical(pl2, surface=surface, context=context)
     e2 = ext2.build()
-    pl2.upstream.add_chunk(e2.chunk_id, e2.document_version_id, unicodedata.normalize("NFC", ext2.chunk_text()))
+    pl2.upstream.add_document_text(e2.document_version_id, unicodedata.normalize("NFC", ext2.document_text()))
     assert pl2.validator().validate(p2.proposal_id).result.decision is ValidationDecision.REJECTED
 
 
@@ -116,11 +116,16 @@ def test_dropped_claim_qualifier_is_rejected():
     pl = Pipeline()
     ext = ExtractionBuilder()
     ext.mention("m1", "Sốt xuất huyết Dengue")
-    ext.mention("m2", "sốt", entity_type="SIGN_OR_SYMPTOM")
+    ext.mention("m2", "sốt", entity_type="SYMPTOM_OR_SIGN")
     ext.claim("c1", "m1", "HAS_SYMPTOM", "m2")
     p = one(pl.enrich(ext, [alignment("m1", "EXACT", DENGUE), alignment("m2", "EXACT", FEVER)]),
             UpdateAction.ENRICH_CLAIM)
-    ext.claims[0]["qualifiers"] = {"population": "trẻ em dưới 5 tuổi"}
+    claim = ext.claims[0]
+    evidence_id = claim["evidence_links"][0]["evidence_id"]
+    claim["qualifiers"] = [{"type": "POPULATION", "surface": "trẻ em dưới 5 tuổi", "value_text": "trẻ em dưới 5 tuổi",
+                            "applies_to": "CLAIM", "evidence_ids": [evidence_id]}]
+    claim["evidence_links"].append({"evidence_id": evidence_id, "field_path": "qualifiers[0]", "role": "QUALIFIER",
+                                    "stance": "SUPPORTS"})
     pl.upstream.add_extraction(ext.build())  # what Module 2 actually extracted
     out = pl.validator().validate(p.proposal_id)
     assert out.result.decision is ValidationDecision.REJECTED

@@ -63,34 +63,57 @@ def kg_snapshot(**sections: Any) -> InMemoryKGSnapshot:
 
 
 class ExtractionBuilder:
-    def __init__(self, run_id: str = "ext_001", language: str = "vi", doc_version: str = "dv_001", chunk: str = "chunk_001"):
+    """Builds a valid Module 2 `ExtractionResult` 2.0 (document level).
+
+    The document's normalized text is the evidence texts joined by one space, so every offset is
+    a real Unicode code-point offset into `document_text()`. `chunk` names the single origin chunk.
+    """
+
+    ARTIFACT = "artifact://sha256/" + "0" * 64
+
+    def __init__(self, run_id: str = "ext_001", language: str = "vi", doc_version: str = "dv_001",
+                 chunk: str = "chunk_001", source_id: str = "src_test"):
         self.run_id, self.language, self.doc_version, self.chunk = run_id, language, doc_version, chunk
+        self.source_id = source_id
         self.mentions: list[dict] = []
+        self.mention_links: list[dict] = []
         self.descriptions: list[dict] = []
         self.claims: list[dict] = []
         self.spans: list[dict] = []
+        self._stance: dict[str, str] = {}
         self._texts: list[str] = []
         self._offset = 0
 
-    def chunk_text(self) -> str:
-        """The chunk's normalized text: evidence texts joined by one space (offsets are code points)."""
+    def document_text(self) -> str:
+        """The normalized document text: evidence texts joined by one space (offsets are code points)."""
         return " ".join(self._texts)
 
+    chunk_text = document_text  # older tests call it this
+
     def evidence(self, evidence_id: str, text: str, stance: str = "SUPPORTS") -> str:
+        """A span of the document. `stance` is the default stance of records that cite it."""
         start = self._offset
         self._offset += len(text) + 1
         self._texts.append(text)
+        self._stance[evidence_id] = stance
         self.spans.append(
             {
                 "evidence_id": evidence_id,
-                "chunk_id": self.chunk,
+                "document_version_id": self.doc_version,
                 "start_char": start,
                 "end_char": start + len(text),
-                "text_hash": sha(text),
-                "stance": stance,
+                "quote": text,
+                "quote_hash": sha(text),
+                "origin_chunk_ids": [self.chunk],
+                "block_ids": ["block_1"],
+                "raw_locators": [{"artifact_uri": self.ARTIFACT, "type": "XPATH", "value": "/html/body/p",
+                                  "parser_version": "html-v1", "mapping_version": "map-v1"}],
             }
         )
         return evidence_id
+
+    def _quote(self, evidence_id: str) -> dict:
+        return next(s for s in self.spans if s["evidence_id"] == evidence_id)
 
     def mention(
         self,
@@ -99,7 +122,7 @@ class ExtractionBuilder:
         entity_type: str = "DISEASE_OR_SYNDROME",
         *,
         context: str | None = None,
-        **extra: Any,
+        abbreviation_of: str | None = None,
     ) -> str:
         text = context if context is not None else f"context for {surface}"
         ev = self.evidence(f"ev_{mention_id}", text)
@@ -109,15 +132,25 @@ class ExtractionBuilder:
                 "mention_id": mention_id,
                 "surface": surface,
                 "entity_type": entity_type,
+                "language": self.language,
                 "start_char": start,
                 "end_char": start + len(surface),
-                "evidence_id": ev,
-                **extra,
+                "origin_chunk_ids": [self.chunk],
+                "evidence_ids": [ev],
             }
         )
+        if abbreviation_of is not None:
+            self.mention_links.append({"mention_link_id": f"ml_{mention_id}", "from_mention_id": mention_id,
+                                       "link_type": "ABBREVIATION_OF", "to_mention_id": abbreviation_of,
+                                       "evidence_ids": [ev]})
         return mention_id
 
-    def description(self, desc_id: str, mention_id: str, text: str, evidence_ids: list[str] | None = None) -> str:
+    def _links(self, evidence_ids: list[str], field_path: str, role: str, stance: str | None) -> list[dict]:
+        return [{"evidence_id": e, "field_path": field_path, "role": role, "stance": stance or self._stance[e]}
+                for e in evidence_ids]
+
+    def description(self, desc_id: str, mention_id: str, text: str, evidence_ids: list[str] | None = None,
+                    *, description_type: str = "DEFINITION", stance: str | None = None) -> str:
         if evidence_ids is None:
             evidence_ids = [self.evidence(f"ev_{desc_id}", text)]
         self.descriptions.append(
@@ -125,8 +158,9 @@ class ExtractionBuilder:
                 "description_candidate_id": desc_id,
                 "subject_mention_id": mention_id,
                 "text": text,
+                "description_type": description_type,
                 "language": self.language,
-                "evidence_ids": evidence_ids,
+                "evidence_links": self._links(evidence_ids, "text", "CONTEXT", stance),
             }
         )
         return desc_id
@@ -139,13 +173,26 @@ class ExtractionBuilder:
         obj: str,
         *,
         polarity: str = "POSITIVE",
-        qualifiers: dict | None = None,
+        qualifiers: dict[str, str] | None = None,
         evidence_ids: list[str] | None = None,
-        **extra: Any,
+        evidence_text: str | None = None,
+        stance: str | None = None,
+        modality: str = "ASSERTED",
+        statement_kind: str = "DESCRIPTIVE",
+        author_stance: str = "ASSERTS",
+        attribution: str = "DOCUMENT_AUTHOR",
     ) -> str:
+        """`qualifiers` is {TYPE: surface}; each surface becomes a qualifier quoted from the claim evidence."""
+        qualifiers = qualifiers or {}
         if evidence_ids is None:
-            text = extra.pop("evidence_text", None) or f"{subject} {predicate} {obj}"
+            text = evidence_text or " ".join([f"{subject} {predicate} {obj}", *qualifiers.values()])
             evidence_ids = [self.evidence(f"ev_{claim_id}", text)]
+        links = self._links(evidence_ids, "predicate", "RELATION_CUE", stance)
+        qualifier_rows = []
+        for index, (qtype, surface) in enumerate(qualifiers.items()):
+            qualifier_rows.append({"type": qtype.upper(), "surface": surface, "value_text": surface,
+                                   "applies_to": "CLAIM", "evidence_ids": [evidence_ids[0]]})
+            links += self._links([evidence_ids[0]], f"qualifiers[{index}]", "QUALIFIER", stance)
         self.claims.append(
             {
                 "claim_candidate_id": claim_id,
@@ -153,9 +200,12 @@ class ExtractionBuilder:
                 "predicate": predicate,
                 "object_mention_id": obj,
                 "polarity": polarity,
-                "qualifiers": qualifiers or {},
-                "evidence_ids": evidence_ids,
-                **extra,
+                "modality": modality,
+                "statement_kind": statement_kind,
+                "qualifiers": qualifier_rows,
+                "evidence_links": links,
+                "source_context": {"document_version_id": self.doc_version, "source_id": self.source_id,
+                                   "attribution": attribution, "author_stance": author_stance},
             }
         )
         return claim_id
@@ -163,16 +213,25 @@ class ExtractionBuilder:
     def build(self) -> ExtractionResult:
         return ExtractionResult.model_validate(
             {
-                "schema_version": "1.0",
                 "extraction_run_id": self.run_id,
                 "document_version_id": self.doc_version,
-                "chunk_id": self.chunk,
+                "source_id": self.source_id,
                 "language": self.language,
+                "input_manifest_hash": sha("input-manifest"),
+                "chunk_manifest_hash": sha("chunk-manifest"),
+                "extraction_profile_hash": sha("profile"),
                 "mentions": self.mentions,
+                "mention_links": self.mention_links,
                 "descriptions": self.descriptions,
                 "claims": self.claims,
                 "evidence_spans": self.spans,
-                "model_metadata": {"model_id": "stub", "prompt_version": "extraction-v1", "schema_version": "1.0"},
+                "coverage": {"required_units": 1, "passed_units": 1, "empty_valid_units": 0, "unresolved_units": 0},
+                "gate_report": {"status": "PASS", "issues": []},
+                "uncertainty_notes": [],
+                "model_metadata": {"provider": "stub", "model_id": "stub-extractor", "model_revision": "fixture-v1",
+                                   "prompt_hash": sha("prompt"), "examples_hash": sha("examples"),
+                                   "schema_hash": sha("schema"), "registry_hash": sha("registry"),
+                                   "parameters": {}, "tool_versions": {}, "trace_uri": self.ARTIFACT},
             }
         )
 
@@ -294,14 +353,14 @@ class Pipeline:
         self.upstream.add_extraction(extraction)
         for a in alignments:
             self.upstream.add_alignment(a)
-        self.upstream.add_chunk(extraction.chunk_id, extraction.document_version_id, builder.chunk_text())
+        self.upstream.add_document_text(extraction.document_version_id, builder.document_text())
         if self.upstream.get_document_version(extraction.document_version_id) is None:
             self.upstream.add_document_version(
                 DocumentVersionView(
                     document_version_id=extraction.document_version_id,
                     document_id=f"doc_{extraction.document_version_id}",
                     source_id=source_id,
-                    language=extraction.language.value,
+                    language=extraction.language,
                     status="CURRENT",
                 )
             )
@@ -422,7 +481,7 @@ def align_request(surface: str, entity_type: str = "DISEASE_OR_SYNDROME", langua
     from medevolve.alignment import AlignmentRequest
 
     fields: dict[str, Any] = dict(
-        extraction_run_id="ext_align", extraction_schema_version="1.0", document_version_id="dv_align",
+        extraction_run_id="ext_align", document_version_id="dv_align",
         mention_id=extra.pop("mention_id", "m1"), surface=surface, entity_type=entity_type, language=language,
     )
     fields.update(extra)

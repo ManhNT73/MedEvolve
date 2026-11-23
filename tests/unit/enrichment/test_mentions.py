@@ -74,9 +74,11 @@ def test_existing_term_for_other_concept_gets_link_with_polysemy_flag():
 
 
 def test_surface_equal_to_official_mesh_term_is_no_op():
-    ext = ExtractionBuilder(language="en")
+    # A licensed Vietnamese translation term of the record (Module 2 2.0 has no `en` documents).
+    kg = kg_snapshot(mesh_records=[{"mesh_uri": DENGUE, "terms": [{"label": "Dengue", "lang": "vi"}]}])
+    ext = ExtractionBuilder(language="vi")
     ext.mention("m1", "dengue")
-    result = Harness().run(ext.build(), [alignment("m1", "EXACT", DENGUE)])
+    result = Harness(kg).run(ext.build(), [alignment("m1", "EXACT", DENGUE)])
     p = one(result, UpdateAction.NO_OP)
     assert ReasonCode.ALREADY_OFFICIAL_MESH_TERM in p.decision_trace.reason_codes
 
@@ -93,7 +95,7 @@ def test_exact_target_missing_from_snapshot_goes_to_human_review():
 def test_non_equivalent_mapping_never_links_even_with_high_score(mapping):
     """§18.1 Entity linking: RELATED with high cosine must not create an exact link."""
     ext = ExtractionBuilder()
-    ext.mention("m1", "sốt cao", entity_type="SIGN_OR_SYMPTOM")
+    ext.mention("m1", "sốt cao", entity_type="SYMPTOM_OR_SIGN")
     result = Harness().run(ext.build(), [alignment("m1", mapping, FEVER, score=0.99)])
 
     actions = {p.action for p in result.proposals}

@@ -10,7 +10,7 @@ from medevolve.domain.errors import ContractViolation, StaleSnapshotError
 def _doc():
     ext = ExtractionBuilder()
     ext.mention("m1", "Sốt xuất huyết Dengue")
-    ext.mention("m2", "sốt cao", entity_type="SIGN_OR_SYMPTOM")
+    ext.mention("m2", "sốt cao", entity_type="SYMPTOM_OR_SIGN")
     ext.mention("m3", "sốt siêu vi")
     ext.description("d1", "m1", "Mô tả ví dụ cho fixture.")
     ext.claim("c1", "m1", "HAS_SYMPTOM", "m2")
@@ -130,5 +130,5 @@ def test_every_proposal_records_snapshot_and_policy_metadata():
     for p in Harness(kg).run(extraction, alignments).proposals:
         assert p.kg_revision_at_decision == 50
         assert p.mesh_snapshot_id == "mesh-test-snapshot"
-        assert p.model_metadata.policy_version == "enrichment-policy-v1"
+        assert p.model_metadata.policy_version == "enrichment-policy-v2"
         assert p.decision_trace.rule_id

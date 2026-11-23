@@ -24,6 +24,7 @@ from medevolve.domain.enums import (
 from medevolve.domain.policies import assert_no_official_mesh_mutation
 from medevolve.domain.refs import Ref
 from medevolve.domain.schemas import SCHEMA_VERSION, SHA256_PATTERN, ContractModel
+from medevolve.extraction.models import Modality, QualifierType, StatementKind
 
 Origin = Literal["MEDEVOLVE"]
 
@@ -71,12 +72,26 @@ class EnrichDescriptionPayload(ContractModel):
     origin: Origin = "MEDEVOLVE"
 
 
+class ClaimQualifier(ContractModel):
+    """A condition of the claim exactly as Module 2 extracted it (source language, raw text)."""
+
+    type: QualifierType
+    value_text: str = Field(min_length=1)
+    applies_to: Literal["CLAIM", "SUBJECT", "OBJECT"]
+    evidence_ids: list[str] = Field(min_length=1)
+
+
 class EnrichClaimPayload(ContractModel):
     subject_ref: Ref
     predicate: str
     object_ref: Ref
     polarity: Polarity
-    qualifiers: dict[str, str] = Field(default_factory=dict)
+    # How the source states it (Module 2 assertion): part of the claim's identity, never dropped.
+    modality: Modality
+    statement_kind: StatementKind
+    author_stance: Literal["ASSERTS", "REFUTES", "NEUTRAL"]
+    attribution: str
+    qualifiers: list[ClaimQualifier] = Field(default_factory=list)
     qualifiers_hash: str = Field(pattern=SHA256_PATTERN)
     epistemic_status: Literal["SOURCE_REPORTED"] = "SOURCE_REPORTED"
     evidence_stances: dict[str, Stance] = Field(default_factory=dict)

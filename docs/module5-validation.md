@@ -4,7 +4,7 @@ Tham chiếu spec: §8 (mục đích, V0–V6, state machine, auto-accept, LLM-a
 
 ## 1. Ranh giới
 
-- **Input:** `UpdateProposal` ở `READY_FOR_VALIDATION` (event `proposal.created`), **một** KG snapshot cố định cho cả batch, và bản ghi upstream mà Module 1–3 đã lưu: `ExtractionResult`, `AlignmentResult`, chunk text (Module 1 `DocumentChunk`), document version, source.
+- **Input:** `UpdateProposal` ở `READY_FOR_VALIDATION` (event `proposal.created`), **một** KG snapshot cố định cho cả batch, và bản ghi upstream mà Module 1–3 đã lưu: `ExtractionResult` 2.0 (Module 2), `AlignmentResult`, văn bản chuẩn hóa của document version (Module 1), document version, source.
 - **Output:** `ValidationResult` bất biến (một run cho mỗi bộ input), trạng thái proposal mới theo §8.3, review task, audit entry; event `proposal.accepted` (→ Module 6) và `proposal.review.requested` (→ UI review) qua outbox.
 - **Không làm:** không ghi KG; không sửa proposal (chuyên gia chỉ sửa *nhãn*, lưu trên review task); không tự đặt ngưỡng số học.
 
@@ -33,7 +33,7 @@ Mỗi gate trả `GateResult{status, disposition, codes, details}`. `disposition
 | Gate | Kiểm tra | Hệ quả khi fail |
 |---|---|---|
 | V0 Schema | Guard MeSH chính thức (§16.5) chạy lại; hợp đồng `UpdateProposal` chạy lại trên bản lưu; `proposal_id == uuid5(idempotency_key)`; ngôn ngữ ∈ `supported_languages` | REJECTED, các gate khác SKIPPED |
-| V1 Evidence span | Evidence thuộc extraction của proposal; chunk tồn tại, hash chunk đúng; `chunk.text[start:end]` (code point, **không** normalize lại) có hash = `text_hash`. Độ trung thành: offset mention khớp surface và nằm trong span; payload không đổi surface/text; claim giữ nguyên predicate, polarity và **toàn bộ qualifier** | REJECTED |
+| V1 Evidence span | Evidence thuộc extraction của proposal; văn bản của document version tồn tại và đúng hash; `text[start:end]` (code point, **không** normalize lại) bằng `quote` và có hash = `quote_hash`. Độ trung thành: offset mention khớp surface và nằm trong một span của mention; payload không đổi surface/text; claim giữ nguyên predicate, polarity, **modality, statement kind, author stance** và **toàn bộ qualifier** (gồm `applies_to`) | REJECTED |
 | V2 Provenance + temporal | Evidence cùng document version với proposal; version/source tồn tại; source `approved/enabled/allow_store`; tier bị chặn → REJECTED; tier không thuộc `auto_accept_trust_tiers` hoặc licence chưa xác minh → cần review. Trạng thái version → `temporal_status` | theo `temporal_dispositions` (SUPERSEDED → NEEDS_MORE_EVIDENCE, đã gỡ/rút → REJECTED) |
 | V3 Ontology | LINK/ENRICH_LEXICAL chỉ với `EXACT/SYNONYM`, và **không mạnh hơn alignment đã lưu** (RELATED/NIL dù score cao → `CANDIDATE_MATCH_UPGRADED_TO_EXACT`); target là concept có trong snapshot; CREATE_PROVISIONAL không từ EXACT/SYNONYM và ID phải là ID tất định `MEDE:LC:<uuid5>`; claim: endpoint là concept, predicate ∈ `allowed_predicates` của **Module 5**, `qualifiers_hash` đúng; MERGE_LOCAL hai local concept khác nhau, quan hệ EXACT/SYNONYM; ATTACH_EVIDENCE vào entity có thật | REJECTED |
 | V4 Semantic | `ENRICH_DESCRIPTION`, `ENRICH_CLAIM`: judge xác định evidence `SUPPORTS/REFUTES/INSUFFICIENT` (+ `ABSTAIN/ERROR`) và qualifier còn thiếu | theo `judge_dispositions`; thiếu điều kiện → `missing_qualifiers_disposition` |
@@ -72,7 +72,7 @@ Kiểm toán ngẫu nhiên (§8.5): proposal auto-accept được chọn tất �
 
 Với Module 1–3 (`UpstreamRecords`):
 
-- Offset evidence và mention đều là code point **trong `chunk.text`** của cùng chunk; mention nằm trong span evidence của nó.
+- Offset evidence và mention đều là code point tuyệt đối **trong văn bản chuẩn hóa của document version** (Module 2 2.0, `offset_origin=normalized_document`); mention nằm trong một span evidence của nó.
 - Source cần `trust_tier`, `approved`, `enabled`, `allow_store`, `license_policy` (đã có ở Module 1) và thêm `source_cluster_id` (Module 1 hiện có `publisher_group` — có thể dùng làm cluster).
 - Document version cần trạng thái `CURRENT | SUPERSEDED | SOURCE_REMOVED | RETRACTED` và `superseded_by`.
 
@@ -95,7 +95,7 @@ JSON Schema: `schemas/validation_result.schema.json`, `review_task.schema.json`,
 .venv/Scripts/python scripts/run_validation.py ... --auto-accept-tier TIER_DEMO_TRUSTED --repeat 2
 ```
 
-`tests/fixtures/validation/upstream_demo.json` chứa chunk text khớp offset/hash của `batch_demo.json` (đã cập nhật hash `ev_002`, `ev_102` cho khớp text).
+`tests/fixtures/validation/upstream_demo.json` chứa `document_texts` khớp offset/`quote_hash` của `batch_demo.json` (ExtractionResult 2.0).
 
 ## 9. Việc tiếp theo
 

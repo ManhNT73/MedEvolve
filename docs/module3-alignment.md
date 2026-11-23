@@ -4,9 +4,7 @@ Tham chiếu spec: §2.1 (cấu trúc MeSH), §6 (alignment), §9.4 (cập nhậ
 
 ## 1. Ranh giới
 
-- **Input:** mention + ngữ cảnh + entity type + ngôn ngữ, **một** MeSH snapshot đã ghim và **một** KG revision cố định cho cả batch. Nhận cả hai dạng upstream:
-  - `ExtractionResult` **2.0** của Module 2 (cấp document; producer thật). Consumer phải gọi `medevolve.extraction.contracts.validate_completed(...)` trước, rồi `AlignmentService.consume_extraction_completed(...)` hoặc `align_document_extraction(result, document_text=...)`.
-  - `ExtractionResult` **1.0** dùng chung (cấp chunk; dạng Module 4 đang tiêu thụ, fixture của M4/M5): `align_chunk_extraction(extraction, chunk_text=...)`.
+- **Input:** mention + ngữ cảnh + entity type + ngôn ngữ, **một** MeSH snapshot đã ghim và **một** KG revision cố định cho cả batch. Upstream là `ExtractionResult` **2.0** của Module 2 (cấp document) — cùng contract mà Module 4 nhận. Consumer phải gọi `medevolve.extraction.contracts.validate_completed(...)` trước, rồi `AlignmentService.consume_extraction_completed(...)` hoặc `align_document_extraction(result, document_text=...)`.
 - **Output:** một `AlignmentResult` (§11.3, schema 1.0 + trường [ĐỀ XUẤT] ở §7) cho mỗi mention, bản ghi run kèm trace, và event `alignment.completed` qua outbox.
 - **Không làm:** không ghi KG, không sửa MeSH, không tạo `LocalConcept` (đó là đề xuất `CREATE_PROVISIONAL` của Module 4), không quyết định novelty, không biến similarity thành `EXACT`.
 
@@ -16,7 +14,7 @@ Tham chiếu spec: §2.1 (cấu trúc MeSH), §6 (alignment), §9.4 (cập nhậ
 |---|---|
 | `mesh/models.py` | Bản ghi MeSH gốc: `MeshRecord` (DESCRIPTOR/SCR), `MeshConcept` (preferred + quan hệ NRW/BRD/REL), `MeshTerm`, tree numbers, `MeshSnapshotManifest` (digest) |
 | `mesh/snapshot.py` | `MeshSnapshot` chỉ đọc; `load_mesh_json` (fixture), `load_nlm_xml` (desc/supp XML của NLM, stream), `kg_mesh_records` (chiếu sang KG fixture), `diff_snapshots` |
-| `alignment/inputs.py` | `AlignmentRequest` + adapter cho 2.0 và 1.0; ngữ cảnh theo code point |
+| `alignment/inputs.py` | `AlignmentRequest` + adapter từ `ExtractionResult` 2.0; ngữ cảnh theo code point |
 | `alignment/retrieval.py` | Stage 1: `CandidateIndex` (exact/alias, lexical, embedding), RRF, provenance |
 | `alignment/embedding.py` | `Embedder` + client `/embeddings` tương thích OpenAI (tắt mặc định) |
 | `alignment/adjudication.py` | Stage 2: `RuleAdjudicator` (baseline B3) + `enforce_invariants` |
@@ -107,7 +105,7 @@ Với Module 4/5 (đã thêm, đều tùy chọn nên fixture cũ vẫn hợp l�
 - Event `alignment.completed` (`schemas/alignment_completed.schema.json`).
 - Port `AlignmentKGReader` (liệt kê lexical term/local concept), `AlignmentRepository`; `LocalConceptView.preferred_label`; `ChatCompletion.usage`.
 
-**Khoảng trống tích hợp cần quyết định:** Module 2 xuất `ExtractionResult` **2.0** (cấp document, có modality/qualifier dạng list, evidence link), còn Module 4 nhận **1.0** (cấp chunk). Module 3 nhận cả hai và kết quả alignment dùng chung `mention_id`, nhưng chạy thật M2 → M4 cần hoặc nâng Module 4 lên 2.0, hoặc một converter 2.0 → 1.0. Spec Module 2 §5.4 cấm hạ cấp làm mất assertion/qualifier, nên khuyến nghị nâng Module 4.
+**Tích hợp M2 → M3 → M4:** Module 4/5 đã nâng lên `ExtractionResult` 2.0, nên cùng một kết quả của Module 2 đi qua Module 3 và Module 4 không cần chuyển đổi; contract 1.0 cấp chunk đã bị bỏ.
 
 ## 8. Chạy thử
 

@@ -24,7 +24,7 @@ def setup(lexical_terms=()):
 
 
 def align(harness, builder):
-    batch = harness.service().align_chunk_extraction(builder.build(), chunk_text=builder.chunk_text())
+    batch = harness.service().align_document_extraction(builder.build(), document_text=builder.document_text())
     assert batch.complete
     return batch.results
 

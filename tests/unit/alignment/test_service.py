@@ -21,7 +21,7 @@ from medevolve.domain.schemas import AlignmentResult
 from medevolve.extraction.models import ExtractionResult as M2Result
 
 DENGUE = "mesh:PLACEHOLDER_DENGUE"
-KW = dict(extraction_run_id="ext_align", document_version_id="dv_align", extraction_schema_version="1.0")
+KW = dict(extraction_run_id="ext_align", document_version_id="dv_align")
 
 
 def sha(text: str) -> str:
@@ -167,19 +167,25 @@ def test_module2_abbreviation_is_aligned_through_its_long_form():
     assert {r.mention_id: r for r in no_link.results}["m_abbr"].mapping_type is not MappingType.SYNONYM
 
 
-# --------------------------------------------------- shared contract (1.0)
+# ------------------------------------------- same 2.0 result feeds Module 4
 
 
-def test_chunk_extraction_uses_chunk_text_and_feeds_module4_shape():
+def test_builder_result_aligns_with_document_text_and_feeds_module4():
+    from builders import Harness
+
     ext = ExtractionBuilder()
     ext.mention("m1", "sốt xuất huyết", context="Bệnh sốt xuất huyết lây qua muỗi.")
     ext.mention("m2", "Fever", "SYMPTOM_OR_SIGN", context="Fever is common.")
     extraction = ext.build()
-    h = AlignmentHarness(kg=alignment_kg(lexical_terms=[VI_DENGUE_ALIAS]))
-    batch = h.service().align_chunk_extraction(extraction, chunk_text=ext.chunk_text())
+    kg = alignment_kg(lexical_terms=[VI_DENGUE_ALIAS])
+    h = AlignmentHarness(kg=kg)
+    batch = h.service().align_document_extraction(extraction, document_text=ext.document_text())
     assert batch.complete and [r.mention_id for r in batch.results] == ["m1", "m2"]
     record = h.repository.get(batch.results[0].alignment_run_id)
-    assert record.request.context_source == "CHUNK_TEXT" and "muỗi" in record.request.context
-    assert batch.event.extraction_schema_version == "1.0"
+    assert record.request.context_source == "DOCUMENT_TEXT" and "muỗi" in record.request.context
+    assert batch.event.extraction_schema_version == "2.0"
+    # Module 4 takes the same 2.0 result and these alignments, no conversion in between.
+    proposals = Harness(kg).run(extraction, batch.results)
+    assert {p.subject_ref.id for p in proposals.proposals} == {"m1", "m2"}
     with pytest.raises(ContractViolation):
-        h.service().align_chunk_extraction(extraction, chunk_text="x" * 200)
+        h.service().align_document_extraction(extraction, document_text="x" * 200)

@@ -1,55 +1,89 @@
 {
-  "_note": "Stand-in for modules 1-3 output. Fixture text, not verified medical statements.",
+  "_note": "Stand-in for Module 2 ExtractionResult 2.0 + Module 3 alignments. Fixture text, not verified medical statements.",
   "items": [
     {
       "extraction": {
-        "schema_version": "1.0",
+        "schema_version": "2.0",
         "extraction_run_id": "ext_vi_001",
         "document_version_id": "dv_vi_001",
-        "chunk_id": "chunk_vi_001",
+        "source_id": "src_demo_vi",
         "language": "vi",
+        "input_manifest_hash": "1eef8cd7a2825224edee1c92e9ace40f597860e60987b546a05a8ba7ebe70c0d",
+        "chunk_manifest_hash": "624a7e3920076cc0c73597dfdc45b3c208be6d5fda124011eafe006bd6f47849",
+        "extraction_profile_hash": "410fc72acc95d52d010350785fdeed7105710d2d3a1ba0f3ef1c0dd7fa3ce28b",
         "mentions": [
           {
             "mention_id": "m_001",
             "surface": "Sốt xuất huyết Dengue",
             "entity_type": "DISEASE_OR_SYNDROME",
+            "language": "vi",
             "start_char": 0,
             "end_char": 21,
-            "evidence_id": "ev_001"
+            "origin_chunk_ids": [
+              "chunk_vi_001"
+            ],
+            "evidence_ids": [
+              "ev_001"
+            ]
           },
           {
             "mention_id": "m_002",
             "surface": "sốt xuất huyết",
             "entity_type": "DISEASE_OR_SYNDROME",
+            "language": "vi",
             "start_char": 109,
             "end_char": 123,
-            "evidence_id": "ev_002"
+            "origin_chunk_ids": [
+              "chunk_vi_001"
+            ],
+            "evidence_ids": [
+              "ev_002"
+            ]
           },
           {
             "mention_id": "m_003",
             "surface": "sốt cao",
-            "entity_type": "SIGN_OR_SYMPTOM",
+            "entity_type": "SYMPTOM_OR_SIGN",
+            "language": "vi",
             "start_char": 143,
             "end_char": 150,
-            "evidence_id": "ev_003"
+            "origin_chunk_ids": [
+              "chunk_vi_001"
+            ],
+            "evidence_ids": [
+              "ev_003"
+            ]
           },
           {
             "mention_id": "m_004",
             "surface": "sốt siêu vi",
             "entity_type": "DISEASE_OR_SYNDROME",
+            "language": "vi",
             "start_char": 195,
             "end_char": 206,
-            "evidence_id": "ev_004"
+            "origin_chunk_ids": [
+              "chunk_vi_001"
+            ],
+            "evidence_ids": [
+              "ev_004"
+            ]
           }
         ],
+        "mention_links": [],
         "descriptions": [
           {
             "description_candidate_id": "desc_001",
             "subject_mention_id": "m_001",
             "text": "Sốt xuất huyết Dengue là bệnh truyền nhiễm cấp tính do virus Dengue gây ra.",
+            "description_type": "DEFINITION",
             "language": "vi",
-            "evidence_ids": [
-              "ev_001"
+            "evidence_links": [
+              {
+                "evidence_id": "ev_001",
+                "field_path": "text",
+                "role": "CONTEXT",
+                "stance": "SUPPORTS"
+              }
             ]
           }
         ],
@@ -60,50 +94,144 @@
             "predicate": "HAS_SYMPTOM",
             "object_mention_id": "m_003",
             "polarity": "POSITIVE",
-            "qualifiers": {},
-            "evidence_ids": [
-              "ev_003"
-            ]
+            "modality": "ASSERTED",
+            "statement_kind": "DESCRIPTIVE",
+            "qualifiers": [],
+            "evidence_links": [
+              {
+                "evidence_id": "ev_003",
+                "field_path": "predicate",
+                "role": "RELATION_CUE",
+                "stance": "SUPPORTS"
+              }
+            ],
+            "source_context": {
+              "document_version_id": "dv_vi_001",
+              "source_id": "src_demo_vi",
+              "published_at": null,
+              "updated_at_source": null,
+              "attribution": "DOCUMENT_AUTHOR",
+              "author_stance": "ASSERTS",
+              "citation_refs": []
+            }
           }
         ],
         "evidence_spans": [
           {
             "evidence_id": "ev_001",
-            "chunk_id": "chunk_vi_001",
+            "document_version_id": "dv_vi_001",
             "start_char": 0,
             "end_char": 75,
-            "text_hash": "7aaf0de25a349f26aa19413fd234a1a372cd9c1ec137b2d5276d47eadf656569",
-            "stance": "SUPPORTS"
+            "quote": "Sốt xuất huyết Dengue là bệnh truyền nhiễm cấp tính do virus Dengue gây ra.",
+            "quote_hash": "7aaf0de25a349f26aa19413fd234a1a372cd9c1ec137b2d5276d47eadf656569",
+            "origin_chunk_ids": [
+              "chunk_vi_001"
+            ],
+            "block_ids": [
+              "block_1"
+            ],
+            "raw_locators": [
+              {
+                "artifact_uri": "artifact://sha256/0000000000000000000000000000000000000000000000000000000000000000",
+                "type": "XPATH",
+                "value": "/html/body/article",
+                "parser_version": "html-v1",
+                "mapping_version": "map-v1"
+              }
+            ]
           },
           {
             "evidence_id": "ev_002",
-            "chunk_id": "chunk_vi_001",
+            "document_version_id": "dv_vi_001",
             "start_char": 76,
             "end_char": 124,
-            "text_hash": "23338ec23fc27239cfc2a5b4a8c7fe434c3be200d5337881a3979162094e3403",
-            "stance": "SUPPORTS"
+            "quote": "Ở nhiều nơi bệnh này được gọi là sốt xuất huyết.",
+            "quote_hash": "23338ec23fc27239cfc2a5b4a8c7fe434c3be200d5337881a3979162094e3403",
+            "origin_chunk_ids": [
+              "chunk_vi_001"
+            ],
+            "block_ids": [
+              "block_1"
+            ],
+            "raw_locators": [
+              {
+                "artifact_uri": "artifact://sha256/0000000000000000000000000000000000000000000000000000000000000000",
+                "type": "XPATH",
+                "value": "/html/body/article",
+                "parser_version": "html-v1",
+                "mapping_version": "map-v1"
+              }
+            ]
           },
           {
             "evidence_id": "ev_003",
-            "chunk_id": "chunk_vi_001",
+            "document_version_id": "dv_vi_001",
             "start_char": 125,
             "end_char": 160,
-            "text_hash": "76b019fb975a42350b1cd9fa0148a3177b704409c28dc2de9de577bafa4f76df",
-            "stance": "SUPPORTS"
+            "quote": "Người bệnh thường sốt cao đột ngột.",
+            "quote_hash": "76b019fb975a42350b1cd9fa0148a3177b704409c28dc2de9de577bafa4f76df",
+            "origin_chunk_ids": [
+              "chunk_vi_001"
+            ],
+            "block_ids": [
+              "block_1"
+            ],
+            "raw_locators": [
+              {
+                "artifact_uri": "artifact://sha256/0000000000000000000000000000000000000000000000000000000000000000",
+                "type": "XPATH",
+                "value": "/html/body/article",
+                "parser_version": "html-v1",
+                "mapping_version": "map-v1"
+              }
+            ]
           },
           {
             "evidence_id": "ev_004",
-            "chunk_id": "chunk_vi_001",
+            "document_version_id": "dv_vi_001",
             "start_char": 161,
             "end_char": 207,
-            "text_hash": "e3b49bd1e6b90f366a52aa3eefc1f0b3fb007813c2708e598ed47fa17b880bb0",
-            "stance": "SUPPORTS"
+            "quote": "Nhiều người nhầm lẫn bệnh này với sốt siêu vi.",
+            "quote_hash": "e3b49bd1e6b90f366a52aa3eefc1f0b3fb007813c2708e598ed47fa17b880bb0",
+            "origin_chunk_ids": [
+              "chunk_vi_001"
+            ],
+            "block_ids": [
+              "block_1"
+            ],
+            "raw_locators": [
+              {
+                "artifact_uri": "artifact://sha256/0000000000000000000000000000000000000000000000000000000000000000",
+                "type": "XPATH",
+                "value": "/html/body/article",
+                "parser_version": "html-v1",
+                "mapping_version": "map-v1"
+              }
+            ]
           }
         ],
+        "coverage": {
+          "required_units": 1,
+          "passed_units": 1,
+          "empty_valid_units": 0,
+          "unresolved_units": 0
+        },
+        "gate_report": {
+          "status": "PASS",
+          "issues": []
+        },
+        "uncertainty_notes": [],
         "model_metadata": {
+          "provider": "stub",
           "model_id": "stub-extractor",
-          "prompt_version": "extraction-v1",
-          "schema_version": "1.0"
+          "model_revision": "fixture-v1",
+          "prompt_hash": "1facaab34759cdf5b3a2e529baa2ee5ecd05a8a6f979e549305f688905cd0677",
+          "examples_hash": "d83331123f7b70d8a7639d1506dc6b2a663e0413afafae697b32b1cfdcd283f9",
+          "schema_hash": "54d15e854aaff4c8d1cf7070ec4d3337c6e61809206fd73015da2fdfcf20d1fc",
+          "registry_hash": "c08803baa052c860d21780c84ea0fc84ffcbdf66c9768a19117c35d2f4ee17a5",
+          "parameters": {},
+          "tool_versions": {},
+          "trace_uri": "artifact://sha256/0000000000000000000000000000000000000000000000000000000000000000"
         }
       },
       "alignments": [
@@ -213,37 +341,59 @@
     },
     {
       "extraction": {
-        "schema_version": "1.0",
+        "schema_version": "2.0",
         "extraction_run_id": "ext_zh_001",
         "document_version_id": "dv_zh_001",
-        "chunk_id": "chunk_zh_001",
+        "source_id": "src_demo_zh",
         "language": "zh",
+        "input_manifest_hash": "1eef8cd7a2825224edee1c92e9ace40f597860e60987b546a05a8ba7ebe70c0d",
+        "chunk_manifest_hash": "624a7e3920076cc0c73597dfdc45b3c208be6d5fda124011eafe006bd6f47849",
+        "extraction_profile_hash": "410fc72acc95d52d010350785fdeed7105710d2d3a1ba0f3ef1c0dd7fa3ce28b",
         "mentions": [
           {
             "mention_id": "m_101",
             "surface": "登革热",
             "entity_type": "DISEASE_OR_SYNDROME",
+            "language": "zh",
             "start_char": 0,
             "end_char": 3,
-            "evidence_id": "ev_101"
+            "origin_chunk_ids": [
+              "chunk_zh_001"
+            ],
+            "evidence_ids": [
+              "ev_101"
+            ]
           },
           {
             "mention_id": "m_102",
             "surface": "发热",
-            "entity_type": "SIGN_OR_SYMPTOM",
+            "entity_type": "SYMPTOM_OR_SIGN",
+            "language": "zh",
             "start_char": 27,
             "end_char": 29,
-            "evidence_id": "ev_102"
+            "origin_chunk_ids": [
+              "chunk_zh_001"
+            ],
+            "evidence_ids": [
+              "ev_102"
+            ]
           }
         ],
+        "mention_links": [],
         "descriptions": [
           {
             "description_candidate_id": "desc_101",
             "subject_mention_id": "m_101",
             "text": "登革热是由登革病毒引起的急性传染病。",
+            "description_type": "DEFINITION",
             "language": "zh",
-            "evidence_ids": [
-              "ev_101"
+            "evidence_links": [
+              {
+                "evidence_id": "ev_101",
+                "field_path": "text",
+                "role": "CONTEXT",
+                "stance": "SUPPORTS"
+              }
             ]
           }
         ],
@@ -254,34 +404,98 @@
             "predicate": "HAS_SYMPTOM",
             "object_mention_id": "m_102",
             "polarity": "POSITIVE",
-            "qualifiers": {},
-            "evidence_ids": [
-              "ev_102"
-            ]
+            "modality": "ASSERTED",
+            "statement_kind": "DESCRIPTIVE",
+            "qualifiers": [],
+            "evidence_links": [
+              {
+                "evidence_id": "ev_102",
+                "field_path": "predicate",
+                "role": "RELATION_CUE",
+                "stance": "SUPPORTS"
+              }
+            ],
+            "source_context": {
+              "document_version_id": "dv_zh_001",
+              "source_id": "src_demo_zh",
+              "published_at": null,
+              "updated_at_source": null,
+              "attribution": "DOCUMENT_AUTHOR",
+              "author_stance": "ASSERTS",
+              "citation_refs": []
+            }
           }
         ],
         "evidence_spans": [
           {
             "evidence_id": "ev_101",
-            "chunk_id": "chunk_zh_001",
+            "document_version_id": "dv_zh_001",
             "start_char": 0,
             "end_char": 18,
-            "text_hash": "99e53ffedfff4f24d7dde002e500cc091d5a8e9d5c3a93c1fff45aa22cfe7842",
-            "stance": "SUPPORTS"
+            "quote": "登革热是由登革病毒引起的急性传染病。",
+            "quote_hash": "99e53ffedfff4f24d7dde002e500cc091d5a8e9d5c3a93c1fff45aa22cfe7842",
+            "origin_chunk_ids": [
+              "chunk_zh_001"
+            ],
+            "block_ids": [
+              "block_1"
+            ],
+            "raw_locators": [
+              {
+                "artifact_uri": "artifact://sha256/0000000000000000000000000000000000000000000000000000000000000000",
+                "type": "XPATH",
+                "value": "/html/body/article",
+                "parser_version": "html-v1",
+                "mapping_version": "map-v1"
+              }
+            ]
           },
           {
             "evidence_id": "ev_102",
-            "chunk_id": "chunk_zh_001",
+            "document_version_id": "dv_zh_001",
             "start_char": 19,
             "end_char": 30,
-            "text_hash": "14d4eee0a671119254e6be4b88c839143ce06a7f2c42562c2bdcfda574c95aec",
-            "stance": "SUPPORTS"
+            "quote": "患者常见症状包括发热。",
+            "quote_hash": "14d4eee0a671119254e6be4b88c839143ce06a7f2c42562c2bdcfda574c95aec",
+            "origin_chunk_ids": [
+              "chunk_zh_001"
+            ],
+            "block_ids": [
+              "block_1"
+            ],
+            "raw_locators": [
+              {
+                "artifact_uri": "artifact://sha256/0000000000000000000000000000000000000000000000000000000000000000",
+                "type": "XPATH",
+                "value": "/html/body/article",
+                "parser_version": "html-v1",
+                "mapping_version": "map-v1"
+              }
+            ]
           }
         ],
+        "coverage": {
+          "required_units": 1,
+          "passed_units": 1,
+          "empty_valid_units": 0,
+          "unresolved_units": 0
+        },
+        "gate_report": {
+          "status": "PASS",
+          "issues": []
+        },
+        "uncertainty_notes": [],
         "model_metadata": {
+          "provider": "stub",
           "model_id": "stub-extractor",
-          "prompt_version": "extraction-v1",
-          "schema_version": "1.0"
+          "model_revision": "fixture-v1",
+          "prompt_hash": "1facaab34759cdf5b3a2e529baa2ee5ecd05a8a6f979e549305f688905cd0677",
+          "examples_hash": "d83331123f7b70d8a7639d1506dc6b2a663e0413afafae697b32b1cfdcd283f9",
+          "schema_hash": "54d15e854aaff4c8d1cf7070ec4d3337c6e61809206fd73015da2fdfcf20d1fc",
+          "registry_hash": "c08803baa052c860d21780c84ea0fc84ffcbdf66c9768a19117c35d2f4ee17a5",
+          "parameters": {},
+          "tool_versions": {},
+          "trace_uri": "artifact://sha256/0000000000000000000000000000000000000000000000000000000000000000"
         }
       },
       "alignments": [

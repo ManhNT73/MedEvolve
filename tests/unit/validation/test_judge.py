@@ -38,7 +38,7 @@ def _description(pl: Pipeline, text: str, evidence_text: str | None = None):
 def _claim(pl: Pipeline, evidence_text: str, qualifiers=None, predicate="HAS_SYMPTOM"):
     ext = ExtractionBuilder()
     ext.mention("m1", "Sốt xuất huyết Dengue")
-    ext.mention("m2", "sốt", entity_type="SIGN_OR_SYMPTOM")
+    ext.mention("m2", "sốt", entity_type="SYMPTOM_OR_SIGN")
     ext.claim("c1", "m1", predicate, "m2", qualifiers=qualifiers, evidence_text=evidence_text)
     return one(pl.enrich(ext, [alignment("m1", "EXACT", DENGUE), alignment("m2", "EXACT", FEVER)]),
                UpdateAction.ENRICH_CLAIM)
@@ -166,7 +166,7 @@ def test_malformed_answers_are_not_cached():
 
 
 def test_judge_same_as_extractor_is_flagged():
-    pl = Pipeline(judge=LLMSemanticJudge(FakeChat(judge_reply("SUPPORTS")), JudgeConfig(kind="llm", model="stub")))
-    p = _claim(pl, "Người bệnh thường bị sốt.")  # builders' extractor model_id is "stub"
+    pl = Pipeline(judge=LLMSemanticJudge(FakeChat(judge_reply("SUPPORTS")), JudgeConfig(kind="llm", model="stub-extractor")))
+    p = _claim(pl, "Người bệnh thường bị sốt.")  # builders' extractor model_id is "stub-extractor"
     out = pl.validator().validate(p.proposal_id)
     assert "JUDGE_SAME_MODEL_AS_EXTRACTOR" in out.result.gate(GateId.V4_SEMANTIC).codes

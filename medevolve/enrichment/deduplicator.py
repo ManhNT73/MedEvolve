@@ -30,8 +30,11 @@ def description_dedup_key(target: Ref, description_type: str, content_hash: str,
     return stable_hash(["DESCRIPTION", target.key(), description_type, content_hash, language.value])
 
 
-def claim_dedup_key(subject: Ref, predicate: str, obj: Ref, polarity: Polarity, qualifiers_hash: str) -> str:
-    return stable_hash(["CLAIM", subject.key(), predicate, obj.key(), polarity.value, qualifiers_hash])
+def claim_dedup_key(
+    subject: Ref, predicate: str, obj: Ref, polarity: Polarity, modality: str, qualifiers_hash: str
+) -> str:
+    """§7.4 claim key + the source's modality: "may cause" and "causes" are different statements."""
+    return stable_hash(["CLAIM", subject.key(), predicate, obj.key(), polarity.value, modality, qualifiers_hash])
 
 
 def provisional_dedup_key(label_norm: str, language: Language, entity_type: str) -> str:
@@ -83,19 +86,31 @@ def lookup_description(
 
 
 def lookup_claims(
-    kg: KGSnapshotReader, subject: Ref, predicate: str, obj: Ref, polarity: Polarity, qualifiers_hash: str
+    kg: KGSnapshotReader,
+    subject: Ref,
+    predicate: str,
+    obj: Ref,
+    polarity: Polarity,
+    qualifiers_hash: str,
+    modality: str = "ASSERTED",
 ) -> ClaimLookup:
-    """Dedup must consider polarity and qualifiers, not only S/P/O (§14.3)."""
+    """Dedup must consider polarity, qualifiers and modality, not only S/P/O (§14.3).
+
+    Different conditions or a different modality -> a related, separate claim; same conditions and
+    opposite polarity -> a potential conflict; everything equal -> the same claim.
+    """
     exact: ClaimView | None = None
     conflicting: list[ClaimView] = []
     related: list[ClaimView] = []
     for claim in sorted(kg.find_claims(subject, predicate, obj), key=lambda c: c.claim_id):
         if claim.qualifiers_hash != qualifiers_hash:
             related.append(claim)
-        elif claim.polarity == polarity:
-            exact = exact or claim
-        else:
+        elif claim.polarity != polarity:
             conflicting.append(claim)
+        elif claim.modality != modality:
+            related.append(claim)
+        else:
+            exact = exact or claim
     return ClaimLookup(exact=exact, conflicting=tuple(conflicting), related=tuple(related))
 
 

@@ -35,7 +35,7 @@ CLINICIAN = dict(reviewer_id="dr_a", role=ActorRole.CLINICAL_REVIEWER)
 def _doc(pl: Pipeline, predicate="TREATMENT_CONTEXT"):
     ext = ExtractionBuilder()
     ext.mention("m1", "Sốt xuất huyết Dengue")
-    ext.mention("m2", "sốt", entity_type="SIGN_OR_SYMPTOM")
+    ext.mention("m2", "sốt", entity_type="SYMPTOM_OR_SIGN")
     ext.mention("m3", "sốt siêu vi")
     ext.description("d1", "m1", "Mô tả ví dụ cho fixture.")
     ext.claim("c1", "m1", predicate, "m2")
@@ -195,7 +195,7 @@ def test_reopen_is_allowed_only_for_judge_rejections():
     # Evidence-span failures are invariants, not opinions.
     pl2 = Pipeline()
     lexical = _lexical(_doc(pl2))
-    pl2.upstream._chunks.clear()
+    pl2.upstream._texts.clear()
     pl2.validator().validate(lexical.proposal_id)
     with pytest.raises(ReviewConflict):
         pl2.reviewer().reopen(lexical.proposal_id, actor_id="dr_a", role=ActorRole.CLINICAL_REVIEWER, reason="x")

@@ -4,7 +4,7 @@ Tham chiếu spec: §7 (nhiệm vụ, action space, policy, dedup), §11.2–§1
 
 ## 1. Ranh giới
 
-- **Input:** `ExtractionResult` (Module 2) + các `AlignmentResult` của từng mention (Module 3) + **một** KG snapshot cố định cho cả batch + proposal ledger.
+- **Input:** `ExtractionResult` **2.0** của Module 2 (cấp document; contract do Module 2 sở hữu, `medevolve.extraction.models`, re-export ở `domain/schemas.py`) + các `AlignmentResult` của từng mention (Module 3) + **một** KG snapshot cố định cho cả batch + proposal ledger.
 - **Output:** các `UpdateProposal` nguyên tử (trạng thái `READY_FOR_VALIDATION`) + event `proposal.created` qua outbox.
 - **Không làm:** không ghi KG, không quyết định accept/reject cuối cùng (Module 5), không gọi LLM ở MVP.
 
@@ -14,7 +14,8 @@ Vì Module 4 chỉ phụ thuộc vào hợp đồng dữ liệu, có thể phát
 
 | File | Vai trò |
 |---|---|
-| `domain/schemas.py` | Hợp đồng input: `ExtractionResult`, `AlignmentResult` (strict, `schema_version="1.0"`) |
+| `domain/schemas.py` | Hợp đồng input: re-export `ExtractionResult` 2.0 của Module 2; `AlignmentResult` (strict, `schema_version="1.0"`) |
+| `domain/extraction.py` | Đọc 2.0: evidence mà record trích dẫn, stance theo evidence link, term type từ `ABBREVIATION_OF` |
 | `domain/proposal.py` | `UpdateProposal` + payload có kiểu cho từng action |
 | `domain/policies.py` | `assert_no_official_mesh_mutation` — Module 6 phải gọi lại trước khi apply |
 | `domain/ports.py` | Interface `KGSnapshotReader`, `ProposalLedger`, `Outbox` |
@@ -37,9 +38,9 @@ Vì Module 4 chỉ phụ thuộc vào hợp đồng dữ liệu, có thể phát
 
 Ràng buộc nạp config: chỉ `EXACT/SYNONYM` được phép link; `EXACT/SYNONYM` không được tạo provisional.
 
-**Description:** subject đã resolve → `ENRICH_DESCRIPTION` (dedup theo target/type/hash nội dung/ngôn ngữ); chưa resolve → `VERIFY_MORE` với `depends_on`; không evidence → `REJECT`.
+**Description:** subject đã resolve → `ENRICH_DESCRIPTION` (dedup theo target/type/hash nội dung/ngôn ngữ); chưa resolve → `VERIFY_MORE` với `depends_on`; mọi evidence link đều `CONTEXT_ONLY` → `REJECT` (`UNSUPPORTED_EXTRACTION`). `description_type` lấy từ Module 2 (`DEFINITION`/`CHARACTERIZATION`).
 
-**Claim:** không evidence / `UNSUPPORTED_EXTRACTION` → `REJECT`; predicate ngoài tập MVP → `REJECT`; endpoint chưa resolve → `VERIFY_MORE`; trùng S/P/O + polarity + qualifiers → `ATTACH_EVIDENCE`/`NO_OP`; khác qualifiers → claim mới kèm `related_claim_ids`; cùng qualifiers khác polarity → claim mới kèm `conflicting_claim_ids` + cờ `POTENTIAL_CONFLICT` (risk HIGH); predicate high-risk → cờ `HIGH_RISK_CLAIM` (risk HIGH).
+**Claim:** chỉ có evidence `CONTEXT_ONLY` → `REJECT`; predicate ngoài tập của Module 4 → `REJECT`; modality/statement kind ngoài `storable_modalities`/`storable_statement_kinds` (vd. `HYPOTHETICAL`, `RESEARCH_QUESTION`) → `REJECT` (`ASSERTION_NOT_STORABLE`); `RECOMMENDATION` → cờ `HIGH_RISK_CLAIM`; `author_stance=REFUTES` hoặc evidence link `REFUTES` → cờ `MIXED_EVIDENCE_STANCE` (risk HIGH); endpoint chưa resolve → `VERIFY_MORE`; trùng S/P/O + polarity + modality + qualifiers → `ATTACH_EVIDENCE`/`NO_OP`; khác qualifiers hoặc khác modality → claim mới kèm `related_claim_ids`; cùng qualifiers khác polarity → claim mới kèm `conflicting_claim_ids` + cờ `POTENTIAL_CONFLICT` (risk HIGH); predicate high-risk → cờ `HIGH_RISK_CLAIM` (risk HIGH).
 
 `risk_hint` và `review_flags` chỉ là gợi ý; Module 5 quyết định `risk_level` và trạng thái cuối.
 
@@ -54,10 +55,10 @@ Ràng buộc nạp config: chỉ `EXACT/SYNONYM` được phép link; `EXACT/SYN
 
 Với Module 2/3:
 
-- `Mention.term_type` (tùy chọn), `DescriptionCandidate.description_type` (tùy chọn).
-- Schema `ClaimCandidate` (spec §11.2 để `claims: []`): `subject_mention_id`, `predicate`, `object_mention_id`, `polarity`, `qualifiers`, `evidence_ids`, `extraction_status`.
+- Input là `ExtractionResult` 2.0 của Module 2 (đã chốt; bản 1.0 cấp chunk ở §11.2 không còn được nhận). Payload `ENRICH_CLAIM` giữ `modality`, `statement_kind`, `author_stance`, `attribution` và `qualifiers` dạng list (`type`, `value_text`, `applies_to`, `evidence_ids`); modality là một phần dedup key của claim.
+- `term_type` suy ra từ link `ABBREVIATION_OF` của Module 2 (`ABBREVIATION`), mặc định `default_term_type`.
 - URI concept: `mesh:<ID>` / `http://id.nlm.nih.gov/mesh/...` cho MeSH, `MEDE:LC:<UUID>` cho local concept.
-- `text_hash` của evidence là SHA-256 hex thật; offset là Unicode code point.
+- Evidence: `quote_hash` = SHA-256 của quote; offset là Unicode code point tuyệt đối trong văn bản chuẩn hóa của document version.
 
 Với Module 5/6:
 

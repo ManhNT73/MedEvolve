@@ -36,14 +36,12 @@
       "status": "CURRENT"
     }
   ],
-  "chunks": [
+  "document_texts": [
     {
-      "chunk_id": "chunk_vi_001",
       "document_version_id": "dv_vi_001",
       "text": "Sốt xuất huyết Dengue là bệnh truyền nhiễm cấp tính do virus Dengue gây ra. Ở nhiều nơi bệnh này được gọi là sốt xuất huyết. Người bệnh thường sốt cao đột ngột. Nhiều người nhầm lẫn bệnh này với sốt siêu vi."
     },
     {
-      "chunk_id": "chunk_zh_001",
       "document_version_id": "dv_zh_001",
       "text": "登革热是由登革病毒引起的急性传染病。\n患者常见症状包括发热。"
     }

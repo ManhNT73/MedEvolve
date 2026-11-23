@@ -39,6 +39,10 @@ class DecisionPolicy(Protocol):
 
     def is_high_risk_predicate(self, predicate: str) -> bool: ...
 
+    def is_storable_assertion(self, modality: str, statement_kind: str) -> bool: ...
+
+    def is_high_risk_statement_kind(self, statement_kind: str) -> bool: ...
+
     def base_risk(self, action: UpdateAction) -> RiskLevel: ...
 
 
@@ -68,6 +72,12 @@ class RuleBasedDecisionPolicy:
 
     def is_high_risk_predicate(self, predicate: str) -> bool:
         return predicate in self.config.high_risk_predicates
+
+    def is_storable_assertion(self, modality: str, statement_kind: str) -> bool:
+        return modality in self.config.storable_modalities and statement_kind in self.config.storable_statement_kinds
+
+    def is_high_risk_statement_kind(self, statement_kind: str) -> bool:
+        return statement_kind in self.config.high_risk_statement_kinds
 
     def base_risk(self, action: UpdateAction) -> RiskLevel:
         return self.config.base_risk[action]

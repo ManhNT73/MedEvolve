@@ -43,6 +43,7 @@ from medevolve.domain.enums import (
     ValidationDecision,
 )
 from medevolve.domain.errors import OfficialMeshMutationError
+from medevolve.domain.extraction import claim_evidence, description_evidence
 from medevolve.domain.hashing import local_concept_id_from_key, proposal_id_from_key, sha256_hex
 from medevolve.domain.normalization import (
     description_content_hash,
@@ -177,8 +178,8 @@ def v0_schema(ctx: GateContext) -> GateResult:
     language = p.payload.get("language")
     if language is not None and language not in supported:
         g.fail("UNSUPPORTED_LANGUAGE", D.REJECTED, language=language)
-    if ctx.inputs.extraction is not None and ctx.inputs.extraction.language.value not in supported:
-        g.fail("UNSUPPORTED_LANGUAGE", D.REJECTED, language=ctx.inputs.extraction.language.value)
+    if ctx.inputs.extraction is not None and ctx.inputs.extraction.language not in supported:
+        g.fail("UNSUPPORTED_LANGUAGE", D.REJECTED, language=ctx.inputs.extraction.language)
     return g.result()
 
 
@@ -199,13 +200,14 @@ def v1_evidence(ctx: GateContext) -> GateResult:
     for ev in inp.evidence.values():
         if ev.span is None:
             g.fail("EVIDENCE_NOT_IN_EXTRACTION", D.REJECTED, evidence_id=ev.evidence_id)
-        elif ev.chunk is None:
-            g.fail("SOURCE_TEXT_NOT_FOUND", D.REJECTED, evidence_id=ev.evidence_id, chunk_id=ev.span.chunk_id)
-        elif sha256_hex(ev.chunk.text) != ev.chunk.text_hash:
-            g.fail("CHUNK_HASH_MISMATCH", D.REJECTED, chunk_id=ev.chunk.chunk_id)
+        elif ev.document is None:
+            g.fail("SOURCE_TEXT_NOT_FOUND", D.REJECTED, evidence_id=ev.evidence_id,
+                   document_version_id=ev.span.document_version_id)
+        elif sha256_hex(ev.document.text) != ev.document.text_hash:
+            g.fail("DOCUMENT_TEXT_HASH_MISMATCH", D.REJECTED, document_version_id=ev.document.document_version_id)
         elif ev.quote is None:
             g.fail("EVIDENCE_OFFSET_OUT_OF_RANGE", D.REJECTED, evidence_id=ev.evidence_id)
-        elif sha256_hex(ev.quote) != ev.span.text_hash:
+        elif ev.quote != ev.span.quote or sha256_hex(ev.quote) != ev.span.quote_hash:
             # Offsets are code points on the fixed normalized text; any drift is a mis-quote.
             g.fail("EVIDENCE_HASH_MISMATCH", D.REJECTED, evidence_id=ev.evidence_id)
 
@@ -223,13 +225,14 @@ def _fidelity(g: _Gate, ctx: GateContext) -> None:
         if m is None:
             g.fail("MENTION_NOT_FOUND", D.REJECTED, mention_id=p.subject_ref.id)
             return
-        ev = inp.evidence.get(m.evidence_id)
-        if ev is None:
-            g.fail("MENTION_EVIDENCE_NOT_CITED", D.REJECTED, evidence_id=m.evidence_id)
-        elif ev.chunk is not None and ev.span is not None:
-            if ev.chunk.text[m.start_char : m.end_char] != m.surface:
+        cited = [inp.evidence[e] for e in m.evidence_ids if e in inp.evidence]
+        located = [ev for ev in cited if ev.document is not None and ev.span is not None]
+        if not cited:
+            g.fail("MENTION_EVIDENCE_NOT_CITED", D.REJECTED, evidence_ids=list(m.evidence_ids))
+        elif located:
+            if located[0].document.text[m.start_char : m.end_char] != m.surface:
                 g.fail("MENTION_OFFSET_MISMATCH", D.REJECTED, mention_id=m.mention_id)
-            if not (ev.span.start_char <= m.start_char and m.end_char <= ev.span.end_char):
+            if not any(ev.span.start_char <= m.start_char and m.end_char <= ev.span.end_char for ev in located):
                 g.fail("MENTION_OUTSIDE_EVIDENCE", D.REJECTED, mention_id=m.mention_id)
         surface = p.payload.get("surface", p.payload.get("preferred_label"))
         if surface is not None and surface != m.surface:
@@ -239,7 +242,7 @@ def _fidelity(g: _Gate, ctx: GateContext) -> None:
         if d is None:
             g.fail("DESCRIPTION_CANDIDATE_NOT_FOUND", D.REJECTED)
             return
-        if not set(p.evidence_ids) <= set(d.evidence_ids):
+        if not set(p.evidence_ids) <= set(description_evidence(d)):
             g.fail("EVIDENCE_NOT_OF_CANDIDATE", D.REJECTED)
         if p.action is A.ENRICH_DESCRIPTION and (p.payload["text"] != d.text or p.payload["language"] != d.language):
             g.fail("PAYLOAD_TEXT_MISMATCH", D.REJECTED)
@@ -248,15 +251,18 @@ def _fidelity(g: _Gate, ctx: GateContext) -> None:
         if c is None:
             g.fail("CLAIM_CANDIDATE_NOT_FOUND", D.REJECTED)
             return
-        if not set(p.evidence_ids) <= set(c.evidence_ids):
+        if not set(p.evidence_ids) <= set(claim_evidence(c)):
             g.fail("EVIDENCE_NOT_OF_CANDIDATE", D.REJECTED)
-        if c.extraction_status.value != "SUPPORTED":
+        if c.extraction_status != "READY_FOR_ALIGNMENT":
             g.fail("UNSUPPORTED_EXTRACTION", D.REJECTED)
         if p.action is A.ENRICH_CLAIM:
             pl = p.payload
-            if pl["predicate"] != c.predicate or pl["polarity"] != c.polarity:
+            extracted = (c.predicate, c.polarity, c.modality, c.statement_kind, c.source_context.author_stance)
+            proposed = (pl["predicate"], pl["polarity"], pl.get("modality"), pl.get("statement_kind"), pl.get("author_stance"))
+            if proposed != extracted:
+                # Includes the assertion (modality, statement kind, author stance): "may" must not become "does".
                 g.fail("CLAIM_CHANGED_FROM_EXTRACTION", D.REJECTED)
-            if normalize_qualifiers(pl.get("qualifiers", {})) != normalize_qualifiers(c.qualifiers):
+            if normalize_qualifiers(pl.get("qualifiers", [])) != normalize_qualifiers(c.qualifiers):
                 g.fail("QUALIFIERS_NOT_PRESERVED", D.REJECTED)
 
 
@@ -270,7 +276,7 @@ def v2_provenance(ctx: GateContext) -> tuple[GateResult, TemporalStatus, bool]:
         return _skipped(GateId.V2_PROVENANCE, "NO_EVIDENCE_CITED"), TemporalStatus.UNKNOWN, False
 
     for ev in inp.evidence.values():
-        if ev.chunk is not None and ev.chunk.document_version_id != p.document_version_id:
+        if ev.span is not None and ev.span.document_version_id != p.document_version_id:
             g.fail("EVIDENCE_FROM_OTHER_DOCUMENT_VERSION", D.REJECTED, evidence_id=ev.evidence_id)
 
     version = inp.versions.get(p.document_version_id)
@@ -406,7 +412,7 @@ def _alignment_supports_link(g: _Gate, ctx: GateContext) -> None:
         and p.target_ref.kind is RefKind.LOCAL_CONCEPT
         and m is not None
         and inp.extraction is not None
-        and p.target_ref.id == _provisional_id(m.surface, inp.extraction.language.value, m.entity_type)
+        and p.target_ref.id == _provisional_id(m.surface, inp.extraction.language, m.entity_type)
     ):
         g.details["link_basis"] = "PROVISIONAL_LABEL_IDENTITY"
         return
@@ -474,10 +480,14 @@ def _judge_request(ctx: GateContext) -> JudgeRequest | None:
             "predicate": p.payload["predicate"],
             "object": o.surface if o else None,
             "polarity": p.payload["polarity"],
-            "qualifiers": p.payload.get("qualifiers", {}),
+            "modality": p.payload.get("modality"),
+            "statement_kind": p.payload.get("statement_kind"),
+            "qualifiers": [
+                {k: q[k] for k in ("type", "value_text", "applies_to")} for q in p.payload.get("qualifiers", [])
+            ],
         }
         kind = "CLAIM"
-    return JudgeRequest(item_kind=kind, language=inp.extraction.language, statement=statement, evidence=quotes)
+    return JudgeRequest(item_kind=kind, language=Language(inp.extraction.language), statement=statement, evidence=quotes)
 
 
 # ------------------------------------------------------------------- V5
@@ -488,7 +498,10 @@ def v5_risk(ctx: GateContext, temporal: TemporalStatus, corroboration: Corrobora
     p, cfg = ctx.proposal, ctx.config
     levels = [cfg.base_risk[p.action], p.risk_hint]
     levels += [cfg.flag_risk[f] for f in p.review_flags if f in cfg.flag_risk]
-    high_risk_claim = p.action is A.ENRICH_CLAIM and p.payload["predicate"] in cfg.high_risk_predicates
+    high_risk_claim = p.action is A.ENRICH_CLAIM and (
+        p.payload["predicate"] in cfg.high_risk_predicates
+        or p.payload.get("statement_kind") in cfg.high_risk_statement_kinds
+    )
     if high_risk_claim:
         levels.append(RiskLevel.HIGH)
     if corroboration is CorroborationStatus.CONFLICTING:
@@ -552,6 +565,8 @@ def v6_graph_integrity(ctx: GateContext) -> tuple[GateResult, CorroborationStatu
         for claim in kg.find_claims(subject, pl["predicate"], obj):
             if claim.qualifiers_hash != pl["qualifiers_hash"]:
                 continue
+            if claim.polarity.value == pl["polarity"] and claim.modality != pl.get("modality", "ASSERTED"):
+                continue  # same relation stated with another modality: a separate claim
             if claim.polarity.value == pl["polarity"]:
                 g.fail("DUPLICATE_IN_KG", D.REJECTED, claim_id=claim.claim_id)
             else:

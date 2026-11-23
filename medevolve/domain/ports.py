@@ -52,6 +52,7 @@ class ClaimView:
     polarity: Polarity
     qualifiers_hash: str
     evidence_ids: frozenset[str] = field(default_factory=frozenset)
+    modality: str = "ASSERTED"
 
 
 @dataclass(frozen=True)
@@ -164,10 +165,10 @@ VersionStatus = Literal["CURRENT", "SUPERSEDED", "SOURCE_REMOVED", "RETRACTED"]
 
 
 @dataclass(frozen=True)
-class ChunkView:
-    """Module 1 `DocumentChunk`: evidence offsets are code points into `text` (§11.2)."""
+class DocumentTextView:
+    """Module 1 normalized document text of one version. Module 2 2.0 evidence offsets are Unicode
+    code points into `text` (document-absolute, `offset_origin=normalized_document`)."""
 
-    chunk_id: str
     document_version_id: str
     text: str
     text_hash: str
@@ -202,7 +203,7 @@ class UpstreamRecords(Protocol):
 
     def get_alignment(self, alignment_run_id: str) -> AlignmentResult | None: ...
 
-    def get_chunk(self, chunk_id: str) -> ChunkView | None: ...
+    def get_document_text(self, document_version_id: str) -> DocumentTextView | None: ...
 
     def get_document_version(self, document_version_id: str) -> DocumentVersionView | None: ...
 
