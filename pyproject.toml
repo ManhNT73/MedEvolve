@@ -15,12 +15,14 @@ test = ["pytest>=8,<10"]
 
 [project.scripts]
 medevolve-ingest = "medevolve.ingestion.cli:main"
+medevolve-extract = "medevolve.extraction.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["medevolve*"]
 
 [tool.setuptools.package-data]
 "medevolve.ingestion" = ["migrations/*.sql", "prompts/*.txt"]
+"medevolve.extraction" = ["prompts/*.txt", "prompts/*.json", "rules/*.yaml", "ui/*.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
