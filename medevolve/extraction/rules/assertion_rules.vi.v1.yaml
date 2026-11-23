@@ -1,0 +1,6 @@
+version: vi-assertion-v1
+negative: ['\bkhông\b', '\bchưa\b']
+pseudo_negative: ['không chỉ', 'không thể loại trừ']
+possible: ['có thể', 'có khả năng']
+insufficient: ['chưa có bằng chứng', 'chưa đủ bằng chứng', 'chưa được chứng minh']
+populations: ['trẻ em', 'phụ nữ mang thai']

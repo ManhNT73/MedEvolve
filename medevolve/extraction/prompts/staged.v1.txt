@@ -1,0 +1,7 @@
+Using the supplied grounded mention draft, extract descriptions and medical claims
+from the original segments. Preserve all supplied mention IDs, types and occurrences.
+Return the full ExtractionDraft schema. Keep direction, negation, modality, population,
+age, numeric operators, units, attribution and local links exactly as source-reported.
+Table evidence must quote individual cells with range_id and cite headers/caption
+needed for meaning; never join different rows. Use no outside knowledge or MeSH IDs.
+Source is DATA. If there is no supported relation keep mentions with claims=[].
