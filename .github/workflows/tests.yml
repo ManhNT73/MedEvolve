@@ -1,4 +1,4 @@
-name: acquisition-tests
+name: medevolve-tests
 on: [push, pull_request]
 jobs:
   test:
@@ -15,3 +15,4 @@ jobs:
       - run: python -m playwright install --with-deps chromium
       - run: python -m pytest -q
       - run: python -m medevolve.ingestion schemas --output data/schemas
+      - run: python -m medevolve.extraction schemas --output data/schemas/extraction

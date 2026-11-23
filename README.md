@@ -83,8 +83,35 @@ M?i l??t test c? th? m?c ri?ng trong `data/pytest-runs/` ?? tr?nh l?i ACL Window
 
 Pilot ngu?n th?t ?? x?c minh m?t l??t Full: 5 b?i YouMed, 349 chunks, consumer
 idempotent. Ch?a suy r?ng k?t qu? n?y sang to?n website ho?c ngu?n kh?c.
-OCR v? Extraction/MeSH/KG thu?c ph?m vi ch?a tri?n khai.
+OCR, MeSH alignment và ghi KG chưa triển khai; runtime M2 được mô tả bên dưới.
 
 ??c t? g?c: [pipeline](MedEvolve_Pipeline_Implementation_Spec_v1.0.md),
 [Module 1](docs/Module_1_Monitoring_Acquisition_Functional_Spec_v1.0.md),
 [Module 2](docs/Module_2_Extraction_Functional_Spec_v1.0.md).
+
+## Module 2 — extraction agent và baselines
+
+Đã có contracts/intake, OpenRouter backend, shared pilot budget ledger, exact
+grounding, semantic checker, VI/ZH assertion gates và atomic result/outbox commit.
+Runtime hỗ trợ `EXT-B1-DIRECT`, `EXT-B2-FIXED`, `EXT-FULL`, bounded context/table
+repair, native tool controller, review, local API/viewer và worker. Kiểm thử offline
+đã có. Pilot model thật nhỏ đã chạy và được dừng theo quyết định operator: bằng chứng kỹ thuật
+(gates, replay, review routing) đạt trên ca ZH tổng hợp; tài liệu VI/ZH thật phần lớn về review do
+model rẻ. Chưa có gold chuyên gia hay chỉ số chất lượng; xem "Kết quả pilot" trong
+[docs/Module_2_Development.md](docs/Module_2_Development.md).
+
+```powershell
+& $py -m medevolve.extraction schemas --output schemas/extraction
+& $py -m medevolve.extraction init
+& $py -m medevolve.extraction doctor
+& $py -m medevolve.extraction run --document-version DOCUMENT_VERSION_ID --variant EXT-FULL
+& $py -m medevolve.extraction status EXTRACTION_RUN_ID
+& $py -m medevolve.extraction verify EXTRACTION_RUN_ID
+& $py -m medevolve.extraction serve --port 8002
+```
+
+`doctor` không tạo paid generation. `run` cần `OPENROUTER_API_KEY` trong môi trường
+hiện tại; mọi calls dùng chung cap pilot 1 USD. Xem
+[hướng dẫn sử dụng](docs/Module_2_Development.md),
+[kế hoạch triển khai](docs/Module_2_Implementation_Plan.md) và
+[pilot manifest](evaluation/extraction/dataset_manifest.json).

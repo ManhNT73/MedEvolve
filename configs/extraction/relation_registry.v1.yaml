@@ -1,0 +1,52 @@
+version: medical-relations-v1
+# Synthetic examples describe source-language extraction, not medical advice.
+relations:
+  HAS_SYMPTOM:
+    direction: DIRECTED
+    type_pairs: [[DISEASE_OR_SYNDROME, SYMPTOM_OR_SIGN]]
+    description: Nguồn nêu biểu hiện của bệnh.
+    positive_example: Bệnh A có thể có triệu chứng B.
+    negative_example: A và B xuất hiện trong một danh mục.
+    qualifier_rule: Giữ modality, population, frequency và điều kiện được nêu.
+  HAS_RISK_FACTOR:
+    direction: DIRECTED
+    type_pairs: [[DISEASE_OR_SYNDROME, DISEASE_OR_SYNDROME], [DISEASE_OR_SYNDROME, DRUG_OR_CHEMICAL], [DISEASE_OR_SYNDROME, PATHOGEN], [DISEASE_OR_SYNDROME, POPULATION]]
+    description: Nguồn nêu yếu tố thay đổi nguy cơ; không suy ra nhân quả.
+    positive_example: Nguồn nêu yếu tố B làm tăng nguy cơ bệnh A.
+    negative_example: Nguồn chỉ liệt kê bệnh A và yếu tố B.
+    qualifier_rule: Giữ chiều ảnh hưởng, quần thể, thời gian và phạm vi theo nguồn.
+  PREVENTION:
+    direction: DIRECTED
+    type_pairs: [[INTERVENTION, DISEASE_OR_SYNDROME], [DRUG_OR_CHEMICAL, DISEASE_OR_SYNDROME]]
+    description: Nguồn nêu vai trò phòng ngừa.
+    positive_example: Nguồn nêu biện pháp A để phòng bệnh B ở nhóm C.
+    negative_example: Nguồn chỉ nói biện pháp A và bệnh B được nghiên cứu riêng.
+    qualifier_rule: Giữ population, recommendation, modality và phủ định.
+  TREATMENT_CONTEXT:
+    direction: DIRECTED
+    type_pairs: [[DRUG_OR_CHEMICAL, DISEASE_OR_SYNDROME], [INTERVENTION, DISEASE_OR_SYNDROME]]
+    description: Nguồn nêu sử dụng hoặc đánh giá trong điều trị; chưa chứng minh hiệu quả.
+    positive_example: 药物甲不用于治疗疾病乙。
+    negative_example: Thuốc A và bệnh B cùng có mặt trong danh mục.
+    qualifier_rule: Giữ polarity, dose, route, population, duration và insufficient evidence.
+  CONTRAINDICATION:
+    direction: DIRECTED
+    type_pairs: [[DRUG_OR_CHEMICAL, DISEASE_OR_SYNDROME], [DRUG_OR_CHEMICAL, POPULATION], [INTERVENTION, DISEASE_OR_SYNDROME], [INTERVENTION, POPULATION]]
+    description: Nguồn nêu rõ chống chỉ định.
+    positive_example: Theo nguồn tổng hợp, biện pháp A chống chỉ định ở nhóm B.
+    negative_example: Chưa có bằng chứng thuốc A điều trị bệnh B.
+    qualifier_rule: Không suy chống chỉ định từ thiếu bằng chứng; giữ condition/population.
+  ADVERSE_EFFECT:
+    direction: DIRECTED
+    type_pairs: [[DRUG_OR_CHEMICAL, SYMPTOM_OR_SIGN], [DRUG_OR_CHEMICAL, DISEASE_OR_SYNDROME], [INTERVENTION, SYMPTOM_OR_SIGN], [INTERVENTION, DISEASE_OR_SYNDROME]]
+    description: Nguồn báo cáo tác dụng không mong muốn.
+    positive_example: Nguồn ghi nhận triệu chứng B sau dùng thuốc A.
+    negative_example: Nguồn không nêu liên hệ giữa thuốc A và triệu chứng B.
+    qualifier_rule: Giữ attribution, modality, thời gian và nhóm áp dụng.
+  ASSOCIATION:
+    direction: SYMMETRIC
+    type_pairs: [[DISEASE_OR_SYNDROME, DISEASE_OR_SYNDROME], [DISEASE_OR_SYNDROME, SYMPTOM_OR_SIGN], [DISEASE_OR_SYNDROME, DRUG_OR_CHEMICAL], [DISEASE_OR_SYNDROME, PATHOGEN], [DISEASE_OR_SYNDROME, POPULATION], [SYMPTOM_OR_SIGN, SYMPTOM_OR_SIGN]]
+    description: Nguồn nêu liên hệ rõ, chưa phải nhân quả; chỉ các cặp type liệt kê.
+    positive_example: Nguồn mô tả bệnh A có liên hệ với bệnh B.
+    negative_example: A và B nằm cạnh nhau trong bảng mục lục.
+    qualifier_rule: Giữ polarity, modality, population, comparator và attribution.

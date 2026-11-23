@@ -1,0 +1,11 @@
+version: medical-entities-v1
+eligible_types:
+  - DISEASE_OR_SYNDROME
+  - SYMPTOM_OR_SIGN
+  - DRUG_OR_CHEMICAL
+  - INTERVENTION
+  - TEST_OR_MEASUREMENT
+  - ANATOMICAL_STRUCTURE
+  - PATHOGEN
+  - POPULATION
+review_only_types: [OTHER_MEDICAL]
