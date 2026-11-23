@@ -14,7 +14,11 @@ KG snapshot fixture format (JSON):
   "descriptions": [{"description_id": "d_1", "target": "mesh:X", "text": "...", "lang": "vi",
                     "description_type": "GENERAL", "evidence_ids": ["ev_1"]}],
   "claims": [{"claim_id": "c_1", "subject": "mesh:X", "predicate": "HAS_SYMPTOM", "object": "mesh:Y",
-              "polarity": "POSITIVE", "qualifiers": {}, "evidence_ids": ["ev_1"]}]
+              "polarity": "POSITIVE", "qualifiers": {}, "evidence_ids": ["ev_1"]}],
+  # optional:
+  "concept_relations": [{"source": "MEDE:LC:<uuid>", "relation": "NARROWER", "target": "mesh:X",
+                         "evidence_ids": ["ev_1"]}],
+  "redirects": [{"from": "MEDE:LC:<retired>", "to": "MEDE:LC:<survivor>"}]
 }
 """
 
@@ -39,6 +43,7 @@ from medevolve.domain.hashing import event_id_for, sha256_hex
 from medevolve.domain.normalization import description_content_hash, normalize_surface, qualifiers_hash
 from medevolve.domain.ports import (
     ClaimView,
+    ConceptRelationView,
     DescriptionView,
     DocumentTextView,
     DocumentVersionView,
@@ -128,6 +133,21 @@ class InMemoryKGSnapshot:
             )
             self._claims[(view.subject_ref, view.predicate, view.object_ref)].append(view)
 
+        self._relations: dict[Ref, list[ConceptRelationView]] = defaultdict(list)
+        for r in data.get("concept_relations", []):
+            rel = ConceptRelationView(
+                source_ref=concept_ref_from_uri(r["source"]),
+                relation=r["relation"],
+                target_ref=concept_ref_from_uri(r["target"]),
+                evidence_ids=frozenset(r.get("evidence_ids", [])),
+            )
+            self._relations[rel.source_ref].append(rel)
+
+        # MERGE_LOCAL redirects: retired local concept -> the concept it was merged into.
+        self._redirects: dict[Ref, Ref] = {
+            concept_ref_from_uri(r["from"]): concept_ref_from_uri(r["to"]) for r in data.get("redirects", [])
+        }
+
     @classmethod
     def from_json_file(cls, path: str | Path) -> InMemoryKGSnapshot:
         return cls(json.loads(Path(path).read_text(encoding="utf-8")))
@@ -160,6 +180,22 @@ class InMemoryKGSnapshot:
 
     def entity_exists(self, ref: Ref) -> bool:
         return ref in self._concepts or ref in self._entities
+
+    def resolve_concept(self, ref: Ref) -> Ref | None:
+        seen: set[Ref] = set()
+        current = ref
+        while current not in self._concepts:
+            if current in seen or current not in self._redirects:
+                return None
+            seen.add(current)
+            current = self._redirects[current]
+        return current
+
+    def find_concept_relations(self, source_ref: Ref) -> list[ConceptRelationView]:
+        return list(self._relations.get(source_ref, []))
+
+    def redirects(self) -> dict[Ref, Ref]:
+        return dict(self._redirects)
 
     # ---------------------------------------------- AlignmentKGReader (Module 3)
 
@@ -197,6 +233,9 @@ class InMemoryProposalLedger:
 
     def find_by_subject(self, subject_ref: Ref) -> list[UpdateProposal]:
         return [p for p in self._by_idem.values() if p.subject_ref == subject_ref]
+
+    def find_dependents(self, proposal_id: str) -> list[UpdateProposal]:
+        return [p for p in self._by_idem.values() if proposal_id in p.depends_on]
 
     def upsert(self, proposal: UpdateProposal) -> tuple[UpdateProposal, bool]:
         existing = self._by_idem.get(proposal.idempotency_key)

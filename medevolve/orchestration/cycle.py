@@ -1,0 +1,455 @@
+"""Update cycles t = 1, 2, ... (paper §2): G_t = M ∪ H_t over a fixed MeSH release, H_0 = ∅.
+
+One cycle:
+
+1. Acquisition — X_t -> B_t by content key (`batching.ContentKeyIndex`); duplicates are logged, not
+   extracted. A retained record that is a new version of a known document supersedes the old version
+   (Module 1 `document.version.superseded`): temporal revalidation runs before anything else.
+2. Extraction — assertions with anchors (x, b, e); an extraction whose anchors are not valid spans of
+   a record of B_t (0 <= b < e <= L_x, quote matches) or with an assertion without anchors is refused.
+3. Alignment — per mention, against MeSH + the local layer of G_{t-1}.
+4. Proposals — Module 4 over the whole batch on G_{t-1} (batch-level equivalence check before CREATE;
+   pending duplicates become NO_OP; dependents reference concepts introduced by other proposals).
+5. Sequential validation and evolution — queue = new proposals + proposals carried over (blocked,
+   approved by reviewers since the last cycle, accepted-not-applied, NEEDS_MORE_EVIDENCE with new
+   support). Among proposals whose dependencies are satisfied, the next one is the one with the
+   earliest supporting record in acquisition order, ties by proposal id. It is validated against the
+   *current* graph M ∪ H_t^(j-1); if accepted it is applied as graph version (t, j). Rejected ->
+   done (its dependents are rejected by V3 when their turn comes); deferred (review / more evidence)
+   -> only its dependents stay blocked.
+6. Commit — H_t = H_t^(k_t); K_t is updated. After every accepted action Δ⁺/Δ⁻ are computed on the
+   statement view and the graph invariants are checked (MeSH immutability, layer disjointness,
+   anchor validity, redirect consistency); a violation stops the run (implementation failure).
+
+Reviewers act between cycles (`review`); what they approve re-enters the next cycle with its
+original anchors and is revalidated against the graph of that cycle.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from typing import Any
+
+from medevolve.domain.enums import (
+    ActorRole,
+    ProposalStatus,
+    ReviewDecision,
+    ReviewTaskKind,
+)
+from medevolve.domain.extraction import claim_evidence, description_evidence
+from medevolve.domain.ports import DocumentVersionView, KGSnapshotReader
+from medevolve.domain.proposal import UpdateProposal
+from medevolve.domain.schemas import AlignmentResult, ExtractionResult
+from medevolve.domain.state_machine import APPLICABLE
+from medevolve.domain.validation import ReviewTask
+from medevolve.enrichment import EnrichmentPolicyConfig, EnrichmentService
+from medevolve.evolution.config import EvolutionPolicyConfig
+from medevolve.evolution.invariants import GraphInvariantError, check_graph_invariants
+from medevolve.evolution.service import KGEvolutionService
+from medevolve.evolution.statements import local_statements, official_statements, statement_delta
+from medevolve.domain.evolution import ApplyOutcome
+from medevolve.orchestration.batching import AcquiredRecord, ContentKeyIndex
+from medevolve.persistence.graph_memory import GraphSnapshot, InMemoryGraphStore
+from medevolve.persistence.memory import (
+    InMemoryAuditLog,
+    InMemoryOutbox,
+    InMemoryProcessedEvents,
+    InMemoryProposalLedger,
+    InMemoryReviewRepository,
+    InMemoryUpdateEventRepository,
+    InMemoryUpstreamStore,
+    InMemoryValidationRepository,
+)
+from medevolve.validation import ReviewService, SemanticJudge, ValidationPolicyConfig, ValidationService
+from medevolve.validation.transitions import Clock, utc_now
+
+S = ProposalStatus
+Extractor = Callable[[AcquiredRecord], ExtractionResult | None]
+Aligner = Callable[[ExtractionResult, AcquiredRecord, KGSnapshotReader], list[AlignmentResult]]
+ReviewPolicy = Callable[[ReviewTask, UpdateProposal], "tuple[ReviewDecision, str] | None"]
+
+
+# ------------------------------------------------------------------ module 2/3 adapters
+
+
+class PrecomputedExtractor:
+    """Module 2 outputs computed beforehand (fixtures, or a stored run replayed)."""
+
+    def __init__(self, extractions: Iterable[ExtractionResult]):
+        self._by_record = {e.document_version_id: e for e in extractions}
+
+    def __call__(self, record: AcquiredRecord) -> ExtractionResult | None:
+        return self._by_record.get(record.record_id)
+
+
+class PrecomputedAligner:
+    """Module 3 outputs computed beforehand, keyed by extraction run."""
+
+    def __init__(self, alignments_by_extraction: dict[str, list[AlignmentResult]]):
+        self._by_extraction = alignments_by_extraction
+
+    def __call__(self, extraction: ExtractionResult, record: AcquiredRecord, kg: KGSnapshotReader) -> list[AlignmentResult]:
+        return list(self._by_extraction.get(extraction.extraction_run_id, []))
+
+
+class ServiceAligner:
+    """Module 3 run live against G_{t-1} (one `AlignmentService` per KG revision)."""
+
+    def __init__(self, mesh: Any, *, config: Any = None, adjudicator: Any = None):
+        from medevolve.persistence.memory import InMemoryAlignmentRepository
+
+        self.mesh, self.config, self.adjudicator = mesh, config, adjudicator
+        self.repository, self.outbox = InMemoryAlignmentRepository(), InMemoryOutbox()
+        self._service: Any = None
+        self._revision: int | None = None
+
+    def __call__(self, extraction: ExtractionResult, record: AcquiredRecord, kg: KGSnapshotReader) -> list[AlignmentResult]:
+        from medevolve.alignment import AlignmentService
+
+        if self._service is None or self._revision != kg.revision:
+            self._service = AlignmentService(self.mesh, kg, self.repository, self.outbox, config=self.config,
+                                             adjudicator=self.adjudicator)
+            self._revision = kg.revision
+        return list(self._service.align_document_extraction(extraction, document_text=record.text).results)
+
+
+def approve_all(task: ReviewTask, proposal: UpdateProposal) -> tuple[ReviewDecision, str]:
+    """Review policy for demos/ablations only: approve every pre-apply task."""
+    return ReviewDecision.APPROVE, "approve-all review policy (not a clinical judgement)"
+
+
+# ------------------------------------------------------------------ anchors
+
+
+def anchor_problems(extraction: ExtractionResult, record: AcquiredRecord) -> list[str]:
+    """Paper §2: every assertion has a non-empty anchor set π(a) ⊆ P_t, P_t = {(x, b, e) | x ∈ B_t,
+    0 <= b < e <= L_x}. Offsets are code points into the record's normalized text."""
+    problems: list[str] = []
+    if extraction.document_version_id != record.record_id:
+        problems.append("EXTRACTION_FOR_OTHER_RECORD")
+    for span in extraction.evidence_spans:
+        if span.document_version_id != record.record_id:
+            problems.append(f"ANCHOR_OUTSIDE_RECORD:{span.evidence_id}")
+        elif not (0 <= span.start_char < span.end_char <= record.length):
+            problems.append(f"ANCHOR_OUT_OF_RANGE:{span.evidence_id}")
+        elif record.text[span.start_char : span.end_char] != span.quote:
+            problems.append(f"ANCHOR_QUOTE_MISMATCH:{span.evidence_id}")
+    known = {s.evidence_id for s in extraction.evidence_spans}
+    for mention in extraction.mentions:
+        if not mention.evidence_ids or not set(mention.evidence_ids) <= known:
+            problems.append(f"ASSERTION_WITHOUT_ANCHOR:{mention.mention_id}")
+    for d in extraction.descriptions:
+        if not description_evidence(d) or not set(description_evidence(d)) <= known:
+            problems.append(f"ASSERTION_WITHOUT_ANCHOR:{d.description_candidate_id}")
+    for c in extraction.claims:
+        if not claim_evidence(c) or not set(claim_evidence(c)) <= known:
+            problems.append(f"ASSERTION_WITHOUT_ANCHOR:{c.claim_candidate_id}")
+    return problems
+
+
+# ------------------------------------------------------------------ report
+
+
+@dataclass
+class CycleStep:
+    proposal_id: str
+    action: str
+    change_type: str | None
+    # ACCEPTED (applied as (t, j)) | REJECTED | DEFERRED | NO_CHANGE (accepted, nothing to write)
+    # | ALREADY_APPLIED | APPLY_CONFLICT | APPLY_UNPROCESSABLE | APPLY_FAILED
+    outcome: str
+    status: str
+    graph_revision: int
+    graph_version: tuple[int, int] | None = None
+    validation_run_id: str | None = None
+    update_event_id: str | None = None
+    codes: list[str] = field(default_factory=list)
+    # |Δ+|, |Δ-| on the statement view (paper Eq. 2), for accepted actions.
+    delta: dict[str, int] | None = None
+    invariants_checked: bool = False
+
+
+@dataclass
+class CycleReport:
+    cycle: int
+    acquired: int
+    batch: list[str]
+    duplicates: list[dict[str, str]]
+    revision_before: int
+    superseded: list[tuple[str, str]] = field(default_factory=list)
+    temporal_marks: list[str] = field(default_factory=list)
+    refused_extractions: dict[str, list[str]] = field(default_factory=dict)
+    new_proposals: int = 0
+    steps: list[CycleStep] = field(default_factory=list)
+    blocked: list[str] = field(default_factory=list)
+    revision_after: int = 0
+    invariant_checks: int = 0
+
+    @property
+    def accepted(self) -> int:
+        """k_t: accepted actions of the cycle."""
+        return sum(s.outcome == "ACCEPTED" for s in self.steps)
+
+    def summary(self) -> dict[str, Any]:
+        outcomes: dict[str, int] = {}
+        for s in self.steps:
+            outcomes[s.outcome] = outcomes.get(s.outcome, 0) + 1
+        return {
+            "cycle": self.cycle, "acquired": self.acquired, "batch": len(self.batch),
+            "duplicates": len(self.duplicates), "superseded": len(self.superseded),
+            "refused_extractions": len(self.refused_extractions), "new_proposals": self.new_proposals,
+            "processed": len(self.steps), "outcomes": dict(sorted(outcomes.items())), "k_t": self.accepted,
+            "blocked": len(self.blocked), "revision": [self.revision_before, self.revision_after],
+            "invariant_checks": self.invariant_checks,
+        }
+
+
+# ------------------------------------------------------------------ runner
+
+
+class CycleRunner:
+    def __init__(
+        self,
+        *,
+        graph: InMemoryGraphStore,
+        upstream: InMemoryUpstreamStore,
+        extractor: Extractor,
+        aligner: Aligner,
+        enrichment_config: EnrichmentPolicyConfig | None = None,
+        validation_config: ValidationPolicyConfig | None = None,
+        evolution_config: EvolutionPolicyConfig | None = None,
+        judge: SemanticJudge | None = None,
+        index: ContentKeyIndex | None = None,
+        check_invariants: bool = True,
+        track_statements: bool = True,
+        clock: Clock = utc_now,
+    ):
+        self.graph, self.upstream = graph, upstream
+        self.extractor, self.aligner = extractor, aligner
+        self.enrichment_config = enrichment_config
+        self.validation_config = validation_config or ValidationPolicyConfig()
+        self.judge = judge
+        self.index = index or ContentKeyIndex()
+        self.check_invariants, self.track_statements, self.clock = check_invariants, track_statements, clock
+        self.ledger, self.outbox, self.processed = InMemoryProposalLedger(), InMemoryOutbox(), InMemoryProcessedEvents()
+        self.validations, self.reviews, self.audit = (
+            InMemoryValidationRepository(), InMemoryReviewRepository(), InMemoryAuditLog())
+        self.update_events = InMemoryUpdateEventRepository()
+        self.writer = KGEvolutionService(
+            graph=graph, ledger=self.ledger, upstream=upstream, validations=self.validations, reviews=self.reviews,
+            audit=self.audit, events=self.update_events, outbox=self.outbox, processed=self.processed,
+            config=evolution_config, clock=clock)
+        # M is fixed for the run; a MeSH import is a separate job that re-pins it (`repin_mesh`).
+        self.mesh_baseline = official_statements(graph.state)
+        self.records: dict[str, AcquiredRecord] = {}
+        # (record id, mention id) -> the alignment used (A_align is computed on these).
+        self.alignment_log: dict[tuple[str, str], AlignmentResult] = {}
+        self.reports: list[CycleReport] = []
+        self._snapshot: GraphSnapshot | None = None
+
+    # -------------------------------------------------------------- helpers
+
+    def snapshot(self) -> GraphSnapshot:
+        if self._snapshot is None or self._snapshot.revision != self.graph.revision:
+            self._snapshot = self.graph.snapshot()
+        return self._snapshot
+
+    def validator(self) -> ValidationService:
+        return ValidationService(
+            kg=self.snapshot(), ledger=self.ledger, upstream=self.upstream, validations=self.validations,
+            reviews=self.reviews, audit=self.audit, outbox=self.outbox, processed=self.processed,
+            config=self.validation_config, judge=self.judge, clock=self.clock)
+
+    def reviewer(self) -> ReviewService:
+        return ReviewService(ledger=self.ledger, validations=self.validations, reviews=self.reviews,
+                             audit=self.audit, outbox=self.outbox, clock=self.clock)
+
+    def repin_mesh(self) -> None:
+        """After a MeSH import (MeshSyncService) the official layer has a new baseline."""
+        self.mesh_baseline = official_statements(self.graph.state)
+
+    def _order_key(self, record_id: str) -> tuple[str, str]:
+        record = self.records.get(record_id)
+        return record.order_key if record else ("￿", record_id)
+
+    def _priority(self, proposal: UpdateProposal) -> tuple[tuple[str, str], str]:
+        """Earliest supporting record under the acquisition ordering, then the proposal id."""
+        supporting = {proposal.document_version_id}
+        supporting |= {d.document_version_id for d in self.ledger.find_duplicates_of(proposal.proposal_id)}
+        return min(self._order_key(r) for r in supporting), proposal.proposal_id
+
+    # -------------------------------------------------------------- cycle
+
+    def run_cycle(self, acquired: Iterable[AcquiredRecord], *, cycle: int | None = None) -> CycleReport:
+        t = cycle if cycle is not None else len(self.reports) + 1
+        acquired = list(acquired)
+        batch = self.index.plan(t, acquired)
+        report = CycleReport(
+            cycle=t, acquired=len(acquired), batch=batch.record_ids,
+            duplicates=[{"record_id": d.record_id, "copy_of": d.canonical_record_id, "reason": d.reason,
+                         "source_id": d.source_id} for d in batch.duplicates],
+            revision_before=self.graph.revision,
+        )
+
+        # 1. register B_t (document versions + normalized text); revisions supersede older versions.
+        for record in batch.records:
+            self._register(record, report)
+
+        # 2-3. extraction and alignment on G_{t-1}.
+        kg = self.snapshot()
+        items: list[tuple[ExtractionResult, list[AlignmentResult]]] = []
+        for record in batch.records:
+            extraction = self.extractor(record)
+            if extraction is None:
+                report.refused_extractions[record.record_id] = ["NO_EXTRACTION"]
+                continue
+            problems = anchor_problems(extraction, record)
+            if problems:
+                report.refused_extractions[record.record_id] = problems
+                continue
+            alignments = self.aligner(extraction, record, kg)
+            self.upstream.add_extraction(extraction)
+            for a in alignments:
+                self.upstream.add_alignment(a)
+                self.alignment_log[(record.record_id, a.mention_id)] = a
+            items.append((extraction, alignments))
+
+        # 4. proposals for the whole batch on G_{t-1}.
+        known = {p.proposal_id for p in self.ledger.all()}
+        EnrichmentService(kg, self.ledger, self.outbox, config=self.enrichment_config).propose_batch(items)
+        new = [p for p in self.ledger.all() if p.proposal_id not in known]
+        report.new_proposals = len(new)
+
+        # 5. sequential validation + application in dependency order.
+        queue = self._queue(new)
+        deps = self.validator()
+        j = 0
+        while True:
+            ready = [p for p in (self.ledger.get(i) for i in sorted(queue)) if p is not None and not deps.is_blocked(p)]
+            if not ready:
+                break
+            proposal = min(ready, key=self._priority)
+            queue.discard(proposal.proposal_id)
+            step = self._process(proposal, t, j)
+            if step.outcome == "ACCEPTED":
+                j += 1
+            report.steps.append(step)
+            report.invariant_checks += step.invariants_checked
+        report.blocked = sorted(queue)
+
+        # 6. commit H_t, K_t.
+        self.index.commit(batch)
+        report.revision_after = self.graph.revision
+        self.reports.append(report)
+        return report
+
+    def review(self, policy: ReviewPolicy, *, reviewer_id: str) -> list[ReviewTask]:
+        """Reviewers between cycles: decide the open pre-apply tasks with `policy` (None = leave open)."""
+        reviewer, decided = self.reviewer(), []
+        for task in reviewer.queue():
+            if task.kind is not ReviewTaskKind.PRE_APPLY:
+                continue
+            proposal = self.ledger.get(task.proposal_id)
+            choice = policy(task, proposal) if proposal is not None else None
+            if choice is None:
+                continue
+            decision, reason = choice
+            decided.append(reviewer.decide(task.review_task_id, reviewer_id=reviewer_id,
+                                           role=ActorRole.CLINICAL_REVIEWER, decision=decision, reason=reason))
+        return decided
+
+    # -------------------------------------------------------------- internals
+
+    def _register(self, record: AcquiredRecord, report: CycleReport) -> None:
+        older = [
+            r for r in self.records.values()
+            if r.document_id == record.document_id and r.record_id != record.record_id and r.order_key < record.order_key
+            and (v := self.upstream.get_document_version(r.record_id)) is not None and v.status == "CURRENT"
+        ]
+        self.records[record.record_id] = record
+        self.upstream.add_document_version(DocumentVersionView(
+            record.record_id, record.document_id, record.source_id, record.language, "CURRENT"))
+        self.upstream.add_document_text(record.record_id, record.text)
+        for old in older:
+            # Module 1 `document.version.superseded` (§4.11): temporal validity of what rests on it.
+            self.upstream.set_version_status(old.record_id, "SUPERSEDED", superseded_by=record.record_id)
+            event = {"event_type": "document.version.superseded",
+                     "event_id": f"evt_superseded:{old.record_id}:{record.record_id}",
+                     "previous_document_version_id": old.record_id, "document_version_id": record.record_id}
+            self.validator().on_document_event(event)
+            for e in [e["payload"] for e in self.outbox.events if e["event_type"] == "kg.revalidation.requested"]:
+                mark = self.writer.handle_revalidation_requested(e)
+                if mark.update_event is not None and mark.update_event.update_event_id not in report.temporal_marks:
+                    report.temporal_marks.append(mark.update_event.update_event_id)
+            report.superseded.append((old.record_id, record.record_id))
+
+    def _queue(self, new: list[UpdateProposal]) -> set[str]:
+        queue = {p.proposal_id for p in new}
+        fresh_support: set[str] = set()
+        for p in new:
+            if p.payload.get("duplicate_of_proposal_id"):
+                fresh_support.add(p.payload["duplicate_of_proposal_id"])
+        fresh_dedup = {p.dedup_key for p in new if p.dedup_key}
+        for p in self.ledger.all():
+            if p.proposal_id in queue:
+                continue
+            carried = (
+                p.status is S.READY_FOR_VALIDATION  # blocked in an earlier cycle
+                # approved by reviewers since: re-enters with its original anchors, revalidated
+                or (p.status is S.APPROVED_BY_HUMAN and p.mutates_kg)
+                or (p.status is S.ACCEPTED and p.mutates_kg)  # accepted but not applied (e.g. conflict)
+                or (p.status is S.NEEDS_MORE_EVIDENCE and (p.proposal_id in fresh_support or p.dedup_key in fresh_dedup))
+            )
+            if carried:
+                queue.add(p.proposal_id)
+        return queue
+
+    def _process(self, proposal: UpdateProposal, t: int, j: int) -> CycleStep:
+        outcome = self.validator().validate(proposal.proposal_id, reason=f"cycle {t}")
+        current, result = outcome.proposal, outcome.result
+        step = CycleStep(
+            proposal_id=current.proposal_id, action=current.action.value,
+            change_type=current.change_type.value if current.change_type else None,
+            outcome="DEFERRED", status=current.status.value, graph_revision=self.graph.revision,
+            validation_run_id=result.validation_run_id, codes=list(result.reasons),
+        )
+        if current.status is S.REJECTED:
+            step.outcome = "REJECTED"
+            return step
+        if current.status not in APPLICABLE:
+            return step  # PENDING_REVIEW / NEEDS_MORE_EVIDENCE: deferred, only dependents wait
+        if not current.mutates_kg:
+            step.outcome = "NO_CHANGE"
+            return step
+
+        before = local_statements(self.graph.state) if self.track_statements else None
+        applied = self.writer.apply(
+            current.proposal_id, expected_kg_revision=self.graph.revision,
+            validation_run_id=result.validation_run_id, idempotency_key=current.idempotency_key,
+            graph_version=(t, j + 1),
+        )
+        step.status = (self.ledger.get(current.proposal_id) or current).status.value
+        step.graph_revision = self.graph.revision
+        if applied.outcome is ApplyOutcome.ALREADY_APPLIED:
+            step.outcome = "ALREADY_APPLIED"
+            return step
+        if applied.outcome is not ApplyOutcome.APPLIED:
+            step.outcome = f"APPLY_{applied.outcome.value}"
+            step.codes = list(applied.codes)
+            return step
+        step.outcome = "ACCEPTED"
+        step.graph_version = (t, j + 1)
+        step.update_event_id = applied.update_event.update_event_id if applied.update_event else None
+        if before is not None:
+            delta = statement_delta(before, local_statements(self.graph.state))
+            if not (delta.disjoint and delta.local_only):
+                raise GraphInvariantError([], where=f"({t},{j + 1}): Δ+ and Δ- must be disjoint local statements")
+            step.delta = delta.summary()
+        if self.check_invariants:
+            violations = check_graph_invariants(self.graph.state, mesh_baseline=self.mesh_baseline,
+                                                upstream=self.upstream)
+            if violations:
+                raise GraphInvariantError(violations, where=f"graph version ({t},{j + 1})")
+            step.invariants_checked = True
+        return step

@@ -87,8 +87,24 @@ class Demo:
                 validator = self.validator()
                 for c in conflicts:
                     validator.validate(c["proposal_id"], reason="apply.409")
-            if not results and not conflicts:
+            # Dependency order (paper §2): an applied CREATE wakes the proposals blocked on it.
+            woken = []
+            applied = [a for a in self.payloads("kg.update.applied")
+                       if self.processed.mark_processed("test.update_applied", a["event_id"])]
+            if applied:
+                validator = self.validator()
+                for a in applied:
+                    woken += validator.handle_update_applied(a)
+                if self.approve:
+                    self._approve_all()
+            if not results and not conflicts and not woken:
                 return self.graph.revision - before
+
+    def _approve_all(self) -> None:
+        for task in self.reviewer.queue():
+            if task.kind is ReviewTaskKind.PRE_APPLY:
+                self.reviewer.decide(task.review_task_id, reviewer_id="dr_demo", role=ActorRole.CLINICAL_REVIEWER,
+                                     decision=ReviewDecision.APPROVE, reason="demo approval")
 
     def run(self, repeat: int = 1) -> None:
         for _ in range(repeat):
@@ -105,10 +121,11 @@ def test_e2e04_three_runs_give_one_accepted_graph_and_no_duplicate_events():
     demo.run(repeat=2)
     assert demo.graph.to_fixture() == graph_after_first
     assert [e["payload"]["event_id"] for e in demo.outbox.events] == events_after_first
-    assert len({e.update_event_id for e in demo.events.all()}) == len(demo.events) == 9
+    assert len({e.update_event_id for e in demo.events.all()}) == len(demo.events) == 10
     applied = Counter(e.action for e in demo.events.of_kind(UpdateKind.APPLY))
+    # LINK_RELATION: 'sốt cao' NARROWER Fever (paper §2 typed relation), applied after its CREATE.
     assert applied == {"ENRICH_LEXICAL": 3, "ENRICH_DESCRIPTION": 2, "ENRICH_CLAIM": 2, "ATTACH_EVIDENCE": 1,
-                       "CREATE_PROVISIONAL": 1}
+                       "CREATE_PROVISIONAL": 1, "LINK_RELATION": 1}
     # One update event per applied proposal, one kg.update.applied per revision.
     assert demo.graph.revision == 45 + len(demo.events) and len(demo.payloads("kg.update.applied")) == len(demo.events)
 
@@ -140,7 +157,10 @@ def test_e2e03_without_a_reviewer_claims_and_provisional_concepts_stay_out_of_th
     demo.run()
     applied = {e.action for e in demo.events.of_kind(UpdateKind.APPLY)}
     assert applied == {"ENRICH_LEXICAL", "ENRICH_DESCRIPTION", "ATTACH_EVIDENCE"}
-    assert {p.status for p in demo.ledger.all() if p.action is UpdateAction.ENRICH_CLAIM} == {ProposalStatus.PENDING_REVIEW}
+    claims = {p.subject_ref.id: p.status for p in demo.ledger.all() if p.action is UpdateAction.ENRICH_CLAIM}
+    # zh claim waits for a reviewer; the vi claim references the unapproved provisional 'sốt cao' and
+    # stays blocked (paper §2: deferral blocks only dependent proposals) — never rejected, never applied.
+    assert claims == {"claim_101": ProposalStatus.PENDING_REVIEW, "claim_001": ProposalStatus.READY_FOR_VALIDATION}
 
 
 def test_e2e05_after_a_source_correction_both_graph_snapshots_and_their_evidence_remain():

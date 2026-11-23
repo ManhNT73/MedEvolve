@@ -38,6 +38,9 @@ class EdgeType(StrEnum):
     OFFICIAL_BROADER_THAN = "OFFICIAL_BROADER_THAN"
     DENOTES = "DENOTES"
     CANDIDATE_MATCH = "CANDIDATE_MATCH"
+    # LINK_RELATION (paper §2): accepted typed relation between two distinct concepts, property
+    # `relation` in {BROADER, NARROWER, RELATED}. Unlike CANDIDATE_MATCH it was validated.
+    CONCEPT_RELATION = "CONCEPT_RELATION"
     DESCRIBES = "DESCRIBES"
     ABOUT_SUBJECT = "ABOUT_SUBJECT"
     ABOUT_OBJECT = "ABOUT_OBJECT"
@@ -172,6 +175,10 @@ class UpdateEvent(ContractModel):
     merged_duplicate_proposal_ids: list[str] = Field(default_factory=list)
     compensates_update_event_id: str | None = None
     trigger_event_id: str | None = None
+    # [ĐỀ XUẤT] paper §2: resulting graph version (t, j) — cycle t, j-th accepted action of the cycle
+    # (j >= 1). Set when the apply runs inside a cycle (`orchestration.CycleRunner`).
+    cycle_index: int | None = Field(default=None, ge=1)
+    cycle_step: int | None = Field(default=None, ge=1)
     reason: str = ""
     writer_version: str
     policy_version: str

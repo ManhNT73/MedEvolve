@@ -221,23 +221,39 @@ def test_duplicate_of_a_proposal_accepted_meanwhile_is_rejected():
     assert "DUPLICATE_OF_ACCEPTED_PROPOSAL" in out.result.reasons
 
 
+def _two_documents(cluster_b, *, copy: bool):
+    """dv_1 (cluster_test) and dv_2 (src_b, cluster_b) propose the same description."""
+    pl = Pipeline()
+    pl.upstream.add_source(make_source(source_id="src_b", source_cluster_id=cluster_b))
+    e1 = ExtractionBuilder(run_id="ext_1", doc_version="dv_1", chunk="ch_1")
+    e1.mention("m1", "Sốt xuất huyết Dengue")
+    e1.description("d1", "m1", "Mô tả ví dụ cho fixture.")
+    p1 = one(pl.enrich(e1, [alignment("m1", "EXACT", DENGUE, run_id="a1")]), UpdateAction.ENRICH_DESCRIPTION)
+    e2 = ExtractionBuilder(run_id="ext_2", doc_version="dv_2", chunk="ch_2")
+    context = None if copy else ("Bài tổng quan độc lập của một bệnh viện khác, viết lại toàn bộ nội dung "
+                                 "về Sốt xuất huyết Dengue cùng nhiều đoạn giải thích riêng không trùng.")
+    e2.mention("m2", "Sốt xuất huyết Dengue", context=context)
+    e2.description("d2", "m2", "Mô tả ví dụ cho fixture.")
+    pl.enrich(e2, [alignment("m2", "EXACT", DENGUE, run_id="a2")], source_id="src_b")
+    return pl.validator().validate(p1.proposal_id)
+
+
 def test_corroboration_requires_known_independent_sources():
-    """§15.2 / D7: two documents count as independent only when their source clusters are known and differ."""
+    """§15.2 / D7: two documents count as independent only when their source clusters are known and differ;
+    one publisher cluster is one source."""
     for cluster_b, expected in [("cluster_other", CorroborationStatus.CORROBORATED),
                                 (None, CorroborationStatus.UNKNOWN),
-                                ("cluster_test", CorroborationStatus.UNKNOWN)]:
-        pl = Pipeline()
-        pl.upstream.add_source(make_source(source_id="src_b", source_cluster_id=cluster_b))
-        e1 = ExtractionBuilder(run_id="ext_1", doc_version="dv_1", chunk="ch_1")
-        e1.mention("m1", "Sốt xuất huyết Dengue")
-        e1.description("d1", "m1", "Mô tả ví dụ cho fixture.")
-        p1 = one(pl.enrich(e1, [alignment("m1", "EXACT", DENGUE, run_id="a1")]), UpdateAction.ENRICH_DESCRIPTION)
-        e2 = ExtractionBuilder(run_id="ext_2", doc_version="dv_2", chunk="ch_2")
-        e2.mention("m2", "Sốt xuất huyết Dengue")
-        e2.description("d2", "m2", "Mô tả ví dụ cho fixture.")
-        pl.enrich(e2, [alignment("m2", "EXACT", DENGUE, run_id="a2")], source_id="src_b")
-        out = pl.validator().validate(p1.proposal_id)
+                                ("cluster_test", CorroborationStatus.SINGLE_SOURCE)]:
+        out = _two_documents(cluster_b, copy=False)
         assert out.result.checks.independent_corroboration is expected, cluster_b
+
+
+def test_copied_document_is_not_independent_corroboration():
+    """Paper §2: copied or near-duplicate documents do not count, even from another source cluster."""
+    out = _two_documents("cluster_other", copy=True)
+    assert out.result.checks.independent_corroboration is CorroborationStatus.SINGLE_SOURCE
+    v6 = next(g for g in out.result.gates if g.gate.value == "V6_GRAPH_INTEGRITY")
+    assert v6.details["independent_sources"] == [["dv_1", "dv_2"]]
 
 
 def test_single_document_is_single_source():

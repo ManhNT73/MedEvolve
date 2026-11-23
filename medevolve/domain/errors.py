@@ -17,5 +17,10 @@ class ConcurrentStatusChange(RuntimeError):
     """A proposal's status changed between read and write (compare-and-set failed)."""
 
 
+class DependencyBlocked(RuntimeError):
+    """A KG-changing proposal references a concept introduced by a proposal that is not applied yet
+    (paper §2: dependency order; deferral blocks only dependent proposals). Validate it later."""
+
+
 class ReviewConflict(RuntimeError):
     """A review task was already decided differently, superseded, or is not the actor's to decide."""

@@ -11,7 +11,7 @@ from medevolve.domain.ports import KGSnapshotReader, Outbox, ProposalLedger
 from medevolve.domain.schemas import AlignmentResult, ExtractionResult
 from medevolve.enrichment.config import EnrichmentPolicyConfig
 from medevolve.enrichment.decision_policy import DecisionPolicy, RuleBasedDecisionPolicy
-from medevolve.enrichment.proposal_generator import EnrichmentRunResult, ProposalGenerator
+from medevolve.enrichment.proposal_generator import BatchContext, EnrichmentRunResult, ProposalGenerator
 
 
 class EnrichmentService:
@@ -34,8 +34,10 @@ class EnrichmentService:
         self.policy = policy or RuleBasedDecisionPolicy(config or EnrichmentPolicyConfig())
         self.generator = ProposalGenerator(self.policy)
 
-    def propose(self, extraction: ExtractionResult, alignments: list[AlignmentResult]) -> EnrichmentRunResult:
-        result = self.generator.generate(extraction, alignments, self.kg, self.ledger)
+    def propose(
+        self, extraction: ExtractionResult, alignments: list[AlignmentResult], *, batch: BatchContext | None = None
+    ) -> EnrichmentRunResult:
+        result = self.generator.generate(extraction, alignments, self.kg, self.ledger, batch=batch)
         for proposal in result.new_proposals:
             stored, created = self.ledger.upsert(proposal)
             if created:
@@ -46,4 +48,7 @@ class EnrichmentService:
     def propose_batch(
         self, items: list[tuple[ExtractionResult, list[AlignmentResult]]]
     ) -> list[EnrichmentRunResult]:
-        return [self.propose(extraction, alignments) for extraction, alignments in items]
+        """One extraction batch B_t in acquisition order. Every item sees the whole batch, so a new
+        concept is only proposed when no other candidate of the batch suggests an equivalent (paper §2)."""
+        batch = BatchContext.build(items, self.policy)
+        return [self.propose(extraction, alignments, batch=batch) for extraction, alignments in items]

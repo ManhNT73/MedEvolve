@@ -32,15 +32,15 @@ Vì Module 4 chỉ phụ thuộc vào hợp đồng dữ liệu, có thể phát
 | mapping_type | Chiến lược | Kết quả cụ thể |
 |---|---|---|
 | `EXACT`, `SYNONYM` | link/enrich lexical | term đã là MeSH term chính thức → `NO_OP`; term đã DENOTES target → `ATTACH_EVIDENCE` (evidence mới) hoặc `NO_OP`; term tồn tại nhưng trỏ concept khác → `LINK` + cờ `POLYSEMOUS_TERM`; chưa có → `ENRICH_LEXICAL`. Target không có trong snapshot → `HUMAN_REVIEW` |
-| `BROADER`, `NARROWER`, `RELATED`, `NIL` | provisional | `CREATE_PROVISIONAL` (candidate mappings giữ nguyên, **không** link); đã có local concept cùng nhãn khác ID → `HUMAN_REVIEW` |
+| `BROADER`, `NARROWER`, `RELATED`, `NIL` | provisional | `CREATE_PROVISIONAL` (candidate mappings giữ nguyên, **không** link); với `BROADER/NARROWER/RELATED` có đích: thêm **`LINK_RELATION`** (quan hệ có kiểu concept của mention → đích, `depends_on` = CREATE) — paper §2; đã có local concept cùng nhãn khác ID → `HUMAN_REVIEW`; batch có ứng viên tương đương (cùng surface được link EXACT/SYNONYM ở bản ghi khác, hoặc cùng nhãn khác entity type) → `HUMAN_REVIEW` (`POSSIBLE_EQUIVALENT_IN_BATCH`) |
 | `AMBIGUOUS`, `COMPOSITE` | review | `HUMAN_REVIEW` (không đổi KG, giữ danh sách ứng viên) |
 | target là local concept và có ứng viên local khác `EXACT/SYNONYM` | — | thêm `MERGE_LOCAL` (risk HIGH, luôn review) |
 
 Ràng buộc nạp config: chỉ `EXACT/SYNONYM` được phép link; `EXACT/SYNONYM` không được tạo provisional.
 
-**Description:** subject đã resolve → `ENRICH_DESCRIPTION` (dedup theo target/type/hash nội dung/ngôn ngữ); chưa resolve → `VERIFY_MORE` với `depends_on`; mọi evidence link đều `CONTEXT_ONLY` → `REJECT` (`UNSUPPORTED_EXTRACTION`). `description_type` lấy từ Module 2 (`DEFINITION`/`CHARACTERIZATION`).
+**Description:** subject đã resolve → `ENRICH_DESCRIPTION` (dedup theo target/type/hash nội dung/ngôn ngữ); subject là concept do một `CREATE_PROVISIONAL` đang chờ tạo → `ENRICH_DESCRIPTION` trỏ thẳng ID tất định của concept đó, `depends_on` = CREATE (paper §2: thứ tự phụ thuộc); không có concept nào (review/mơ hồ) → `VERIFY_MORE` với `depends_on`; mọi evidence link đều `CONTEXT_ONLY` → `REJECT` (`UNSUPPORTED_EXTRACTION`). `description_type` lấy từ Module 2 (`DEFINITION`/`CHARACTERIZATION`).
 
-**Claim:** chỉ có evidence `CONTEXT_ONLY` → `REJECT`; predicate ngoài tập của Module 4 → `REJECT`; modality/statement kind ngoài `storable_modalities`/`storable_statement_kinds` (vd. `HYPOTHETICAL`, `RESEARCH_QUESTION`) → `REJECT` (`ASSERTION_NOT_STORABLE`); `RECOMMENDATION` → cờ `HIGH_RISK_CLAIM`; `author_stance=REFUTES` hoặc evidence link `REFUTES` → cờ `MIXED_EVIDENCE_STANCE` (risk HIGH); endpoint chưa resolve → `VERIFY_MORE`; trùng S/P/O + polarity + modality + qualifiers → `ATTACH_EVIDENCE`/`NO_OP`; khác qualifiers hoặc khác modality → claim mới kèm `related_claim_ids`; cùng qualifiers khác polarity → claim mới kèm `conflicting_claim_ids` + cờ `POTENTIAL_CONFLICT` (risk HIGH); predicate high-risk → cờ `HIGH_RISK_CLAIM` (risk HIGH).
+**Claim:** chỉ có evidence `CONTEXT_ONLY` → `REJECT`; predicate ngoài tập của Module 4 → `REJECT`; modality/statement kind ngoài `storable_modalities`/`storable_statement_kinds` (vd. `HYPOTHETICAL`, `RESEARCH_QUESTION`) → `REJECT` (`ASSERTION_NOT_STORABLE`); `RECOMMENDATION` → cờ `HIGH_RISK_CLAIM`; `author_stance=REFUTES` hoặc evidence link `REFUTES` → cờ `MIXED_EVIDENCE_STANCE` (risk HIGH); endpoint là concept do CREATE đang chờ tạo → `ENRICH_CLAIM` với `depends_on`; endpoint không có concept → `VERIFY_MORE`; trùng S/P/O + polarity + modality + qualifiers → `ATTACH_EVIDENCE`/`NO_OP`; khác qualifiers hoặc khác modality → claim mới kèm `related_claim_ids`; cùng qualifiers khác polarity → claim mới kèm `conflicting_claim_ids` + cờ `POTENTIAL_CONFLICT` (risk HIGH); predicate high-risk → cờ `HIGH_RISK_CLAIM` (risk HIGH).
 
 `risk_hint` và `review_flags` chỉ là gợi ý; Module 5 quyết định `risk_level` và trạng thái cuối.
 
@@ -49,7 +49,9 @@ Ràng buộc nạp config: chỉ `EXACT/SYNONYM` được phép link; `EXACT/SYN
 - `decision_key` = hash(item, extraction run, alignment run, evidence fingerprints, resolution của subject/object, policy version, config hash). Nếu ledger đã có proposal cho `decision_key` → trả lại (replay), **không quyết định lại**.
 - `idempotency_key` = hash(action, subject, target, payload chuẩn hóa, evidence fingerprints, policy version) — không có timestamp (§11.4). `proposal_id = uuid5(idempotency_key)`.
 - `dedup_key` (chỉ action có ghi KG): nếu một proposal giống hệt đang chờ/đã áp dụng → sinh `NO_OP` với `duplicate_of_proposal_id` + `additional_evidence_ids`.
-- Description/claim chờ một provisional concept: khi Module 6 áp dụng concept đó và Module 4 chạy lại với snapshot mới, resolution thay đổi → quyết định mới (`ENRICH_DESCRIPTION`/`ENRICH_CLAIM`) với `supersedes` trỏ về `VERIFY_MORE` cũ.
+- Description/claim/relation về một provisional concept đang chờ: proposal được tạo **ngay** với `depends_on`; chữ ký resolution chỉ gồm concept, nên khi concept đã được áp dụng và Module 4 chạy lại, quyết định được replay (không quyết định lại). Module 5 chặn (không validate) proposal có dependency chưa APPLIED.
+- `EnrichmentService.propose_batch(items)` dựng `BatchContext` cho cả batch (paper: kiểm tra ứng viên tương đương trong batch trước khi tạo concept); `propose()` đơn lẻ dùng batch một tài liệu. Các sự kiện của batch là một phần decision key của mention.
+- `UpdateProposal.change_type` ánh xạ action về 4 loại của paper (LINK/ENRICH/CREATE/MERGE); `anchors` = π(p).
 
 ## 5. Điểm mở rộng hợp đồng cần thống nhất [ĐỀ XUẤT]
 

@@ -65,6 +65,16 @@ class LocalConceptView:
     preferred_label: str | None = None
 
 
+@dataclass(frozen=True)
+class ConceptRelationView:
+    """Accepted typed relation `source -[relation]-> target` between two distinct concepts (paper §2)."""
+
+    source_ref: Ref
+    relation: str
+    target_ref: Ref
+    evidence_ids: frozenset[str] = field(default_factory=frozenset)
+
+
 class KGSnapshotReader(Protocol):
     """Read-only view of the KG at ONE fixed revision (§16.4: fix one snapshot per batch)."""
 
@@ -88,6 +98,16 @@ class KGSnapshotReader(Protocol):
 
     def entity_exists(self, ref: Ref) -> bool:
         """Any graph entity (concept, lexical term, description, claim) at this revision. Used by Module 5."""
+        ...
+
+    def resolve_concept(self, ref: Ref) -> Ref | None:
+        """The active concept `ref` stands for: itself if it exists, else the survivor its MERGE
+        redirects lead to (paper §2: retired identifiers resolve through Merge redirects); None if
+        neither exists."""
+        ...
+
+    def find_concept_relations(self, source_ref: Ref) -> Sequence[ConceptRelationView]:
+        """Accepted typed relations (LINK_RELATION) whose source is `source_ref`."""
         ...
 
 
@@ -126,6 +146,10 @@ class ProposalLedger(Protocol):
     def find_open_by_dedup_key(self, dedup_key: str) -> UpdateProposal | None: ...
 
     def find_by_subject(self, subject_ref: Ref) -> list[UpdateProposal]: ...
+
+    def find_dependents(self, proposal_id: str) -> list[UpdateProposal]:
+        """Proposals whose `depends_on` contains `proposal_id`."""
+        ...
 
     def upsert(self, proposal: UpdateProposal) -> tuple[UpdateProposal, bool]:
         """Insert unless the idempotency key exists. Returns (stored, created)."""

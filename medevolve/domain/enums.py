@@ -35,6 +35,12 @@ class MappingType(StrEnum):
 # Everything else is a candidate relation and must not be turned into an exact link.
 RESOLVABLE_MAPPING_TYPES: frozenset[MappingType] = frozenset({MappingType.EXACT, MappingType.SYNONYM})
 
+# Paper §2 "Ontology-Aware Extraction and Alignment": broader, narrower or related matches permit
+# only a typed relation between two *distinct* concepts (LINK_RELATION), never an identity link.
+TYPED_RELATION_MAPPING_TYPES: frozenset[MappingType] = frozenset(
+    {MappingType.BROADER, MappingType.NARROWER, MappingType.RELATED}
+)
+
 
 class CandidateRelation(StrEnum):
     """Per-candidate semantic verdict from the alignment adjudicator."""
@@ -109,9 +115,16 @@ class UpdateAction(StrEnum):
     ATTACH_EVIDENCE is a code-level split [ĐỀ XUẤT]: §7.4 requires that a
     duplicate with new evidence only *adds evidence*; that is still a graph
     change, so it needs its own atomic, reversible proposal.
+
+    The paper groups the mutating actions into four change types (`ChangeType`,
+    `change_type_of`): LINK, ENRICH, CREATE, MERGE. The other four actions are not
+    graph changes; they record why nothing is written (deferred / rejected / no-op).
     """
 
     LINK = "LINK"
+    # Typed relation between two distinct concepts from a BROADER/NARROWER/RELATED alignment
+    # (paper §2). Never an identity link; its source concept is usually a provisional one.
+    LINK_RELATION = "LINK_RELATION"
     ENRICH_LEXICAL = "ENRICH_LEXICAL"
     ENRICH_DESCRIPTION = "ENRICH_DESCRIPTION"
     ENRICH_CLAIM = "ENRICH_CLAIM"
@@ -127,6 +140,7 @@ class UpdateAction(StrEnum):
 MUTATING_ACTIONS: frozenset[UpdateAction] = frozenset(
     {
         UpdateAction.LINK,
+        UpdateAction.LINK_RELATION,
         UpdateAction.ENRICH_LEXICAL,
         UpdateAction.ENRICH_DESCRIPTION,
         UpdateAction.ENRICH_CLAIM,
@@ -135,6 +149,44 @@ MUTATING_ACTIONS: frozenset[UpdateAction] = frozenset(
         UpdateAction.ATTACH_EVIDENCE,
     }
 )
+
+
+class ChangeType(StrEnum):
+    """The four change types of the paper (§2 "Evidence-Guided Validation and KG Evolution").
+
+    LINK   adds a supported mapping or relation (identity link, typed concept relation, medical claim);
+    ENRICH adds a sourced description or attribute (multilingual term, description);
+    CREATE introduces a provisional local concept;
+    MERGE  consolidates duplicate local concepts, keeping provenance and redirects.
+    """
+
+    LINK = "LINK"
+    ENRICH = "ENRICH"
+    CREATE = "CREATE"
+    MERGE = "MERGE"
+
+
+_CHANGE_TYPE: dict[UpdateAction, ChangeType] = {
+    UpdateAction.LINK: ChangeType.LINK,
+    UpdateAction.LINK_RELATION: ChangeType.LINK,
+    UpdateAction.ENRICH_CLAIM: ChangeType.LINK,
+    UpdateAction.ENRICH_LEXICAL: ChangeType.ENRICH,
+    UpdateAction.ENRICH_DESCRIPTION: ChangeType.ENRICH,
+    UpdateAction.CREATE_PROVISIONAL: ChangeType.CREATE,
+    UpdateAction.MERGE_LOCAL: ChangeType.MERGE,
+}
+
+
+def change_type_of(action: UpdateAction, entity_kind: RefKind | None = None) -> ChangeType | None:
+    """Paper change type of a fine-grained action; None for the non-mutating outcomes.
+
+    ATTACH_EVIDENCE adds a new anchor (provenance) to an existing statement, i.e. a new statement of
+    the same type as the one it attaches to: a claim is a relation (LINK), a term or description an
+    attribute (ENRICH).
+    """
+    if action is UpdateAction.ATTACH_EVIDENCE:
+        return ChangeType.LINK if entity_kind is RefKind.MEDICAL_CLAIM else ChangeType.ENRICH
+    return _CHANGE_TYPE.get(action)
 
 
 class ProposalStatus(StrEnum):
@@ -212,6 +264,14 @@ class ReasonCode(StrEnum):
     ASSERTION_NOT_STORABLE = "ASSERTION_NOT_STORABLE"
     # Module 2 2.0: the author reports the claim in order to refute it.
     AUTHOR_REFUTES_CLAIM = "AUTHOR_REFUTES_CLAIM"
+    # Paper §2: a broader/narrower/related match becomes a typed relation between distinct concepts.
+    TYPED_RELATION_TO_ALIGNED_CONCEPT = "TYPED_RELATION_TO_ALIGNED_CONCEPT"
+    # Paper §2: before creating a concept, other candidates of the current batch are checked for
+    # equivalents (same surface linked to an existing concept, or the same label proposed with
+    # another entity type).
+    POSSIBLE_EQUIVALENT_IN_BATCH = "POSSIBLE_EQUIVALENT_IN_BATCH"
+    # The referenced concept is introduced by another proposal of the ledger (dependency order).
+    REFERENCES_PROPOSED_CONCEPT = "REFERENCES_PROPOSED_CONCEPT"
 
 
 # ------------------------------------------------------------------ Module 5

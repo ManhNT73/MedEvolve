@@ -17,9 +17,11 @@ from medevolve.domain.enums import (
     MappingType,
     Polarity,
     ProposalStatus,
+    RefKind,
     RiskLevel,
     Stance,
     UpdateAction,
+    change_type_of,
 )
 from medevolve.domain.policies import assert_no_official_mesh_mutation
 from medevolve.domain.refs import Ref
@@ -60,6 +62,29 @@ class LinkPayload(ContractModel):
     mapping_type: MappingType
     existing_denotations: list[Ref] = Field(default_factory=list)
     origin: Origin = "MEDEVOLVE"
+
+
+class LinkRelationPayload(ContractModel):
+    """Typed relation `source_ref -[relation]-> target_ref` between two distinct concepts (paper §2).
+
+    Comes from a BROADER/NARROWER/RELATED alignment: `relation` reads "the source concept (the
+    mention's own, usually provisional, concept) is BROADER than / NARROWER than / RELATED to the
+    aligned target". It is never an identity (DENOTES) link and never merges the two concepts.
+    """
+
+    source_ref: Ref
+    relation: Literal["BROADER", "NARROWER", "RELATED"]
+    basis_alignment_run_id: str
+    retrieval_score: float | None = None
+    origin: Origin = "MEDEVOLVE"
+
+    @model_validator(mode="after")
+    def _source_is_local(self) -> LinkRelationPayload:
+        if self.source_ref.kind is not RefKind.LOCAL_CONCEPT:
+            # Official MeSH content is read-only: the relation is a fact of the local layer about a
+            # local concept, so it must hang off a local concept.
+            raise ValueError("LINK_RELATION source must be a local concept")
+        return self
 
 
 class EnrichDescriptionPayload(ContractModel):
@@ -149,6 +174,7 @@ class NonMutatingPayload(ContractModel):
 
 PAYLOAD_MODELS: dict[UpdateAction, type[ContractModel]] = {
     UpdateAction.LINK: LinkPayload,
+    UpdateAction.LINK_RELATION: LinkRelationPayload,
     UpdateAction.ENRICH_LEXICAL: EnrichLexicalPayload,
     UpdateAction.ENRICH_DESCRIPTION: EnrichDescriptionPayload,
     UpdateAction.ENRICH_CLAIM: EnrichClaimPayload,
@@ -204,7 +230,9 @@ class UpdateProposal(ContractModel):
     kg_revision_at_decision: int = Field(ge=0)
     mesh_snapshot_id: str
     status: ProposalStatus = ProposalStatus.READY_FOR_VALIDATION
-    # [ĐỀ XUẤT] proposals that must be applied before this one can be re-decided.
+    # [ĐỀ XUẤT] proposals that introduce a concept this one references (paper §2: dependency order).
+    # A KG-changing proposal is validated only once all of them are APPLIED; while one is deferred,
+    # this one is blocked (not rejected). A VERIFY_MORE records what it waits for.
     depends_on: list[str] = Field(default_factory=list)
     # [ĐỀ XUẤT] earlier VERIFY_MORE proposals of the same item replaced by this decision.
     supersedes: list[str] = Field(default_factory=list)
@@ -225,6 +253,21 @@ class UpdateProposal(ContractModel):
     @property
     def mutates_kg(self) -> bool:
         return self.action in MUTATING_ACTIONS
+
+    @property
+    def change_type(self):
+        """Paper change type (LINK / ENRICH / CREATE / MERGE); None for non-mutating outcomes."""
+        entity = self.payload.get("entity_ref") if self.action is UpdateAction.ATTACH_EVIDENCE else None
+        return change_type_of(self.action, RefKind(entity["kind"]) if entity else None)
+
+    @property
+    def anchors(self) -> list[str]:
+        """pi(p) of the paper: the anchors (evidence spans) of the supporting assertions.
+
+        Module 4 copies the evidence of every assertion the proposal rests on into `evidence_ids`,
+        so pi(p) is exactly that set; each id names one (record, [b, e)) span of Module 2.
+        """
+        return list(self.evidence_ids)
 
     def typed_payload(self) -> BaseModel:
         return PAYLOAD_MODELS[self.action].model_validate(self.payload)

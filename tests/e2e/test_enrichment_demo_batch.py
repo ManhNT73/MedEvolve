@@ -34,8 +34,8 @@ def test_demo_batch_produces_expected_actions_and_is_idempotent():
         "CREATE_PROVISIONAL": 1,   # 'sốt cao' NARROWER than Fever
         "HUMAN_REVIEW": 1,         # 'sốt siêu vi' AMBIGUOUS
         "ENRICH_DESCRIPTION": 2,   # vi + zh descriptions on the Dengue record
-        "ENRICH_CLAIM": 1,         # zh claim with both endpoints resolved
-        "VERIFY_MORE": 1,          # vi claim waits for the provisional 'sốt cao'
+        "ENRICH_CLAIM": 2,         # zh claim; vi claim references the provisional 'sốt cao' (depends_on)
+        "LINK_RELATION": 1,        # 'sốt cao' NARROWER Fever: typed relation, never identity (paper §2)
     }
-    assert len(outbox.events) == len(ledger) == 10
+    assert len(outbox.events) == len(ledger) == 11
     assert all(p.mesh_snapshot_id == "mesh-2026-snapshot-A" for p in ledger.all())

@@ -28,6 +28,7 @@ from medevolve.domain.enums import (
     DECISION_SEVERITY,
     MUTATING_ACTIONS,
     RESOLVABLE_MAPPING_TYPES,
+    TYPED_RELATION_MAPPING_TYPES,
     CandidateRelation,
     CorroborationStatus,
     GateId,
@@ -137,6 +138,12 @@ class GateContext:
     @property
     def proposal(self) -> UpdateProposal:
         return self.inputs.proposal
+
+    def resolve(self, ref: Ref | None) -> Ref | None:
+        """Paper §2: retired identifiers resolve through MERGE redirects to the surviving concept."""
+        if ref is None or ref.kind not in CONCEPT_REF_KINDS:
+            return ref
+        return self.kg.resolve_concept(ref) or ref
 
 
 @dataclass
@@ -320,13 +327,23 @@ def v2_provenance(ctx: GateContext) -> tuple[GateResult, TemporalStatus, bool]:
 # ------------------------------------------------------------------- V3
 
 
-def _concept(g: _Gate, kg: KGSnapshotReader, ref: Ref | None, role: str) -> None:
+def _concept(g: _Gate, ctx: GateContext, ref: Ref | None, role: str) -> None:
+    """Paper §2: every referenced concept must exist in the current graph (or resolve to an existing
+    one through MERGE redirects). A concept promised by a failed dependency is named as such."""
+    kg = ctx.kg
     if ref is None:
         g.fail(f"{role}_MISSING", D.REJECTED)
     elif ref.kind not in CONCEPT_REF_KINDS:
         g.fail(f"{role}_NOT_A_CONCEPT", D.REJECTED, kind=ref.kind.value)
     elif not kg.concept_exists(ref):
-        g.fail(f"{role}_NOT_IN_KG", D.REJECTED, ref=ref.key())
+        resolved = kg.resolve_concept(ref)
+        if resolved is not None:
+            g.warn("CONCEPT_RESOLVED_THROUGH_MERGE", role=role, ref=ref.key(), resolved=resolved.key())
+        elif ctx.inputs.failed_dependencies:
+            g.fail("DEPENDENCY_REJECTED", D.REJECTED, role=role, ref=ref.key(),
+                   dependencies=ctx.inputs.failed_dependencies)
+        else:
+            g.fail(f"{role}_NOT_IN_KG", D.REJECTED, ref=ref.key())
 
 
 def _provisional_id(label: str, language: str, entity_type: str) -> str:
@@ -342,10 +359,13 @@ def v3_ontology(ctx: GateContext) -> GateResult:
         if pl["mapping_type"] not in {t.value for t in RESOLVABLE_MAPPING_TYPES}:
             # §9.2 rule 4 / §18.1: RELATED (even with a high cosine) or NIL never becomes a DENOTES link.
             g.fail("NON_EXACT_MAPPING_CANNOT_LINK", D.REJECTED, mapping_type=pl["mapping_type"])
-        _concept(g, kg, p.target_ref, "TARGET")
+        _concept(g, ctx, p.target_ref, "TARGET")
         if p.action is A.LINK and not kg.entity_exists(Ref(kind=RefKind.LEXICAL_TERM, id=pl["term_id"])):
             g.fail("TERM_NOT_IN_KG", D.REJECTED, term_id=pl["term_id"])
         _alignment_supports_link(g, ctx)
+
+    elif p.action is A.LINK_RELATION:
+        _link_relation(g, ctx)
 
     elif p.action is A.CREATE_PROVISIONAL:
         if pl["source_mapping_type"] in {t.value for t in RESOLVABLE_MAPPING_TYPES}:
@@ -360,14 +380,14 @@ def v3_ontology(ctx: GateContext) -> GateResult:
             g.fail("ALIGNMENT_MISMATCH", D.REJECTED, alignment=a.mapping_type.value)
 
     elif p.action is A.ENRICH_DESCRIPTION:
-        _concept(g, kg, p.target_ref, "TARGET")
+        _concept(g, ctx, p.target_ref, "TARGET")
         if pl["content_hash"] != description_content_hash(pl["text"]):
             g.fail("CONTENT_HASH_MISMATCH", D.REJECTED)
 
     elif p.action is A.ENRICH_CLAIM:
         subject, obj = Ref.model_validate(pl["subject_ref"]), Ref.model_validate(pl["object_ref"])
-        _concept(g, kg, subject, "CLAIM_SUBJECT")
-        _concept(g, kg, obj, "CLAIM_OBJECT")
+        _concept(g, ctx, subject, "CLAIM_SUBJECT")
+        _concept(g, ctx, obj, "CLAIM_OBJECT")
         if p.target_ref != subject:
             g.fail("TARGET_IS_NOT_CLAIM_SUBJECT", D.REJECTED)
         if pl["predicate"] not in ctx.config.allowed_predicates:
@@ -377,8 +397,11 @@ def v3_ontology(ctx: GateContext) -> GateResult:
 
     elif p.action is A.MERGE_LOCAL:
         survivor, merged = Ref.model_validate(pl["survivor_ref"]), Ref.model_validate(pl["merged_ref"])
-        _concept(g, kg, survivor, "MERGE_SURVIVOR")
-        _concept(g, kg, merged, "MERGE_MERGED")
+        _concept(g, ctx, survivor, "MERGE_SURVIVOR")
+        _concept(g, ctx, merged, "MERGE_MERGED")
+        if not kg.concept_exists(merged):
+            # Merging needs the live record, not something a redirect leads to.
+            g.fail("MERGE_MERGED_ALREADY_RETIRED", D.REJECTED, ref=merged.key())
         if survivor == merged:
             g.fail("MERGE_SELF", D.REJECTED)
         if pl["semantic_relation"] not in (CandidateRelation.EXACT.value, CandidateRelation.SYNONYM.value):
@@ -391,6 +414,37 @@ def v3_ontology(ctx: GateContext) -> GateResult:
         if p.target_ref != entity:
             g.fail("TARGET_IS_NOT_ENTITY", D.REJECTED)
     return g.result()
+
+
+def _link_relation(g: _Gate, ctx: GateContext) -> None:
+    """Paper §2: broader/narrower/related matches permit only typed relations between DISTINCT
+    concepts. The relation must be the one the stored alignment produced, from the mention's own
+    (deterministic provisional) concept to the aligned target."""
+    p, inp, pl = ctx.proposal, ctx.inputs, ctx.proposal.payload
+    source = Ref.model_validate(pl["source_ref"])
+    _concept(g, ctx, source, "RELATION_SOURCE")
+    _concept(g, ctx, p.target_ref, "TARGET")
+    if source.kind is not RefKind.LOCAL_CONCEPT:
+        g.fail("RELATION_SOURCE_NOT_LOCAL", D.REJECTED)
+    if ctx.resolve(source) == ctx.resolve(p.target_ref):
+        g.fail("RELATION_BETWEEN_SAME_CONCEPT", D.REJECTED)
+    if pl["relation"] not in {t.value for t in TYPED_RELATION_MAPPING_TYPES}:
+        g.fail("RELATION_TYPE_NOT_ALLOWED", D.REJECTED, relation=pl["relation"])
+    a, m = inp.alignment, inp.mention
+    if a is None or a.alignment_run_id != pl["basis_alignment_run_id"]:
+        g.fail("ALIGNMENT_NOT_FOUND", D.REJECTED, alignment_run_id=pl["basis_alignment_run_id"])
+        return
+    if a.mention_id != p.subject_ref.id:
+        g.fail("ALIGNMENT_SUBJECT_MISMATCH", D.REJECTED)
+    if a.mesh_snapshot_id != p.mesh_snapshot_id:
+        g.fail("ALIGNMENT_SNAPSHOT_MISMATCH", D.REJECTED)
+    if a.mapping_type.value != pl["relation"] or a.target_ref != p.target_ref:
+        # Never stronger, weaker or elsewhere than what the adjudicator decided.
+        g.fail("MAPPING_NOT_SUPPORTED_BY_ALIGNMENT", D.REJECTED, alignment=a.mapping_type.value)
+    if m is not None and inp.extraction is not None and source.id != _provisional_id(
+        m.surface, inp.extraction.language, m.entity_type
+    ):
+        g.fail("RELATION_SOURCE_NOT_MENTION_CONCEPT", D.REJECTED)
 
 
 def _alignment_supports_link(g: _Gate, ctx: GateContext) -> None:
@@ -553,14 +607,21 @@ def v6_graph_integrity(ctx: GateContext) -> tuple[GateResult, CorroborationStatu
         terms = kg.find_lexical_terms(pl["surface_norm"], Language(pl["language"]))
         if any(t.term_id == pl["term_id"] and p.target_ref in t.denotes for t in terms):
             g.fail("DUPLICATE_IN_KG", D.REJECTED)
+    elif p.action is A.LINK_RELATION and p.target_ref is not None:
+        source, target = ctx.resolve(Ref.model_validate(pl["source_ref"])), ctx.resolve(p.target_ref)
+        if source is not None and any(
+            r.relation == pl["relation"] and r.target_ref == target for r in kg.find_concept_relations(source)
+        ):
+            g.fail("DUPLICATE_IN_KG", D.REJECTED)
     elif p.action is A.ENRICH_DESCRIPTION and p.target_ref is not None:
         if any(
             d.content_hash == pl["content_hash"] and d.description_type == pl["description_type"]
-            for d in kg.find_descriptions(p.target_ref, Language(pl["language"]))
+            for d in kg.find_descriptions(ctx.resolve(p.target_ref), Language(pl["language"]))
         ):
             g.fail("DUPLICATE_IN_KG", D.REJECTED)
     elif p.action is A.ENRICH_CLAIM:
-        subject, obj = Ref.model_validate(pl["subject_ref"]), Ref.model_validate(pl["object_ref"])
+        subject = ctx.resolve(Ref.model_validate(pl["subject_ref"]))
+        obj = ctx.resolve(Ref.model_validate(pl["object_ref"]))
         known_conflicts = set(pl.get("conflicting_claim_ids", []))
         for claim in kg.find_claims(subject, pl["predicate"], obj):
             if claim.qualifiers_hash != pl["qualifiers_hash"]:
@@ -596,6 +657,57 @@ def v6_graph_integrity(ctx: GateContext) -> tuple[GateResult, CorroborationStatu
     return g.result(), corroboration
 
 
+def _shingles(text: str, size: int) -> frozenset[str]:
+    norm = " ".join(text.split()).casefold()
+    if len(norm) <= size:
+        return frozenset({norm}) if norm else frozenset()
+    return frozenset(norm[i : i + size] for i in range(len(norm) - size + 1))
+
+
+def _near_duplicate(a: str, b: str, cfg: ValidationPolicyConfig) -> bool:
+    sa, sb = _shingles(a, cfg.near_duplicate_shingle_size), _shingles(b, cfg.near_duplicate_shingle_size)
+    if not sa or not sb:
+        return False
+    return len(sa & sb) / len(sa | sb) >= cfg.near_duplicate_jaccard
+
+
+def independent_groups(ctx: GateContext, versions: set[str]) -> list[list[str]]:
+    """Paper §2 / §15.2: copied or near-duplicate documents do not count as independent support.
+
+    Two supporting document versions are one source when they are versions of the same document,
+    come from the same known source cluster, or their normalized texts are near-duplicates
+    (character-shingle Jaccard >= `near_duplicate_jaccard`). Exact copies never even reach this
+    point: acquisition keeps one record per content key (orchestration.batching).
+    """
+    inp, cfg = ctx.inputs, ctx.config
+    ordered = sorted(versions)
+    parent = {v: v for v in ordered}
+
+    def find(v: str) -> str:
+        while parent[v] != v:
+            parent[v] = parent[parent[v]]
+            v = parent[v]
+        return v
+
+    for i, a in enumerate(ordered):
+        for b in ordered[i + 1 :]:
+            va, vb = inp.versions.get(a), inp.versions.get(b)
+            sa, sb = inp.source_for_version(a), inp.source_for_version(b)
+            ta, tb = inp.texts.get(a), inp.texts.get(b)
+            same = (
+                (va is not None and vb is not None and va.document_id == vb.document_id)
+                or (sa is not None and sb is not None and sa.source_cluster_id is not None
+                    and sa.source_cluster_id == sb.source_cluster_id)
+                or (ta is not None and tb is not None and _near_duplicate(ta.text, tb.text, cfg))
+            )
+            if same:
+                parent[find(b)] = find(a)
+    groups: dict[str, list[str]] = {}
+    for v in ordered:
+        groups.setdefault(find(v), []).append(v)
+    return sorted(groups.values())
+
+
 def _corroboration(ctx: GateContext, g: _Gate) -> CorroborationStatus:
     """Independent support across sources (§15.2). Unknown independence stays UNKNOWN (D7)."""
     p, inp = ctx.proposal, ctx.inputs
@@ -606,15 +718,14 @@ def _corroboration(ctx: GateContext, g: _Gate) -> CorroborationStatus:
         return CorroborationStatus.CONFLICTING
     blocked = {ProposalStatus.REJECTED, ProposalStatus.REJECTED_BY_HUMAN}
     versions = {p.document_version_id} | {r.document_version_id for r in inp.related if r.status not in blocked}
-    if len(versions) == 1:
+    groups = independent_groups(ctx, versions)
+    g.details["independent_sources"] = groups
+    if len(groups) == 1:
+        # One document, or several that are copies / one publisher cluster: a single source.
         return CorroborationStatus.SINGLE_SOURCE
-    clusters = []
-    for v in versions:
-        src = inp.source_for_version(v)
-        clusters.append(src.source_cluster_id if src else None)
-    if None in clusters:
+    if any((src := inp.source_for_version(v)) is None or src.source_cluster_id is None for v in versions):
         return CorroborationStatus.UNKNOWN
-    return CorroborationStatus.CORROBORATED if len(set(clusters)) >= 2 else CorroborationStatus.UNKNOWN
+    return CorroborationStatus.CORROBORATED
 
 
 # --------------------------------------------------------------- run all
@@ -637,10 +748,44 @@ def run_gates(ctx: GateContext) -> GateRun:
                        cfg.max_risk(cfg.base_risk[p.action], p.risk_hint))
 
     v3 = v3_ontology(ctx)
-    v4, judge = v4_semantic(ctx, evidence_ok=v1.status is not GateStatus.FAIL)
+    if cfg.gate_profile == "STRUCTURAL_ONLY_ABLATION":
+        v4, judge = _skipped(GateId.V4_SEMANTIC, "ABLATION_STRUCTURAL_ONLY"), None
+    else:
+        v4, judge = v4_semantic(ctx, evidence_ok=v1.status is not GateStatus.FAIL)
     v6, corroboration = v6_graph_integrity(ctx)
     v5, risk = v5_risk(ctx, temporal, corroboration)
-    return _finish(ctx, [v0, v1, v2, v3, v4, v5, v6], temporal, corroboration, source_ok, judge, risk)
+    gates = [v0, v1, v2, v3, v4, v5, v6]
+    if cfg.gate_profile == "STRUCTURAL_ONLY_ABLATION":
+        gates = _structural_only(gates)
+    return _finish(ctx, gates, temporal, corroboration, source_ok, judge, risk)
+
+
+# V2 failures that are about traceability (anchor -> document version -> source), not reliability.
+_STRUCTURAL_V2_CODES = frozenset({"EVIDENCE_FROM_OTHER_DOCUMENT_VERSION", "DOCUMENT_VERSION_NOT_FOUND",
+                                  "SOURCE_NOT_REGISTERED"})
+
+
+def _structural_only(gates: list[GateResult]) -> list[GateResult]:
+    """Paper ablation "w/o validation (structural checks retained)".
+
+    Kept: schema (V0), anchor validity (V1), provenance traceability (V2 structural codes), ontology
+    constraints (V3) and graph-integrity rejections (V6: duplicates, snapshot). Dropped: source
+    reliability and temporal validity (rest of V2), the semantic judge (V4), risk/human review (V5),
+    corroboration/conflict review (V6 PENDING_REVIEW). What is dropped stays recorded, without effect.
+    """
+    out = []
+    for g in gates:
+        if g.gate is GateId.V5_RISK:
+            out.append(g.model_copy(update={"status": GateStatus.SKIPPED, "disposition": None,
+                                            "codes": ["ABLATION_STRUCTURAL_ONLY", *g.codes]}))
+        elif g.gate is GateId.V2_PROVENANCE:
+            keep = D.REJECTED if set(g.codes) & _STRUCTURAL_V2_CODES else None
+            out.append(g.model_copy(update={"disposition": keep}))
+        elif g.gate is GateId.V6_GRAPH_INTEGRITY:
+            out.append(g.model_copy(update={"disposition": D.REJECTED if g.disposition is D.REJECTED else None}))
+        else:
+            out.append(g)
+    return out
 
 
 def _finish(

@@ -115,6 +115,11 @@ def local_label_key(label_norm: str, language: str) -> str:
     return f"lclabel:{label_norm}|{language}"
 
 
+def relation_key(source: Ref) -> str:
+    """Typed relations (CONCEPT_RELATION) leaving `source`: what `find_concept_relations` reads."""
+    return f"rel:{source.key()}"
+
+
 def _ref(raw: Any) -> Ref:
     return raw if isinstance(raw, Ref) else Ref.model_validate(raw)
 
@@ -195,6 +200,10 @@ class GraphState:
             return {ALL_KEYS}
         if e.source.label in PROVENANCE_LABELS:
             return set()
+        if e.type is EdgeType.CONCEPT_RELATION:
+            # Only changes what the relation lookup of its source returns, not the concepts.
+            source = ref_for(e.source)
+            return {relation_key(source)} if source else set()
         return self._node_footprint(e.source, self.node(e.source) or {})
 
     def _node_footprint(self, key: NodeKey, props: dict[str, Any]) -> set[str]:
@@ -332,7 +341,7 @@ class GraphState:
             for key, props in sorted(self.iter_nodes(NodeLabel.MEDICAL_CLAIM), key=lambda kv: kv[0].id)
             if shown(props)
         ]
-        return {
+        out: dict[str, Any] = {
             "revision": self.revision,
             "mesh_snapshot_id": self.mesh_snapshot_id,
             "mesh_records": mesh_records,
@@ -341,6 +350,40 @@ class GraphState:
             "descriptions": descriptions,
             "claims": claims,
         }
+        relations = [
+            {
+                "source": ekey.source.id,
+                "relation": props["relation"],
+                "target": ekey.target.id,
+                "evidence_ids": sorted(props.get("evidence_ids", [])),
+            }
+            for ekey, props in sorted(self.iter_edges(types=[EdgeType.CONCEPT_RELATION]), key=lambda kv: kv[0].key())
+            if shown(props)
+        ]
+        if relations:
+            out["concept_relations"] = relations
+        redirects = [
+            {"from": key.id, "to": props["merged_into"]}
+            for key, props in sorted(self.iter_nodes(NodeLabel.LOCAL_CONCEPT), key=lambda kv: kv[0].id)
+            if props.get("record_status") == RecordStatus.MERGED and props.get("merged_into")
+        ]
+        if redirects:
+            out["redirects"] = redirects
+        return out
+
+    def resolve_concept_key(self, ref: Ref) -> NodeKey | None:
+        """Paper §2: a retired (MERGED) local concept resolves to its survivor through the redirects."""
+        seen: set[str] = set()
+        current = ref
+        while not self.concept_visible(current):
+            props = self.node(node_key_for(current)) if current.kind in REF_LABELS else None
+            if not props or props.get("record_status") != RecordStatus.MERGED or not props.get("merged_into"):
+                return None
+            if current.id in seen:
+                return None
+            seen.add(current.id)
+            current = Ref(kind=RefKind.LOCAL_CONCEPT, id=props["merged_into"])
+        return node_key_for(current)
 
 
 def state_from_fixture(data: dict[str, Any]) -> GraphState:
@@ -397,6 +440,21 @@ def state_from_fixture(data: dict[str, Any]) -> GraphState:
             "qualifiers_hash": qualifiers_hash(qualifiers), "evidence_ids": sorted(c.get("evidence_ids", []))})
         put_edge(EdgeType.ABOUT_SUBJECT, ckey, node_key_for(subject), seed)
         put_edge(EdgeType.ABOUT_OBJECT, ckey, node_key_for(obj), seed)
+    for r in data.get("concept_relations", []):
+        source, target = concept_ref_from_uri(r["source"]), concept_ref_from_uri(r["target"])
+        put_edge(EdgeType.CONCEPT_RELATION, node_key_for(source), node_key_for(target), {
+            **seed, "relation": r["relation"], "evidence_ids": sorted(r.get("evidence_ids", []))})
+    for r in data.get("redirects", []):
+        retired, survivor = concept_ref_from_uri(r["from"]), concept_ref_from_uri(r["to"])
+        rkey = node_key_for(retired)
+        if rkey.key() not in state.nodes:
+            # The fixture only names the retired id; it keeps its survivor's language.
+            language = (state.nodes.get(node_key_for(survivor).key()) or {}).get("language", "vi")
+            put_node(NodeLabel.LOCAL_CONCEPT, retired.id, {**seed, "preferred_label": retired.id,
+                                                            "label_norm": normalize_surface(retired.id),
+                                                            "language": language, "status": "PROVISIONAL"})
+        state.nodes[rkey.key()].update({"record_status": RecordStatus.MERGED.value, "merged_into": survivor.id})
+        put_edge(EdgeType.SUPERSEDED_BY, rkey, node_key_for(survivor), seed)
     return state
 
 

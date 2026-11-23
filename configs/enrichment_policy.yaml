@@ -3,7 +3,7 @@
 # anything here changes: it is part of every decision/idempotency key.
 enrichment:
   policy_name: rule-based-baseline
-  policy_version: enrichment-policy-v2
+  policy_version: enrichment-policy-v3
 
   # Mention strategy per alignment mapping_type (§6.3).
   # Invariants enforced on load: only EXACT/SYNONYM may LINK; EXACT/SYNONYM never CREATE_PROVISIONAL.
@@ -51,6 +51,7 @@ enrichment:
   # §15.3 example risk policy (not clinically approved). Hint only; Module 5 decides.
   base_risk:
     LINK: LOW
+    LINK_RELATION: MEDIUM
     ENRICH_LEXICAL: LOW
     ENRICH_DESCRIPTION: MEDIUM
     ENRICH_CLAIM: MEDIUM

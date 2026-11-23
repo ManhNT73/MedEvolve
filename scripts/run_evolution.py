@@ -10,8 +10,9 @@ Usage:
 
 Each round: Module 4 proposes on the current KG snapshot, Module 5 validates on the same snapshot,
 Module 6 applies every `proposal.accepted`; a 409 (`kg.apply.conflict`) is revalidated on the new
-snapshot and applied again. Rounds repeat until nothing changes (dependent VERIFY_MORE proposals
-are re-decided once the provisional concepts they wait for exist). `--repeat` re-runs the whole
+snapshot and applied again; `kg.update.applied` wakes proposals blocked on the applied one
+(dependency order). Rounds repeat until nothing changes. This is the event-driven deployment path;
+`scripts/run_cycles.py` runs the paper's sequential cycle semantics. `--repeat` re-runs the whole
 pipeline on the same inputs to show that the accepted graph and the event log do not change.
 """
 
@@ -110,12 +111,7 @@ class Run:
         for event in self._new_events():
             if event["event_type"] == "proposal.created":
                 validator.handle_proposal_created(event)
-        if self.approve_as:
-            for task in self.reviewer.queue():
-                if task.kind is ReviewTaskKind.PRE_APPLY:
-                    self.reviewer.decide(task.review_task_id, reviewer_id=self.approve_as,
-                                         role=ActorRole.CLINICAL_REVIEWER, decision=ReviewDecision.APPROVE,
-                                         reason="demo: approve all")
+        self._approve_all()
         pending = [e for e in self.outbox.events if e["event_type"] == "proposal.accepted"]
         while True:
             progressed = False
@@ -134,10 +130,28 @@ class Run:
                 for c in conflicts:
                     self.processed.mark_processed("demo.conflicts", c["event_id"])
                     validator.validate(c["proposal_id"], reason="apply.409")
+            # Dependency order: an applied CREATE wakes the proposals blocked on it (kg.update.applied).
+            applied = [e["payload"] for e in self.outbox.events if e["event_type"] == "kg.update.applied"
+                       and self.processed.mark_processed("demo.update_applied", e["payload"]["event_id"])]
+            woken = []
+            if applied:
+                validator = self.validator()
+                for a in applied:
+                    woken += validator.handle_update_applied(a)
+                self._approve_all()
             pending = [e for e in self.outbox.events if e["event_type"] == "proposal.accepted"]
-            if not progressed and not conflicts:
+            if not progressed and not conflicts and not woken:
                 break
         return self.graph.revision - before
+
+    def _approve_all(self) -> None:
+        if not self.approve_as:
+            return
+        for task in self.reviewer.queue():
+            if task.kind is ReviewTaskKind.PRE_APPLY:
+                self.reviewer.decide(task.review_task_id, reviewer_id=self.approve_as,
+                                     role=ActorRole.CLINICAL_REVIEWER, decision=ReviewDecision.APPROVE,
+                                     reason="demo: approve all")
 
 
 def main() -> int:

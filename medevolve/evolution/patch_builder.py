@@ -55,6 +55,7 @@ from medevolve.persistence.graph_memory import (
     lexical_key,
     local_label_key,
     node_key_for,
+    relation_key,
 )
 
 ORIGIN = "MEDEVOLVE"
@@ -148,6 +149,8 @@ class BuiltPatch:
     read_keys: set[str]
     evidence: list[EvidenceRecord]
     merged_duplicate_proposal_ids: list[str] = field(default_factory=list)
+    # Retired concept ref key -> surviving concept id the patch used instead (MERGE redirects).
+    redirected_refs: dict[str, str] = field(default_factory=dict)
 
     @property
     def evidence_ids(self) -> list[str]:
@@ -181,6 +184,9 @@ def read_keys_for(proposal: UpdateProposal) -> set[str]:
         lc = Ref(kind=RefKind.LOCAL_CONCEPT, id=pl["proposed_local_concept_id"])
         keys |= {concept_key(lc), entity_key(lc), local_label_key(pl["label_norm"], pl["language"]),
                  lexical_key(pl["label_norm"], pl["language"])}
+    elif a is UpdateAction.LINK_RELATION:
+        source = Ref.model_validate(pl["source_ref"])
+        keys |= {concept_key(source), relation_key(source)}
     elif a is UpdateAction.MERGE_LOCAL:
         for f in ("survivor_ref", "merged_ref"):
             keys.add(concept_key(Ref.model_validate(pl[f])))
@@ -263,9 +269,11 @@ class PatchBuilder:
             "validation_run_id": validation_run_id,
         }
         self._ops: list[PatchOp] = []
+        self.redirected: dict[str, str] = {}
         handler = {
             UpdateAction.ENRICH_LEXICAL: self._enrich_lexical,
             UpdateAction.LINK: self._link,
+            UpdateAction.LINK_RELATION: self._link_relation,
             UpdateAction.ENRICH_DESCRIPTION: self._enrich_description,
             UpdateAction.ENRICH_CLAIM: self._enrich_claim,
             UpdateAction.CREATE_PROVISIONAL: self._create_provisional,
@@ -282,6 +290,7 @@ class PatchBuilder:
             read_keys=read_keys_for(proposal),
             evidence=all_evidence,
             merged_duplicate_proposal_ids=merged_ids if proposal.action is not UpdateAction.MERGE_LOCAL else [],
+            redirected_refs=dict(self.redirected),
         )
 
     # -------------------------------------------------------------- helpers
@@ -289,12 +298,21 @@ class PatchBuilder:
     def _visible(self, key: NodeKey) -> bool:
         return self.state.has_visible_node(key)
 
-    def _require_concept(self, ref: Ref, role: str) -> NodeKey:
+    def _require_concept(self, ref: Ref, role: str, *, follow_redirects: bool = True) -> NodeKey:
+        """The live concept node `ref` stands for. Paper §2: retired identifiers resolve through
+        MERGE redirects, so a proposal decided before a merge lands on the surviving concept."""
         if ref.kind not in (RefKind.MESH_RECORD, RefKind.LOCAL_CONCEPT):
             raise PatchInvalid([f"{role}_NOT_A_CONCEPT"], ref=ref.key())
-        if not self.state.concept_visible(ref):
+        if self.state.concept_visible(ref):
+            return node_key_for(ref)
+        resolved = self.state.resolve_concept_key(ref) if follow_redirects else None
+        if resolved is None:
             raise PatchConflict([f"{role}_NOT_IN_GRAPH"], ref=ref.key())
-        return node_key_for(ref)
+        self.redirected[ref.key()] = resolved.id
+        return resolved
+
+    def _resolved_ref(self, ref: Ref, key: NodeKey) -> Ref:
+        return ref if key.id == ref.id else Ref(kind=RefKind.LOCAL_CONCEPT, id=key.id)
 
     def _add(self, op: str, *, node: NodeKey | None = None, edge: EdgeKey | None = None, props: dict | None = None):
         self._ops.append(PatchOp(op=op, node=node, edge=edge, props=props or {}))
@@ -401,9 +419,9 @@ class PatchBuilder:
 
     def _enrich_description(self, p: UpdateProposal, evidence: list[EvidenceRecord]) -> Ref:
         pl = p.payload
-        target_ref = p.target_ref
-        assert target_ref is not None
-        target = self._require_concept(target_ref, "TARGET")
+        assert p.target_ref is not None
+        target = self._require_concept(p.target_ref, "TARGET")
+        target_ref = self._resolved_ref(p.target_ref, target)
         if pl["content_hash"] != description_content_hash(pl["text"]):
             raise PatchInvalid(["CONTENT_HASH_MISMATCH"])
         for _, d in self.state.iter_nodes(NodeLabel.DESCRIPTION):
@@ -430,6 +448,7 @@ class PatchBuilder:
         subject_ref, object_ref = Ref.model_validate(pl["subject_ref"]), Ref.model_validate(pl["object_ref"])
         subject = self._require_concept(subject_ref, "CLAIM_SUBJECT")
         obj = self._require_concept(object_ref, "CLAIM_OBJECT")
+        subject_ref, object_ref = self._resolved_ref(subject_ref, subject), self._resolved_ref(object_ref, obj)
         if pl["qualifiers_hash"] != qualifiers_hash(pl.get("qualifiers", [])):
             raise PatchInvalid(["QUALIFIERS_HASH_MISMATCH"])
         conflicting: set[str] = set(pl.get("conflicting_claim_ids", []))
@@ -513,7 +532,10 @@ class PatchBuilder:
         if survivor_ref == merged_ref:
             raise PatchInvalid(["MERGE_SELF"])
         survivor = self._require_concept(survivor_ref, "MERGE_SURVIVOR")
-        merged = self._require_concept(merged_ref, "MERGE_MERGED")
+        survivor_ref = self._resolved_ref(survivor_ref, survivor)
+        merged = self._require_concept(merged_ref, "MERGE_MERGED", follow_redirects=False)
+        if survivor == merged:
+            raise PatchConflict(["MERGE_ALREADY_DONE"], ref=merged_ref.key())
         ev_ids = sorted({e.evidence_id for e in evidence})
         self._add("SET_NODE_PROPS", node=merged, props={
             "record_status": RecordStatus.MERGED.value, "merged_into": survivor.id, "merged_by_proposal_id": p.proposal_id})
@@ -536,7 +558,40 @@ class PatchBuilder:
                 self._add("SET_NODE_PROPS", node=ekey.source, props={"subject_ref": survivor_json})
             elif ekey.type is EdgeType.ABOUT_OBJECT and src.get("object_ref") == merged_json:
                 self._add("SET_NODE_PROPS", node=ekey.source, props={"object_ref": survivor_json})
+        # Typed relations of the merged concept move with it (either end), with the same log.
+        for direction in ("source", "target"):
+            for ekey, eprops in list(self.state.iter_edges(types=[EdgeType.CONCEPT_RELATION], **{direction: merged})):
+                if eprops.get("record_status") not in VISIBLE_STATUSES:
+                    continue
+                self._add("SET_EDGE_PROPS", edge=ekey, props={"record_status": RecordStatus.MERGED.value,
+                                                               "redirected_to": survivor.id})
+                source, target = (survivor, ekey.target) if direction == "source" else (ekey.source, survivor)
+                if source == target:
+                    continue  # the relation was between the two merged concepts
+                carried = {k: v for k, v in eprops.items() if k in ("relation", "evidence_ids", "basis_alignment_run_id")}
+                self._edge(EdgeType.CONCEPT_RELATION, source, target, redirected_from=merged.id, **carried)
         return survivor_ref
+
+    def _link_relation(self, p: UpdateProposal, evidence: list[EvidenceRecord]) -> Ref:
+        """Paper §2: typed relation between two distinct concepts; never DENOTES, never a merge."""
+        pl = p.payload
+        if pl["relation"] not in ("BROADER", "NARROWER", "RELATED"):
+            raise PatchInvalid(["RELATION_TYPE_NOT_ALLOWED"], relation=pl["relation"])
+        source_ref = Ref.model_validate(pl["source_ref"])
+        if source_ref.kind is not RefKind.LOCAL_CONCEPT:
+            raise PatchInvalid(["RELATION_SOURCE_NOT_LOCAL"])
+        assert p.target_ref is not None
+        source = self._require_concept(source_ref, "RELATION_SOURCE")
+        target = self._require_concept(p.target_ref, "TARGET")
+        if source == target:
+            raise PatchInvalid(["RELATION_BETWEEN_SAME_CONCEPT"])
+        existing = self.state.edge(EdgeKey(type=EdgeType.CONCEPT_RELATION, source=source, target=target))
+        if existing is not None and existing.get("record_status") in VISIBLE_STATUSES:
+            raise PatchConflict(["DUPLICATE_IN_GRAPH"])
+        self._edge(EdgeType.CONCEPT_RELATION, source, target, relation=pl["relation"], mapping_status="ACCEPTED",
+                   basis_alignment_run_id=pl["basis_alignment_run_id"], retrieval_score=pl.get("retrieval_score"),
+                   evidence_ids=sorted({e.evidence_id for e in evidence}))
+        return self._resolved_ref(source_ref, source)
 
     def _attach_evidence(self, p: UpdateProposal, evidence: list[EvidenceRecord]) -> Ref:
         pl = p.payload

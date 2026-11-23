@@ -68,24 +68,41 @@ def test_provisional_concept_keeps_candidates_unconfirmed_and_never_links_to_mes
     assert snapshot.concept_exists(Ref(kind=RefKind.LOCAL_CONCEPT, id=lc_id))
 
 
-def test_dependent_description_is_redecided_and_applied_once_the_concept_exists():
+def test_dependent_description_is_blocked_until_the_concept_is_applied():
+    """Paper §2: dependency order; deferral of the CREATE blocks only its dependents."""
     pl = EvolutionPipeline()
     ext, aligns = _nil_doc()
     first = pl.enrich(ext, aligns)
-    create, wait = one(first, UpdateAction.CREATE_PROVISIONAL), one(first, UpdateAction.VERIFY_MORE)
+    create, desc = one(first, UpdateAction.CREATE_PROVISIONAL), one(first, UpdateAction.ENRICH_DESCRIPTION)
+    assert desc.depends_on == [create.proposal_id]
     pl.validate_all()
+    assert pl.status_of(desc.proposal_id) is S.READY_FOR_VALIDATION  # blocked, not rejected
+    assert pl.validations.latest_for(desc.proposal_id) is None
     pl.approve(create.proposal_id)
-    pl.apply_accepted()
+    [applied] = pl.apply_accepted()
+    assert applied.outcome is ApplyOutcome.APPLIED
 
-    pl.refresh()  # next batch sees KG r46
-    second = pl.enrich(ext, aligns)
-    desc = one(second, UpdateAction.ENRICH_DESCRIPTION)
-    assert desc.supersedes == [wait.proposal_id] and desc.kg_revision_at_decision == KG_REVISION + 1
-    pl.validate_all()
+    pl.refresh()  # the applied CREATE wakes its dependents (kg.update.applied)
+    [event] = [e for e in pl.events("kg.update.applied") if e["proposal_id"] == create.proposal_id]
+    [woken] = pl.validator().handle_update_applied(event)
+    assert woken.proposal.proposal_id == desc.proposal_id and woken.result.kg_revision_validated == KG_REVISION + 1
     result = _applied(pl.apply_accepted(), desc.proposal_id)
     assert result.outcome is ApplyOutcome.APPLIED
     concept = GraphQueries(pl.graph, pl.update_events).concept(create.payload["proposed_local_concept_id"])
     assert [d["node"]["text"] for d in concept["descriptions"]] == ["Mô tả sốt siêu vi cho fixture."]
+
+
+def test_dependent_of_a_rejected_create_is_rejected_by_v3():
+    pl = EvolutionPipeline()
+    ext, aligns = _nil_doc()
+    first = pl.enrich(ext, aligns)
+    create, desc = one(first, UpdateAction.CREATE_PROVISIONAL), one(first, UpdateAction.ENRICH_DESCRIPTION)
+    pl.validate_all()
+    [task] = [t for t in pl.reviews.for_proposal(create.proposal_id)]
+    pl.reviewer().decide(task.review_task_id, decision=ReviewDecision.REJECT, reason="not a concept", **CLINICIAN)
+    [out] = pl.validate_all()
+    assert out.proposal.proposal_id == desc.proposal_id and out.proposal.status is S.REJECTED
+    assert "DEPENDENCY_REJECTED" in out.result.reasons
 
 
 # ------------------------------------------------------------------ merge

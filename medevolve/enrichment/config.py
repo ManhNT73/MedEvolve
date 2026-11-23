@@ -24,6 +24,7 @@ DEFAULT_MAPPING_TYPE_ACTIONS: dict[MappingType, MentionStrategy] = {
 # §15.3 example risk policy (not clinically approved).
 DEFAULT_BASE_RISK: dict[UpdateAction, RiskLevel] = {
     UpdateAction.LINK: RiskLevel.LOW,
+    UpdateAction.LINK_RELATION: RiskLevel.MEDIUM,
     UpdateAction.ENRICH_LEXICAL: RiskLevel.LOW,
     UpdateAction.ENRICH_DESCRIPTION: RiskLevel.MEDIUM,
     UpdateAction.ENRICH_CLAIM: RiskLevel.MEDIUM,
@@ -41,7 +42,7 @@ class EnrichmentPolicyConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     policy_name: str = "rule-based-baseline"
-    policy_version: str = "enrichment-policy-v2"
+    policy_version: str = "enrichment-policy-v3"
     mapping_type_actions: dict[MappingType, MentionStrategy] = Field(
         default_factory=lambda: dict(DEFAULT_MAPPING_TYPE_ACTIONS)
     )

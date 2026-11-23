@@ -30,7 +30,7 @@ from medevolve.domain.enums import (
     TemporalStatus,
     ValidationDecision,
 )
-from medevolve.domain.errors import ContractViolation, StaleSnapshotError
+from medevolve.domain.errors import ContractViolation, DependencyBlocked, StaleSnapshotError
 from medevolve.domain.hashing import event_id_for, sha256_hex, stable_hash, validation_id_for
 from medevolve.domain.ports import (
     AuditLog,
@@ -54,7 +54,7 @@ from medevolve.domain.validation import (
     ValidationResult,
 )
 from medevolve.validation.config import ValidationPolicyConfig
-from medevolve.validation.context import ValidationInputs, gather_inputs
+from medevolve.validation.context import FAILED_DEPENDENCY_STATUSES, ValidationInputs, gather_inputs
 from medevolve.validation.gates import HUMAN_OVERRIDABLE_GATES, GateContext, GateRun, run_gates
 from medevolve.validation.judge import LexicalGroundingJudge, SemanticJudge
 from medevolve.validation.transitions import Clock, StatusWriter, new_review_task, utc_now
@@ -122,6 +122,30 @@ class ValidationService:
         self.writer = StatusWriter(ledger, audit, clock)
         self._config_hash = self.config.config_hash()
 
+    # ------------------------------------------------------------- dependencies (paper §2)
+
+    def dependency_state(self, proposal: UpdateProposal) -> str:
+        """SATISFIED / BLOCKED / FAILED for a KG-changing proposal's `depends_on`.
+
+        Dependencies introduce concepts this proposal references. It is validated against the graph
+        only once all of them are APPLIED (dependency order). A deferred dependency blocks it
+        (it stays READY_FOR_VALIDATION); a rejected one lets it through to V3, which rejects it if
+        the concept it needs does not exist.
+        """
+        if not proposal.mutates_kg or not proposal.depends_on:
+            return "SATISFIED"
+        state = "SATISFIED"
+        for dep_id in proposal.depends_on:
+            dep = self.ledger.get(dep_id)
+            if dep is None or dep.status in FAILED_DEPENDENCY_STATUSES:
+                return "FAILED"
+            if dep.status is not ProposalStatus.APPLIED:
+                state = "BLOCKED"
+        return state
+
+    def is_blocked(self, proposal: UpdateProposal) -> bool:
+        return proposal.status is ProposalStatus.READY_FOR_VALIDATION and self.dependency_state(proposal) == "BLOCKED"
+
     # ------------------------------------------------------------- entry points
 
     def validate(self, proposal_id: str, *, reason: str = "proposal.created") -> ValidationOutcome:
@@ -130,6 +154,8 @@ class ValidationService:
             raise KeyError(proposal_id)
         if proposal.status not in REVALIDATABLE:
             raise InvalidTransition(f"{proposal_id} is {proposal.status}; it cannot be (re)validated")
+        if self.is_blocked(proposal):
+            raise DependencyBlocked(f"{proposal_id} waits for {proposal.depends_on}")
         if self.kg.revision < proposal.kg_revision_at_decision:
             raise StaleSnapshotError(
                 f"proposal decided at KG r{proposal.kg_revision_at_decision}, validator has r{self.kg.revision}"
@@ -144,7 +170,25 @@ class ValidationService:
         return self._apply(proposal, result, replayed, reason)
 
     def validate_ready(self) -> list[ValidationOutcome]:
-        return [self.validate(p.proposal_id) for p in self.ledger.find_by_status(ProposalStatus.READY_FOR_VALIDATION)]
+        """Validate every READY proposal whose dependencies allow it; blocked ones stay READY."""
+        ready = self.ledger.find_by_status(ProposalStatus.READY_FOR_VALIDATION)
+        return [self.validate(p.proposal_id) for p in ready if not self.is_blocked(p)]
+
+    def handle_update_applied(self, event: dict[str, Any]) -> list[ValidationOutcome]:
+        """Consumer of `kg.update.applied`: proposals blocked on the applied one become validatable.
+
+        The service's KG snapshot must already include the applied revision (one instance per batch:
+        build a new one on the new snapshot).
+        """
+        if event.get("event_type") != "kg.update.applied":
+            raise ContractViolation(f"unexpected event {event.get('event_type')!r}")
+        if event.get("update_kind") != "APPLY" or not event.get("proposal_id"):
+            return []
+        out = []
+        for dep in self.ledger.find_dependents(event["proposal_id"]):
+            if dep.status is ProposalStatus.READY_FOR_VALIDATION and not self.is_blocked(dep):
+                out.append(self.validate(dep.proposal_id, reason="dependency.applied"))
+        return out
 
     def handle_proposal_created(self, event: dict[str, Any]) -> ValidationOutcome | None:
         """Consumer of `proposal.created`. Redelivery of a handled event is a no-op."""
@@ -154,7 +198,9 @@ class ValidationService:
         if proposal is None:
             raise ContractViolation(f"proposal.created for unknown proposal {event['proposal_id']}")
         outcome = None
-        if proposal.status is ProposalStatus.READY_FOR_VALIDATION:
+        # A blocked proposal is ACKed too: `kg.update.applied` of its dependency wakes it up
+        # (`handle_update_applied`), and `validate_ready` picks it up in the next cycle.
+        if proposal.status is ProposalStatus.READY_FOR_VALIDATION and not self.is_blocked(proposal):
             outcome = self.validate(proposal.proposal_id)
         # ACK only after the outcome is durable.
         if self.processed is not None:
@@ -182,7 +228,7 @@ class ValidationService:
             view = self.upstream.get_document_version(version_id)
             temporal = _VERSION_TEMPORAL.get(view.status, TemporalStatus.UNKNOWN) if view else TemporalStatus.UNKNOWN
             for proposal in self.ledger.find_by_document_version(version_id):
-                if proposal.status in REVALIDATABLE:
+                if proposal.status in REVALIDATABLE and not self.is_blocked(proposal):
                     out.revalidated.append(self.validate(proposal.proposal_id, reason=event_type))
                 elif proposal.status in (ProposalStatus.APPLYING, ProposalStatus.APPLIED) and (
                     temporal is not TemporalStatus.CURRENT_UNCONFIRMED

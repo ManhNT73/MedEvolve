@@ -34,12 +34,17 @@ Node khóa theo `(label, id chuẩn hóa)` — tương ứng các unique constra
 | `ENRICH_DESCRIPTION` | `Description` (`MEDE:DESC:<uuid5(proposal)>`) + `DESCRIBES` → concept. `official_scope_note` không bao giờ bị đụng |
 | `ENRICH_CLAIM` | `MedicalClaim` (`MEDE:CLAIM:<uuid5(proposal)>`, đủ trường §10.4: qualifiers, polarity, modality, statement kind, author stance, `epistemic_status`, `validation_status`) + `ABOUT_SUBJECT/ABOUT_OBJECT`; evidence theo stance → `SUPPORTED_BY`/`REFUTED_BY`/`HAS_CONTEXT`; `POTENTIALLY_RELATED`/`POTENTIALLY_CONFLICTING` (§14.3) |
 | `CREATE_PROVISIONAL` | `LocalConcept(status=PROVISIONAL)` với **đúng** `payload.proposed_local_concept_id` + `LexicalTerm` nhãn (`DENOTES` theo đồng nhất nhãn, `mapping_status=PROVISIONAL`) + `CANDIDATE_MATCH {status=UNCONFIRMED, score, semantic_relation}` tới các ứng viên — không bao giờ `DENOTES` tới MeSH |
-| `MERGE_LOCAL` | concept bị gộp → `record_status=MERGED`, `SUPERSEDED_BY` → survivor; mọi `DENOTES/DESCRIBES/ABOUT_*` được chuyển: cạnh cũ giữ lại (`MERGED`, `redirected_to`), cạnh mới có `redirected_from` |
+| `LINK_RELATION` | `CONCEPT_RELATION {relation ∈ BROADER/NARROWER/RELATED, mapping_status=ACCEPTED}` từ concept của mention tới đích (paper §2); không bao giờ `DENOTES` |
+| `MERGE_LOCAL` | concept bị gộp → `record_status=MERGED`, `SUPERSEDED_BY` → survivor; mọi `DENOTES/DESCRIBES/ABOUT_*` và `CONCEPT_RELATION` (cả hai đầu) được chuyển: cạnh cũ giữ lại (`MERGED`, `redirected_to`), cạnh mới có `redirected_from` |
 | `ATTACH_EVIDENCE` | thêm evidence vào entity + cạnh evidence |
 
 Mọi node/edge local có `origin=MEDEVOLVE`, `proposal_id`, `update_event_id`, `validation_run_id`, `record_status` và `evidence_ids`. Provenance (§10.3): `(:Evidence)-[:PART_OF]->(:DocumentVersion)-[:PUBLISHED_BY]->(:Source)`; Evidence lưu offset code point + `quote_hash`, **không** lưu nguyên văn quote (chờ D10). `NO_OP` trùng lặp đã `ACCEPTED` được gom `additional_evidence_ids` khi apply (hợp đồng Module 4), ghi vào `merged_duplicate_proposal_ids`.
 
 `record_status`: `ACTIVE`, `NEEDS_REVALIDATION`, `RETRACTED_BY_SOURCE`, `ROLLED_BACK`, `MERGED`, `DEPRECATED`, `OBSOLETE` (chỉ MeSH). Reader cho Module 3–5 chỉ thấy `ACTIVE` + `NEEDS_REVALIDATION` (bản ghi đang bị xem lại vẫn hiện để không ai đề xuất trùng); bản ghi đã rút/rollback chỉ còn trong lịch sử.
+
+**Redirect (paper §2):** proposal quyết định trước một MERGE vẫn tham chiếu ID đã nghỉ; `PatchBuilder._require_concept` đi theo chuỗi `merged_into` tới concept sống sót, bản ghi mới mang ref đã resolve, `UpdateEvent.reason` ghi redirect. Reader cho Module 3–5 có `resolve_concept`; fixture có thêm `concept_relations` và `redirects`.
+
+**Statement view và bất biến (paper §2):** `evolution/statements.py` chiếu đồ thị thành statement (subject, predicate, object, provenance) cho lớp M (`MESH:<snapshot>`) và H (`EVIDENCE:<anchor>`), tính Δ⁺/Δ⁻ của mỗi hành động. `evolution/invariants.py`: `MESH_MUTATED`, `LAYER_OVERLAP`, `ANCHOR_INVALID`, `REDIRECT_INCONSISTENT`; `orchestration.CycleRunner` chạy sau mỗi hành động được chấp nhận.
 
 ## 4. Apply (§12.3, §16.5)
 
@@ -60,7 +65,7 @@ Thứ tự kiểm tra — mỗi bước fail trả mã tương ứng, không ghi
 
 ## 5. Lịch sử, rollback, nguồn đính chính
 
-- **`UpdateEvent` (§9.3):** `update_event_id`, `proposal_id`, `graph_revision_before/after`, `action`, `target_ref_after`, `patch` (đã resolve, mỗi op có `before`), `inverse_patch`, `evidence_ids`, `source_ids`, `document_version_ids`, `validated_by`, `validation_run_id`, `review_task_id`, `applied_by`, `actor_role`, `idempotency_key`, `model_config_hash`, `mesh_snapshot_id`, `writer_version`, `policy_version`, `applied_at`. Một APPLY cho mỗi proposal (UNIQUE `proposal_id` như §10.6).
+- **`UpdateEvent` (§9.3):** `cycle_index`/`cycle_step` = phiên bản đồ thị `(t, j)` của paper khi apply chạy trong chu kỳ (`apply(..., graph_version=(t, j))`); `update_event_id`, `proposal_id`, `graph_revision_before/after`, `action`, `target_ref_after`, `patch` (đã resolve, mỗi op có `before`), `inverse_patch`, `evidence_ids`, `source_ids`, `document_version_ids`, `validated_by`, `validation_run_id`, `review_task_id`, `applied_by`, `actor_role`, `idempotency_key`, `model_config_hash`, `mesh_snapshot_id`, `writer_version`, `policy_version`, `applied_at`. Một APPLY cho mỗi proposal (UNIQUE `proposal_id` như §10.6).
 - **Lịch sử graph:** store giữ trạng thái gốc + mọi commit → `graph.snapshot(revision)` dựng lại graph ở revision bất kỳ (E2E-05, thực nghiệm temporal §17.5).
 - **Rollback (§13.4):** `compensate(proposal_id, reason, actor)` = commit mới (`COMPENSATION`) áp `inverse_patch`: bản ghi được tạo → `ROLLED_BACK`, thuộc tính bị ghi đè → giá trị cũ. Evidence không bị xóa. Nếu rollback một concept, các claim/description/DENOTES phụ thuộc → `NEEDS_REVALIDATION` (không tự gộp sang concept khác). Nếu một cập nhật sau đã đổi chính trường cần hoàn tác → `CompensationConflict` (cần người). Idempotent; proposal vẫn `APPLIED` (lịch sử). `reconcile` tự rollback các proposal có review task hậu kiểm `requires_compensation`.
 - **Nguồn đính chính/rút bài (§14.4):** `kg.revalidation.requested` → commit `STATUS_CHANGE`: bản ghi do proposal tạo → `RETRACTED_BY_SOURCE` (nếu mọi evidence của nó thuộc version bị rút) hoặc `NEEDS_REVALIDATION`; cạnh evidence của version đó, node `Evidence` và `DocumentVersion` đổi `validity_status` — không xóa. Proposal đang `APPLYING` → hoãn (không ACK).

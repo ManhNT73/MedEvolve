@@ -4,7 +4,7 @@
 # part of every validation key, so old results are not silently reused under a new policy.
 validation:
   policy_name: layered-gates-baseline
-  policy_version: validation-v2
+  policy_version: validation-v3
   evaluator_version: validation-gates-v1
 
   supported_languages: [vi, zh]
@@ -14,7 +14,7 @@ validation:
   enable_auto_accept: false
   # §8.4: lexical alias / description with exact mapping may be auto-accepted after all gates.
   # Loader refuses MERGE_LOCAL (always reviewed) and CREATE_PROVISIONAL (decision D5 pending).
-  auto_accept_actions: [LINK, ENRICH_LEXICAL, ENRICH_DESCRIPTION, ATTACH_EVIDENCE]
+  auto_accept_actions: [LINK, LINK_RELATION, ENRICH_LEXICAL, ENRICH_DESCRIPTION, ATTACH_EVIDENCE]
   auto_accept_max_risk: MEDIUM
 
   # Independent of configs/enrichment_policy.yaml on purpose (the gate does not trust the proposer).
@@ -40,6 +40,7 @@ validation:
   # §15.3 example risk policy (not clinically approved). Module 4's risk_hint can only raise it.
   base_risk:
     LINK: LOW
+    LINK_RELATION: MEDIUM
     ENRICH_LEXICAL: LOW
     ENRICH_DESCRIPTION: MEDIUM
     ENRICH_CLAIM: MEDIUM
@@ -100,6 +101,14 @@ validation:
     max_output_tokens: 600
     prompt_version: validation-judge-v1
     request_timeout_seconds: 60
+
+  # Independent corroboration (paper §2, §15.2): copied / near-duplicate documents, versions of the
+  # same document and documents of one source cluster count as ONE source. Placeholder values.
+  near_duplicate_shingle_size: 5
+  near_duplicate_jaccard: 0.8
+
+  # FULL = all gates. STRUCTURAL_ONLY_ABLATION = paper ablation "w/o validation" (experiments only).
+  gate_profile: FULL
 
   # §8.5 random audit of auto-accepted proposals. Placeholder rate.
   audit_sample_rate: 0.1

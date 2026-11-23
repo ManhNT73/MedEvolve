@@ -62,6 +62,12 @@ class RelatedProposal:
     via: str  # "dedup_key" | "duplicate_of"
 
 
+# Dependencies in these statuses will never introduce the concept they promised.
+FAILED_DEPENDENCY_STATUSES: frozenset[ProposalStatus] = frozenset(
+    {ProposalStatus.REJECTED, ProposalStatus.REJECTED_BY_HUMAN, ProposalStatus.MANUAL_RECOVERY}
+)
+
+
 @dataclass
 class ValidationInputs:
     proposal: UpdateProposal
@@ -71,6 +77,14 @@ class ValidationInputs:
     versions: dict[str, DocumentVersionView | None]
     sources: dict[str, SourceView | None]
     related: list[RelatedProposal] = field(default_factory=list)
+    # Normalized text of every document version above (corroboration: near-duplicate detection).
+    texts: dict[str, DocumentTextView | None] = field(default_factory=dict)
+    # depends_on -> current status (None = not in the ledger).
+    dependencies: dict[str, ProposalStatus | None] = field(default_factory=dict)
+
+    @property
+    def failed_dependencies(self) -> list[str]:
+        return sorted(d for d, s in self.dependencies.items() if s is None or s in FAILED_DEPENDENCY_STATUSES)
 
     # ------------------------------------------------------------ lookups
 
@@ -120,6 +134,8 @@ class ValidationInputs:
                 for k, s in sorted(self.sources.items())
             },
             "related": sorted([r.proposal_id, r.status.value, r.document_version_id, r.via] for r in self.related),
+            "texts": {k: t.text_hash if t else None for k, t in sorted(self.texts.items())},
+            "dependencies": {k: s.value if s else None for k, s in sorted(self.dependencies.items())},
         }
 
 
@@ -154,5 +170,10 @@ def gather_inputs(proposal: UpdateProposal, upstream: UpstreamRecords, ledger: P
     versions = {v: upstream.get_document_version(v) for v in sorted(version_ids)}
     source_ids = {v.source_id for v in versions.values() if v}
     sources = {s: upstream.get_source(s) for s in sorted(source_ids)}
+    texts = {v: upstream.get_document_text(v) for v in sorted(version_ids)}
+    dependencies = {}
+    for dep in proposal.depends_on:
+        found = ledger.get(dep)
+        dependencies[dep] = found.status if found else None
 
-    return ValidationInputs(proposal, extraction, alignment, evidence, versions, sources, related)
+    return ValidationInputs(proposal, extraction, alignment, evidence, versions, sources, related, texts, dependencies)

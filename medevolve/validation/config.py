@@ -28,6 +28,7 @@ from medevolve.domain.hashing import stable_hash
 # §15.3 example risk policy (not clinically approved). Module 4's risk_hint can only raise it.
 DEFAULT_BASE_RISK: dict[UpdateAction, RiskLevel] = {
     UpdateAction.LINK: RiskLevel.LOW,
+    UpdateAction.LINK_RELATION: RiskLevel.MEDIUM,
     UpdateAction.ENRICH_LEXICAL: RiskLevel.LOW,
     UpdateAction.ENRICH_DESCRIPTION: RiskLevel.MEDIUM,
     UpdateAction.ENRICH_CLAIM: RiskLevel.MEDIUM,
@@ -79,7 +80,7 @@ class ValidationPolicyConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     policy_name: str = "layered-gates-baseline"
-    policy_version: str = "validation-v2"
+    policy_version: str = "validation-v3"
     # Version of the gate code; part of the key like policy_version (§10.5 validation_runs).
     evaluator_version: str = "validation-gates-v1"
 
@@ -92,6 +93,7 @@ class ValidationPolicyConfig(BaseModel):
     auto_accept_actions: list[UpdateAction] = Field(
         default_factory=lambda: [
             UpdateAction.LINK,
+            UpdateAction.LINK_RELATION,
             UpdateAction.ENRICH_LEXICAL,
             UpdateAction.ENRICH_DESCRIPTION,
             UpdateAction.ATTACH_EVIDENCE,
@@ -155,6 +157,19 @@ class ValidationPolicyConfig(BaseModel):
     # The judge says the evidence states a condition the claim dropped (§8.2 V4).
     missing_qualifiers_disposition: ValidationDecision = ValidationDecision.PENDING_REVIEW
     judge: JudgeConfig = Field(default_factory=JudgeConfig)
+
+    # Independent corroboration (paper §2, §15.2): copied or near-duplicate documents do not count.
+    # Two supporting documents are one source when they share a known source cluster, are versions
+    # of the same document, or their normalized texts have character-shingle Jaccard >= threshold.
+    # Placeholder values, to be calibrated on labelled copy/non-copy pairs.
+    near_duplicate_shingle_size: int = Field(default=5, ge=2, le=20)
+    near_duplicate_jaccard: float = Field(default=0.8, gt=0, le=1)
+
+    # FULL: every gate of §8.2. STRUCTURAL_ONLY_ABLATION: the paper's "w/o validation" ablation —
+    # only structural checks remain (schema, anchor validity/provenance traceability, ontology
+    # constraints, graph integrity); source reliability, temporal validity, the semantic judge,
+    # corroboration and every human-review requirement are dropped. Experiments only.
+    gate_profile: Literal["FULL", "STRUCTURAL_ONLY_ABLATION"] = "FULL"
 
     # Random audit of auto-accepted proposals (§8.5). Placeholder rate, not calibrated.
     audit_sample_rate: float = Field(default=0.1, ge=0, le=1)

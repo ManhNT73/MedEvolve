@@ -72,7 +72,8 @@ from medevolve.validation.transitions import Clock, utc_now
 
 S = ProposalStatus
 RESUMABLE = frozenset({S.APPLYING, S.APPLY_FAILED})
-_CONCEPT_REFERENCES = (EdgeType.DENOTES, EdgeType.DESCRIBES, EdgeType.ABOUT_SUBJECT, EdgeType.ABOUT_OBJECT)
+_CONCEPT_REFERENCES = (EdgeType.DENOTES, EdgeType.DESCRIBES, EdgeType.ABOUT_SUBJECT, EdgeType.ABOUT_OBJECT,
+                       EdgeType.CONCEPT_RELATION)
 
 
 class CompensationConflict(RuntimeError):
@@ -135,7 +136,9 @@ class KGEvolutionService:
         idempotency_key: str | None = None,
         actor_id: str | None = None,
         role: ActorRole = ActorRole.KG_WRITER,
+        graph_version: tuple[int, int] | None = None,
     ) -> ApplyResult:
+        """`graph_version` = (t, j) of the paper when the apply is the j-th accepted action of cycle t."""
         actor = actor_id or self.actor_id
         if role is not ActorRole.KG_WRITER:
             return self._result(ApplyOutcome.FORBIDDEN, proposal_id, ["ROLE_MAY_NOT_APPLY"], role=role.value)
@@ -208,7 +211,11 @@ class KGEvolutionService:
             "actor_role": role.value,
             "rebased_from_revision": rebased_from,
             "merged_duplicate_proposal_ids": built.merged_duplicate_proposal_ids,
-            "reason": f"{proposal.status.value}: apply {proposal.action.value}",
+            "redirected_refs": built.redirected_refs,
+            "cycle_index": graph_version[0] if graph_version else None,
+            "cycle_step": graph_version[1] if graph_version else None,
+            "reason": f"{proposal.status.value}: apply {proposal.action.value}"
+            + (f" (resolved through merge: {built.redirected_refs})" if built.redirected_refs else ""),
         }
         try:
             commit, _ = self.graph.commit(
@@ -563,6 +570,8 @@ class KGEvolutionService:
             mesh_snapshot_id=commit.mesh_snapshot_id,
             rebased_from_revision=m.get("rebased_from_revision"),
             merged_duplicate_proposal_ids=m.get("merged_duplicate_proposal_ids", []),
+            cycle_index=m.get("cycle_index"),
+            cycle_step=m.get("cycle_step"),
             reason=m.get("reason", ""),
             writer_version=self.config.writer_version,
             policy_version=self.config.policy_version,
@@ -610,10 +619,16 @@ class KGEvolutionService:
         out: list[PatchOp] = []
         flag = {"record_status": status.value, "revalidation_reason": reason, "flagged_by_update_event_id": update_event_id}
         for concept in retired:
+            # A typed relation hanging off the retired concept is itself a statement about it.
+            for ekey, eprops in state.iter_edges(types=[EdgeType.CONCEPT_RELATION], source=concept):
+                if (eprops.get("update_event_id") != own_event_id and eprops.get("record_status") == RecordStatus.ACTIVE
+                        and ekey.key() not in touched):
+                    out.append(PatchOp(op="SET_EDGE_PROPS", edge=ekey, props=flag))
+                    touched.add(ekey.key())
             for ekey, eprops in state.iter_edges(types=_CONCEPT_REFERENCES, target=concept):
                 if eprops.get("update_event_id") == own_event_id or eprops.get("record_status") != RecordStatus.ACTIVE:
                     continue
-                if ekey.type is EdgeType.DENOTES:
+                if ekey.type in (EdgeType.DENOTES, EdgeType.CONCEPT_RELATION):
                     if ekey.key() not in touched:
                         out.append(PatchOp(op="SET_EDGE_PROPS", edge=ekey, props=flag))
                         touched.add(ekey.key())
@@ -635,7 +650,9 @@ class KGEvolutionService:
             if op.edge is not None and op.edge.source.label in PROVENANCE_LABELS:
                 continue
             current = state.node(op.node) if op.node is not None else state.edge(op.edge)  # type: ignore[arg-type]
-            if not current or current.get("record_status") != RecordStatus.ACTIVE:
+            # A record already flagged NEEDS_REVALIDATION (e.g. because a concept it hangs off was
+            # retracted first) can still be escalated to RETRACTED_BY_SOURCE by its own evidence.
+            if not current or current.get("record_status") not in (RecordStatus.ACTIVE, RecordStatus.NEEDS_REVALIDATION):
                 continue
             status = RecordStatus.NEEDS_REVALIDATION
             evidence_of_record = current.get("evidence_ids") or applied.evidence_ids
@@ -651,6 +668,8 @@ class KGEvolutionService:
                 status = RecordStatus.RETRACTED_BY_SOURCE if retracted else RecordStatus.NEEDS_REVALIDATION
             elif retracted and not other_support:
                 status = RecordStatus.RETRACTED_BY_SOURCE
+            if current.get("record_status") == status.value:
+                continue
             props = {"record_status": status.value, "revalidation_reason": temporal.value,
                      "flagged_by_update_event_id": update_event_id, "trigger_event_id": trigger}
             ops.append(PatchOp(op="SET_NODE_PROPS" if op.node else "SET_EDGE_PROPS", node=op.node, edge=op.edge,

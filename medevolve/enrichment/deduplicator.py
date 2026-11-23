@@ -41,6 +41,10 @@ def provisional_dedup_key(label_norm: str, language: Language, entity_type: str)
     return stable_hash(["LOCAL_CONCEPT", label_norm, language.value, entity_type])
 
 
+def relation_dedup_key(source: Ref, relation: str, target: Ref) -> str:
+    return stable_hash(["CONCEPT_RELATION", source.key(), relation, target.key()])
+
+
 def merge_dedup_key(a: Ref, b: Ref) -> str:
     return stable_hash(["MERGE_LOCAL", *sorted([a.key(), b.key()])])
 

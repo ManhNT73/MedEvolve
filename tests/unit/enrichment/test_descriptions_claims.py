@@ -38,7 +38,8 @@ def test_existing_description_same_content_is_no_op_or_attach():
     assert attach.payload["entity_ref"] == {"kind": "DESCRIPTION", "id": "desc_1"}
 
 
-def test_description_of_unresolved_subject_waits_then_targets_provisional_after_apply():
+def test_description_of_new_concept_references_it_and_depends_on_its_create():
+    """Paper §2: the concept is introduced by another proposal -> referenced directly, dependency order."""
     ext = ExtractionBuilder()
     ext.mention("m1", "bệnh lạ")
     ext.description("d1", "m1", "Mô tả bệnh lạ cho fixture.")
@@ -47,27 +48,35 @@ def test_description_of_unresolved_subject_waits_then_targets_provisional_after_
     h = Harness()
     first = h.run(extraction, alignments)
     create = one(first, UpdateAction.CREATE_PROVISIONAL)
-    wait = one(first, UpdateAction.VERIFY_MORE)
-    assert wait.depends_on == [create.proposal_id]
-    assert ReasonCode.SUBJECT_UNRESOLVED in wait.decision_trace.reason_codes
-    assert wait.payload["candidate_change"]["action"] == "ENRICH_DESCRIPTION"
-
-    # Module 6 applies the provisional concept -> new KG revision containing it.
     lc_id = create.payload["proposed_local_concept_id"]
+    desc = one(first, UpdateAction.ENRICH_DESCRIPTION)
+    assert desc.target_ref.kind is RefKind.LOCAL_CONCEPT and desc.target_ref.id == lc_id
+    assert desc.depends_on == [create.proposal_id]
+    assert ReasonCode.REFERENCES_PROPOSED_CONCEPT in desc.decision_trace.reason_codes
+    assert not by_action(first, UpdateAction.VERIFY_MORE)
+
+    # Module 6 applies the provisional concept -> new KG revision containing it. Re-running the batch
+    # replays both decisions: nothing is re-decided, no second description proposal.
     h.kg = kg_snapshot(
         revision=46,
         local_concepts=[{"local_concept_id": lc_id, "preferred_label": "bệnh lạ", "language": "vi"}],
         lexical_terms=[{"term_id": "lt_new", "surface": "bệnh lạ", "lang": "vi", "denotes": [lc_id], "evidence_ids": ["ev_m1"]}],
     )
     second = h.run(extraction, alignments)
+    assert desc in second.replayed_proposals and not second.new_proposals
 
-    desc = one(second, UpdateAction.ENRICH_DESCRIPTION)
-    assert desc.target_ref.kind is RefKind.LOCAL_CONCEPT and desc.target_ref.id == lc_id
-    assert desc.supersedes == [wait.proposal_id]
-    assert desc.kg_revision_at_decision == 46
-    # The mention decision itself is replayed, not re-decided.
-    assert create in second.replayed_proposals
-    assert [p.action for p in second.new_proposals] == [UpdateAction.ENRICH_DESCRIPTION]
+
+def test_description_of_unresolvable_subject_waits_with_verify_more():
+    """No concept at all (AMBIGUOUS -> human review): the description records what it waits on."""
+    ext = ExtractionBuilder()
+    ext.mention("m1", "sốt siêu vi")
+    ext.description("d1", "m1", "Mô tả sốt siêu vi cho fixture.")
+    result = Harness().run(ext.build(), [alignment("m1", "AMBIGUOUS", None)])
+    review = one(result, UpdateAction.HUMAN_REVIEW)
+    wait = one(result, UpdateAction.VERIFY_MORE)
+    assert wait.depends_on == [review.proposal_id]
+    assert ReasonCode.SUBJECT_UNRESOLVED in wait.decision_trace.reason_codes
+    assert wait.payload["candidate_change"]["action"] == "ENRICH_DESCRIPTION"
 
 
 def test_description_citing_only_context_is_rejected_not_dropped():
@@ -155,7 +164,9 @@ def test_identical_claim_with_new_evidence_only_attaches_evidence():
     assert attach.payload["entity_ref"] == {"kind": "MEDICAL_CLAIM", "id": "claim_1"}
 
 
-def test_claim_with_unresolved_object_waits_on_its_proposal():
+def test_claim_on_narrower_mention_targets_its_provisional_concept_and_adds_a_typed_relation():
+    """Paper §2: NARROWER is not identity: 'sốt cao' gets its own concept, a typed relation to Fever,
+    and the claim references that concept; both depend on the CREATE (dependency order)."""
     ext = ExtractionBuilder()
     ext.mention("m1", "Sốt xuất huyết Dengue")
     ext.mention("m2", "sốt cao", entity_type="SYMPTOM_OR_SIGN")
@@ -163,7 +174,13 @@ def test_claim_with_unresolved_object_waits_on_its_proposal():
     result = Harness().run(ext.build(), [alignment("m1", "EXACT", DENGUE), alignment("m2", "NARROWER", FEVER)])
 
     create = one(result, UpdateAction.CREATE_PROVISIONAL)
-    wait = one(result, UpdateAction.VERIFY_MORE)
-    assert wait.subject_ref.kind is RefKind.CLAIM_CANDIDATE
-    assert wait.depends_on == [create.proposal_id]
-    assert ReasonCode.OBJECT_UNRESOLVED in wait.decision_trace.reason_codes
+    lc = {"kind": "LOCAL_CONCEPT", "id": create.payload["proposed_local_concept_id"]}
+    relation = one(result, UpdateAction.LINK_RELATION)
+    assert relation.payload["source_ref"] == lc and relation.payload["relation"] == "NARROWER"
+    assert relation.target_ref.id == FEVER and relation.depends_on == [create.proposal_id]
+    claim = one(result, UpdateAction.ENRICH_CLAIM)
+    assert claim.payload["subject_ref"]["id"] == DENGUE and claim.payload["object_ref"] == lc
+    assert claim.depends_on == [create.proposal_id]
+    # Never an identity link to Fever.
+    assert not [p for p in result.proposals if p.action in (UpdateAction.LINK, UpdateAction.ENRICH_LEXICAL)
+                and p.target_ref and p.target_ref.id == FEVER]

@@ -80,10 +80,13 @@ def test_demo_batch_validation_outcomes_and_idempotency():
         ("ENRICH_DESCRIPTION", "ACCEPTED"): 2,       # verbatim evidence, exact mapping
         ("CREATE_PROVISIONAL", "PENDING_REVIEW"): 1,  # 'sốt cao' NARROWER: provisional + review (D5)
         ("HUMAN_REVIEW", "PENDING_REVIEW"): 1,        # 'sốt siêu vi' AMBIGUOUS
-        ("ENRICH_CLAIM", "PENDING_REVIEW"): 1,        # claims are never auto-accepted
-        ("VERIFY_MORE", "NEEDS_MORE_EVIDENCE"): 1,    # waits for the provisional concept
+        ("ENRICH_CLAIM", "PENDING_REVIEW"): 1,        # zh claim: claims are never auto-accepted
+        # Paper §2 dependency order: both reference the provisional 'sốt cao' introduced by the
+        # pending CREATE, so they are blocked (not validated, not rejected) until it is applied.
+        ("ENRICH_CLAIM", "READY_FOR_VALIDATION"): 1,   # vi claim Dengue HAS_SYMPTOM 'sốt cao'
+        ("LINK_RELATION", "READY_FOR_VALIDATION"): 1,  # 'sốt cao' NARROWER Fever (typed relation)
     }
-    assert len(demo.validations) == 10
+    assert len(demo.validations) == 9
     assert len(demo.events("proposal.accepted")) == 6
     assert len({e["payload"]["event_id"] for e in demo.outbox.events}) == len(demo.outbox.events)
 
@@ -130,4 +133,4 @@ def test_default_policy_accepts_nothing_without_review():
     demo = Demo(auto_accept=False)
     demo.run()
     assert demo.events("proposal.accepted") == []
-    assert {p.status for p in demo.ledger.all()} == {ProposalStatus.PENDING_REVIEW, ProposalStatus.NEEDS_MORE_EVIDENCE}
+    assert {p.status for p in demo.ledger.all()} == {ProposalStatus.PENDING_REVIEW, ProposalStatus.READY_FOR_VALIDATION}

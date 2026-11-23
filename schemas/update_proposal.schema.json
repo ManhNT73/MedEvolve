@@ -139,9 +139,10 @@
       "type": "string"
     },
     "UpdateAction": {
-      "description": "Action space of the Enrichment module (§7.2).\n\nATTACH_EVIDENCE is a code-level split [ĐỀ XUẤT]: §7.4 requires that a\nduplicate with new evidence only *adds evidence*; that is still a graph\nchange, so it needs its own atomic, reversible proposal.",
+      "description": "Action space of the Enrichment module (§7.2).\n\nATTACH_EVIDENCE is a code-level split [ĐỀ XUẤT]: §7.4 requires that a\nduplicate with new evidence only *adds evidence*; that is still a graph\nchange, so it needs its own atomic, reversible proposal.\n\nThe paper groups the mutating actions into four change types (`ChangeType`,\n`change_type_of`): LINK, ENRICH, CREATE, MERGE. The other four actions are not\ngraph changes; they record why nothing is written (deferred / rejected / no-op).",
       "enum": [
         "LINK",
+        "LINK_RELATION",
         "ENRICH_LEXICAL",
         "ENRICH_DESCRIPTION",
         "ENRICH_CLAIM",

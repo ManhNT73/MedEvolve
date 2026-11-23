@@ -4,6 +4,7 @@
 > **Tài liệu:** Technical Pipeline Specification / Implementation Handoff  
 > **Ngày tài liệu:** 21/11/2026  
 > **Cập nhật Module 1:** 22/11/2026 — đặc tả agent điều phối monitoring/acquisition, công cụ, vòng phản hồi và đánh giá.  
+> **Cập nhật theo paper (`sigconf.tex`):** 23/11/2026 — chu kỳ cập nhật, khóa nội dung, thứ tự phụ thuộc, quan hệ có kiểu, redirect của MERGE, phiên bản `(t, j)`, bất biến sau mỗi hành động, thiết lập thực nghiệm (§3.4, §17.7; đối chiếu chi tiết ở `docs/paper-alignment.md`).
 > **Trạng thái:** Bản thiết kế phục vụ triển khai MVP; chưa phải phương pháp đã được đánh giá thực nghiệm.  
 > **Nguồn định hướng:** Tài liệu Markdown MedEvolve do nhóm nghiên cứu cung cấp và đối chiếu kiến trúc với Zhang et al., *MedKGent* (2026), DOI: `10.1038/s41746-026-03058-7`.
 
@@ -196,6 +197,24 @@ flowchart TD
 12. Job đóng ở trạng thái hoàn tất hoặc có thể retry; metrics và log được ghi lại.
 
 **Invariant:** Cùng một tài liệu version, cùng extractor config và cùng proposal ID không được tạo hai cập nhật khác nhau do hệ thống retry.
+
+Luồng trên mô tả một tài liệu. Paper tổ chức các bước 4–11 thành **chu kỳ** trên cả một batch (§3.4); triển khai: `medevolve/orchestration/`.
+
+### 3.4. Chu kỳ cập nhật (paper §2) [ĐÃ XÁC ĐỊNH]
+
+MedEvolve duy trì lớp local $\mathcal H_t$ trên một bản MeSH cố định $\mathcal M$ qua các chu kỳ $t=1,2,\dots$, với $\mathcal G_t=\mathcal M\cup\mathcal H_t$, $\mathcal M\cap\mathcal H_t=\varnothing$, $\mathcal H_0=\varnothing$. Hai lớp dùng chung một lược đồ statement có provenance trong định danh (`MESH:<snapshot>` / `EVIDENCE:<anchor>`); cập nhật chỉ chạm $\mathcal H_t$. $\mathcal H_t$ là lớp **đang hiệu lực**: "loại bỏ" một statement nghĩa là nó rời lớp hiệu lực (MERGED/ROLLED_BACK/RETRACTED), lịch sử vẫn giữ (§9.2 quy tắc 6).
+
+Một chu kỳ:
+
+1. **Batch $\mathcal B_t$:** các bản ghi $\mathcal X_t$ (phiên bản tài liệu + văn bản chuẩn hóa, độ dài $L_x$ tính bằng code point) được sắp theo `(acquired_at, record_id)`; khóa nội dung $c(x)$ = SHA-256 văn bản sau chuẩn hóa định dạng. Giữ bản ghi đầu tiên của mỗi khóa chưa có trong $\mathcal K_{t-1}$; bản trùng chỉ ghi provenance vào chỉ mục phụ, không extraction lại. Sau khi xử lý: $\mathcal K_t=\mathcal K_{t-1}\cup\{c(x)\mid x\in\mathcal X_t\}$. Bản ghi là phiên bản mới của một tài liệu đã biết thì thay thế phiên bản cũ (`document.version.superseded` → revalidation theo thời gian).
+2. **Extraction:** mỗi assertion có tập anchor $\varnothing\ne\pi(a)\subseteq\mathcal P_t=\{(x,b,e)\mid x\in\mathcal B_t, 0\le b<e\le L_x\}$; extraction vi phạm bị từ chối.
+3. **Alignment:** theo §6, trên $\mathcal G_{t-1}$.
+4. **Proposal:** Module 4 chạy trên cả batch với $\mathcal G_{t-1}$; trước khi tạo concept mới kiểm tra local concept và các ứng viên khác trong batch (§7.4). Proposal $p$ kế thừa anchor: $\pi(p)=\bigcup_{a\in\mathrm{supp}(p)}\pi(a)$.
+5. **Validation và tiến hóa tuần tự:** sau khi hợp nhất trùng (dedup key → NO_OP), proposal được xử lý theo **thứ tự phụ thuộc** ($p$ phụ thuộc $q$ nếu $p$ tham chiếu concept do $q$ tạo, trường `depends_on`). Trong các proposal đã thỏa phụ thuộc, ưu tiên bản ghi hỗ trợ sớm nhất theo thứ tự thu thập, hòa thì `proposal_id`. Proposal kế tiếp được validate trên $\mathcal M\cup\mathcal H_t^{(j-1)}$; nếu được chấp nhận thì áp dụng ngay thành phiên bản đồ thị $(t,j)$: $\mathcal H_t^{(j)}=(\mathcal H_t^{(j-1)}\setminus\Delta^-_{t,j})\cup\Delta^+_{t,j}$, $\Delta^+\cap\Delta^-=\varnothing$, chỉ statement local. Mọi concept được tham chiếu phải tồn tại trong đồ thị hiện tại (định danh đã nghỉ được resolve qua redirect của MERGE).
+6. **Kết cục:** chấp nhận; từ chối nếu không được hỗ trợ (dependent của nó sẽ bị V3 từ chối khi tới lượt); hoãn (review hoặc chờ thêm bằng chứng) — hoãn chỉ chặn các proposal phụ thuộc. Reviewer quyết định **giữa các chu kỳ**; proposal được duyệt tái nhập chu kỳ sau với anchor gốc và được validate lại trên đồ thị hiện tại.
+7. **Commit:** $\mathcal H_t=\mathcal H_t^{(k_t)}$. Mỗi hành động được chấp nhận ghi evidence, provenance, quyết định và phiên bản $(t,j)$ (`UpdateEvent.cycle_index/cycle_step`). Sau **mỗi** hành động kiểm tra: MeSH bất biến, hai lớp rời nhau, anchor hợp lệ, redirect nhất quán; vi phạm là lỗi cài đặt → dừng run.
+
+Đường event-driven (§12, `proposal.accepted` → apply, 409 → revalidate) vẫn dùng cho triển khai bất đồng bộ; chế độ chu kỳ là ngữ nghĩa tham chiếu cho thực nghiệm (§17.7).
 
 ---
 
@@ -440,7 +459,7 @@ Khi version hiện hành được thay bằng một version mới, đồng thờ
 
 Nếu nguồn quay lại đúng nội dung của một version lịch sử, khóa unique §10.5 yêu cầu **tái sử dụng version đó**, ghi `document_observation` và sự kiện `document.current_version.changed` với `change_reason=SOURCE_REVERT`. Không tạo bản ghi trùng và không im lặng bỏ qua việc quay lại nội dung cũ; consumer yêu cầu revalidation các claim bị ảnh hưởng như khi có revision nguồn.
 
-Với URL khác có nội dung giống/gần giống, lưu quan hệ alias/copy candidate, không gộp publisher/evidence. Exact hash dùng để tìm bản trùng; SimHash/MinHash có thể thêm sau MVP để tìm gần trùng, nhưng không tự chứng minh nguồn độc lập hoặc hợp nhất document. Mọi run lưu manifest gồm source config hash, code/library versions, fetch IDs, artifact URIs, parser/config version, quality report và checkpoint để phát lại mà không cần website còn hoạt động.
+Với URL khác có nội dung giống/gần giống, lưu quan hệ alias/copy candidate, không gộp publisher/evidence. **[Theo paper]** Ở tầng batch của chu kỳ (§3.4), khóa nội dung là hash văn bản chuẩn hóa (không gồm metadata), áp dụng **xuyên nguồn**: bản ghi có khóa đã thấy không được extraction lại, chỉ ghi provenance vào chỉ mục trùng lặp (`orchestration/batching.py`); bản gần trùng vẫn được xử lý nhưng không tính là nguồn độc lập (§15.2). Exact hash dùng để tìm bản trùng; SimHash/MinHash có thể thêm sau MVP để tìm gần trùng, nhưng không tự chứng minh nguồn độc lập hoặc hợp nhất document. Mọi run lưu manifest gồm source config hash, code/library versions, fetch IDs, artifact URIs, parser/config version, quality report và checkpoint để phát lại mà không cần website còn hoạt động.
 
 ### 4.12. Luồng chạy tham chiếu và ví dụ bàn giao
 
@@ -650,9 +669,9 @@ Với mỗi cặp `(mention in context, candidate)`:
 |---|---|---|
 | `EXACT` | Cùng khái niệm | Có thể đề xuất `LINK` |
 | `SYNONYM` | Biến thể tên của cùng khái niệm | `LINK` + lexical enrichment |
-| `BROADER` | Mention bao quát concept đích hơn | Không thêm `exactMatch`; cân nhắc quan hệ ngữ nghĩa |
-| `NARROWER` | Mention cụ thể hơn concept đích | Không tự gộp node |
-| `RELATED` | Có liên quan nhưng không đồng nhất | Chỉ ghi quan hệ khi bằng chứng đủ |
+| `BROADER` | Mention bao quát concept đích hơn | Không thêm `exactMatch`; concept riêng (`CREATE_PROVISIONAL`) + `LINK_RELATION{BROADER}` tới đích |
+| `NARROWER` | Mention cụ thể hơn concept đích | Không tự gộp node; concept riêng + `LINK_RELATION{NARROWER}` |
+| `RELATED` | Có liên quan nhưng không đồng nhất | Concept riêng + `LINK_RELATION{RELATED}`, qua validation như mọi thay đổi |
 | `COMPOSITE` | Cụm từ gồm nhiều khái niệm | Giữ mention và tập ứng viên |
 | `AMBIGUOUS` | Có nhiều cách hiểu hoặc ngữ cảnh không đủ | `VERIFY` / `REVIEW` |
 | `NIL` | Chưa tìm được ánh xạ thỏa điều kiện | Ứng viên `CREATE_PROVISIONAL`, không tự tuyên bố novelty |
@@ -704,13 +723,16 @@ Sau đó sinh một hoặc nhiều `UpdateProposal` nguyên tử, mỗi proposal
 | `ENRICH_DESCRIPTION` | Concept có sẵn, thiếu mô tả địa phương được nguồn hỗ trợ | Thêm `Description`, **không sửa MeSH scope note** |
 | `ENRICH_CLAIM` | Claim có bằng chứng mà KG chưa biểu diễn đúng | Thêm MedicalClaim và links/evidence |
 | `CREATE_PROVISIONAL` | Không đủ cơ sở exact mapping sau tra cứu | Tạo `LocalConcept(status=PROVISIONAL)` |
+| `LINK_RELATION` | Alignment `BROADER/NARROWER/RELATED` có đích | Quan hệ có kiểu giữa concept của mention và concept đích (hai concept khác nhau), không bao giờ là identity link |
 | `MERGE_LOCAL` | Hai local concepts được xác minh trùng | Đề xuất hợp nhất có lịch sử, không gộp vào MeSH chính thức |
 | `VERIFY_MORE` | Thiếu bằng chứng hoặc cần nguồn độc lập | Giữ proposal, yêu cầu điều tra thêm |
 | `HUMAN_REVIEW` | Mơ hồ, high-risk, xung đột | Gửi task đánh giá |
 | `REJECT` | Trích xuất sai, nguồn không phù hợp, duplicate vô ích | Ghi lý do, không thay đổi KG |
 | `NO_OP` | Thông tin đã được biểu diễn đầy đủ | Ghi quan sát/dedup, không tạo nội dung lặp |
 
-Các action ban đầu như `ENRICH`/`CREATE` trong thiết kế nghiên cứu được tách nhỏ ở mức code để xác định chính xác đối tượng sửa.
+Các action ban đầu như `ENRICH`/`CREATE` trong thiết kế nghiên cứu được tách nhỏ ở mức code để xác định chính xác đối tượng sửa. Ánh xạ về **bốn loại thay đổi của paper** (`ChangeType`): **LINK** = `LINK`, `LINK_RELATION`, `ENRICH_CLAIM`; **ENRICH** = `ENRICH_LEXICAL`, `ENRICH_DESCRIPTION`; **CREATE** = `CREATE_PROVISIONAL`; **MERGE** = `MERGE_LOCAL`; `ATTACH_EVIDENCE` theo loại statement được gắn thêm anchor. `VERIFY_MORE/HUMAN_REVIEW/REJECT/NO_OP` không phải thay đổi đồ thị.
+
+Proposal tham chiếu concept do một proposal khác tạo (ví dụ claim về một concept tạm thời) dùng trực tiếp ID tất định của concept đó và ghi `depends_on`; nó chỉ được validate khi dependency đã APPLIED (§3.4 bước 5). `VERIFY_MORE` chỉ còn dùng khi mention không có concept nào (ví dụ `AMBIGUOUS` → review).
 
 ### 7.3. Chính sách quyết định có thể nghiên cứu
 
@@ -742,6 +764,8 @@ Trước khi tạo proposal, thực hiện `semantic deduplication` với:
 
 Trùng nội dung nhưng có evidence mới: chỉ **bổ sung evidence** nếu hợp lệ; không tạo cùng một claim nhiều lần.
 
+**[Theo paper]** `NIL` không tự biện minh cho việc tạo concept: trước `CREATE_PROVISIONAL`, ngoài local concept trong KG còn kiểm tra **các ứng viên khác trong batch hiện tại**: cùng surface đã được link EXACT/SYNONYM ở bản ghi khác của batch, hoặc cùng nhãn với entity type khác → `HUMAN_REVIEW` (`POSSIBLE_EQUIVALENT_IN_BATCH`); cùng nhãn + cùng type → một CREATE, các bản sau là `NO_OP` trùng.
+
 ---
 
 ## 8. Module 5 — Validation Agent và các quality gates
@@ -755,7 +779,7 @@ Năm chiều đánh giá đúng với tài liệu nghiên cứu:
 1. **Source Reliability:** phù hợp về thẩm quyền và loại bằng chứng.
 2. **Evidence Grounding:** nội dung đề xuất thực sự được đoạn nguồn hỗ trợ.
 3. **Semantic Consistency:** ánh xạ/claim có phù hợp với concept và KG không.
-4. **Cross-Source Corroboration:** có nguồn khác **độc lập** hỗ trợ hay phản bác.
+4. **Cross-Source Corroboration:** có nguồn khác **độc lập** hỗ trợ hay phản bác. Bản sao hoặc gần trùng không được tính: hai tài liệu là một nguồn nếu là phiên bản của cùng tài liệu, cùng source cluster đã biết, hoặc văn bản có Jaccard shingle ký tự ≥ ngưỡng cấu hình (`near_duplicate_jaccard`).
 5. **Temporal Validity:** có bản cập nhật/đính chính hoặc chứng cứ mới hơn làm thay đổi cách hiểu hay không.
 
 ### 8.2. Kiểm tra theo tầng
@@ -782,6 +806,10 @@ DRAFT
 ```
 
 `NEEDS_MORE_EVIDENCE` và `PENDING_REVIEW` phải được lưu bền vững; không được mất ứng viên chỉ vì chưa có kết luận ngay.
+
+**Phụ thuộc (paper §2):** proposal ghi KG có `depends_on` chưa APPLIED thì **bị chặn**: giữ `READY_FOR_VALIDATION`, không validate (không bị từ chối). Dependency bị từ chối → khi tới lượt, V3 từ chối dependent (`DEPENDENCY_REJECTED`) nếu concept nó cần không tồn tại. Consumer `kg.update.applied` đánh thức các proposal bị chặn.
+
+**Profile ablation (chỉ thực nghiệm):** `gate_profile: STRUCTURAL_ONLY_ABLATION` = cấu hình "w/o validation" của paper: giữ V0, V1, phần truy vết của V2, V3, các từ chối của V6; bỏ độ tin cậy nguồn, temporal, V4, V5 (kể cả review bắt buộc) và corroboration.
 
 ### 8.4. Ngưỡng tự động chấp nhận
 
@@ -832,6 +860,7 @@ Mỗi update tạo:
 - `evidence_ids`, `source_ids`, `document_version_ids`.
 - `validated_by`, `validation_run_id`, `applied_at`.
 - `idempotency_key`, `model_config_hash`, `mesh_snapshot_id`.
+- **[Theo paper]** phiên bản đồ thị `(t, j)` (`cycle_index`, `cycle_step`) khi apply diễn ra trong chu kỳ: `j` là hành động được chấp nhận thứ `j` của chu kỳ `t`.
 
 **[ĐỀ XUẤT]** Dùng PostgreSQL làm nguồn lưu event/transaction metadata và Neo4j làm projection graph. Sử dụng **transactional outbox**: commit approval + outbox event trên PostgreSQL, worker áp dụng lên Neo4j, rồi đánh dấu `APPLIED`. Cần xử lý retry và tính idempotent vì PostgreSQL và Neo4j không tự chia sẻ một giao dịch ACID duy nhất.
 
@@ -852,7 +881,8 @@ Khi NLM phát hành bản MeSH mới:
 - `ENRICH_DESCRIPTION`: tạo description có evidence; có thể có nhiều mô tả cho cùng concept/ngôn ngữ.
 - `ENRICH_CLAIM`: tạo `MedicalClaim` có qualifier, evidence, polarity, status.
 - `CREATE_PROVISIONAL`: tạo `LocalConcept` có namespace riêng, ví dụ `MEDE:LC:<UUID>`.
-- `MERGE_LOCAL`: giữ redirect/superseded link, chuyển tham chiếu có log.
+- `LINK_RELATION`: cạnh `CONCEPT_RELATION{relation}` từ concept của mention tới concept đích; không bao giờ `DENOTES`.
+- `MERGE_LOCAL`: giữ redirect/superseded link, chuyển tham chiếu có log (kể cả `CONCEPT_RELATION` ở cả hai đầu). Định danh đã nghỉ được resolve qua redirect khi validate/apply các proposal quyết định trước đó.
 - `RETRACT/DEPRECATE`: thay trạng thái chứ không hard-delete khi bằng chứng bị rút hoặc đã lỗi thời.
 
 ---
@@ -1901,6 +1931,19 @@ Dấu `G |= k` phải được định nghĩa bao gồm **đúng loại quan h�
 Mỗi ablation phải chạy cùng input, chia tập và chính sách đánh giá; công bố chi phí tương ứng.
 
 Với `A8–A10`, “cùng input” là cùng trạng thái môi trường khởi tạo và ngân sách như thí nghiệm acquisition, không ép cùng URL đầu ra. Chạy lại bằng trace chỉ kiểm tra thực thi, không thay thế so sánh agent với model thật.
+
+### 17.7. Thiết lập thực nghiệm của paper
+
+Theo paper §2: mỗi ngôn ngữ một luồng bản ghi (minh họa: 100 bản ghi/ngôn ngữ) phát lại theo thời gian thu thập qua 5 chu kỳ (§3.4), có bản trùng và bản sửa đổi. Bốn cấu hình dùng **cùng** LLM backbone, tham số giải mã, thứ tự tài liệu và bản MeSH:
+
+| Cấu hình | Khác biệt | Cài đặt |
+|---|---|---|
+| Single-Agent | Một LLM làm extraction + MeSH linking + quyết định | **Chưa cài** (cần prompt riêng + model thật) |
+| w/o alignment | Khớp chuỗi chính xác thay cho Module 3 | `alignment/lexical_baseline.py` |
+| w/o validation | Chỉ kiểm tra cấu trúc | `gate_profile: STRUCTURAL_ONLY_ABLATION` |
+| MedEvolve | Đầy đủ | cấu hình mặc định |
+
+Chỉ số (`medevolve/evaluation/`): $N_{\mathrm{con}}$ (local concept còn hiệu lực), $N_{\mathrm{rel}}$ (claim y khoa còn hiệu lực; ánh xạ ontology báo riêng), $A_{\mathrm{align}}$ trên 500 mention có nhãn/ngôn ngữ (MeSH ID đúng hoặc NIL đúng là đúng; BROADER/NARROWER/RELATED tính là NIL; thiếu hoặc hoãn tính là sai), $P_{\mathrm{supp}}$ và $R_{\mathrm{conf}}$ do hai reviewer độc lập, mù cấu hình, đánh giá tối đa 500 quan hệ được chấp nhận/cấu hình (`relation_review.py`). Sau mỗi hành động được chấp nhận kiểm tra MeSH bất biến, hai lớp rời nhau, anchor hợp lệ và redirect nhất quán để tách lỗi cài đặt khỏi lỗi extraction/alignment/đánh giá bằng chứng. Phải nêu rõ ai xử lý review giữa các chu kỳ (với cấu hình đầy đủ, tạo concept luôn cần người duyệt). Chạy: `scripts/run_cycles.py --variant {full,wo_alignment,wo_validation}`.
 
 ---
 

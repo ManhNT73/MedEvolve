@@ -40,6 +40,7 @@
         "OFFICIAL_BROADER_THAN",
         "DENOTES",
         "CANDIDATE_MATCH",
+        "CONCEPT_RELATION",
         "DESCRIBES",
         "ABOUT_SUBJECT",
         "ABOUT_OBJECT",
@@ -402,6 +403,32 @@
       ],
       "default": null,
       "title": "Trigger Event Id"
+    },
+    "cycle_index": {
+      "anyOf": [
+        {
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Cycle Index"
+    },
+    "cycle_step": {
+      "anyOf": [
+        {
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Cycle Step"
     },
     "reason": {
       "default": "",
