@@ -16,6 +16,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from medevolve.domain.events import AlignmentCompleted  # noqa: E402
+from medevolve.domain.evolution import (  # noqa: E402
+    ApplyConflict,
+    MeshSnapshotUpdated,
+    UpdateApplied,
+    UpdateEvent,
+)
 from medevolve.domain.proposal import UpdateProposal  # noqa: E402
 from medevolve.domain.schemas import AlignmentResult  # noqa: E402
 from medevolve.domain.validation import (  # noqa: E402
@@ -33,6 +39,10 @@ MODELS = {
     "review_task": ReviewTask,
     "proposal_accepted": ProposalAccepted,
     "proposal_review_requested": ProposalReviewRequested,
+    "update_event": UpdateEvent,
+    "update_applied": UpdateApplied,
+    "apply_conflict": ApplyConflict,
+    "mesh_snapshot_updated": MeshSnapshotUpdated,
 }
 
 

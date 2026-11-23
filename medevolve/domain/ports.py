@@ -1,4 +1,4 @@
-"""Interfaces modules 4–5 read from / write to.
+"""Interfaces modules 4–6 read from / write to.
 
 Real implementations (Neo4j/PostgreSQL) come later; `persistence/memory.py`
 provides in-memory versions so modules 4–6 can be built and tested before
@@ -17,6 +17,7 @@ from medevolve.domain.refs import Ref
 
 if TYPE_CHECKING:
     from medevolve.alignment.records import AlignmentRunRecord
+    from medevolve.domain.evolution import UpdateEvent, UpdateKind
     from medevolve.domain.schemas import AlignmentResult, ExtractionResult
     from medevolve.domain.validation import AuditEntry, ReviewTask, ValidationResult
 
@@ -257,3 +258,24 @@ class ProcessedEvents(Protocol):
     def mark_processed(self, consumer: str, event_id: str) -> bool:
         """True the first time this consumer sees the event."""
         ...
+
+
+# ----------------------------------------------------- Module 6 repositories
+
+
+class UpdateEventRepository(Protocol):
+    """`update_events` (§9.3, §10.6): append-only. UNIQUE(update_event_id); one APPLY per proposal."""
+
+    def get(self, update_event_id: str) -> UpdateEvent | None: ...
+
+    def save(self, event: UpdateEvent) -> tuple[UpdateEvent, bool]:
+        """Insert unless the id (or an APPLY of the same proposal) exists. Returns (stored, created)."""
+        ...
+
+    def apply_event_for(self, proposal_id: str) -> UpdateEvent | None: ...
+
+    def for_proposal(self, proposal_id: str) -> list[UpdateEvent]: ...
+
+    def of_kind(self, kind: UpdateKind) -> list[UpdateEvent]: ...
+
+    def all(self) -> list[UpdateEvent]: ...

@@ -1,0 +1,442 @@
+{
+  "$defs": {
+    "ActorRole": {
+      "description": "Roles allowed to move proposals through the state machine (§12.4).",
+      "enum": [
+        "agent_worker",
+        "validator_service",
+        "clinical_reviewer",
+        "kg_writer",
+        "mesh_sync_service",
+        "admin"
+      ],
+      "title": "ActorRole",
+      "type": "string"
+    },
+    "EdgeKey": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "$ref": "#/$defs/EdgeType"
+        },
+        "source": {
+          "$ref": "#/$defs/NodeKey"
+        },
+        "target": {
+          "$ref": "#/$defs/NodeKey"
+        }
+      },
+      "required": [
+        "type",
+        "source",
+        "target"
+      ],
+      "title": "EdgeKey",
+      "type": "object"
+    },
+    "EdgeType": {
+      "enum": [
+        "HAS_TERM",
+        "OFFICIAL_BROADER_THAN",
+        "DENOTES",
+        "CANDIDATE_MATCH",
+        "DESCRIBES",
+        "ABOUT_SUBJECT",
+        "ABOUT_OBJECT",
+        "SUPPORTED_BY",
+        "REFUTED_BY",
+        "HAS_CONTEXT",
+        "PART_OF",
+        "PUBLISHED_BY",
+        "SUPERSEDED_BY",
+        "POTENTIALLY_RELATED",
+        "POTENTIALLY_CONFLICTING"
+      ],
+      "title": "EdgeType",
+      "type": "string"
+    },
+    "NodeKey": {
+      "additionalProperties": false,
+      "properties": {
+        "label": {
+          "$ref": "#/$defs/NodeLabel"
+        },
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "id"
+      ],
+      "title": "NodeKey",
+      "type": "object"
+    },
+    "NodeLabel": {
+      "enum": [
+        "MeSHRecord",
+        "MeSHTerm",
+        "LocalConcept",
+        "LexicalTerm",
+        "Description",
+        "MedicalClaim",
+        "Evidence",
+        "DocumentVersion",
+        "Source"
+      ],
+      "title": "NodeLabel",
+      "type": "string"
+    },
+    "PatchOp": {
+      "additionalProperties": false,
+      "description": "One primitive change.\n\n- CREATE_NODE: the node must not exist (MERGE on a normalized ID must not hide a duplicate).\n- ENSURE_NODE: create if missing, never modify (shared provenance: Evidence, DocumentVersion, Source).\n- SET_NODE_PROPS / SET_EDGE_PROPS: the record must exist; `before` is filled at commit.\n- UPSERT_EDGE: create the edge, or set the given props on the existing one (`before` filled at commit).",
+      "properties": {
+        "op": {
+          "enum": [
+            "CREATE_NODE",
+            "ENSURE_NODE",
+            "SET_NODE_PROPS",
+            "UPSERT_EDGE",
+            "SET_EDGE_PROPS"
+          ],
+          "title": "Op",
+          "type": "string"
+        },
+        "node": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodeKey"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "edge": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EdgeKey"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "props": {
+          "additionalProperties": true,
+          "title": "Props",
+          "type": "object"
+        },
+        "before": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Before"
+        },
+        "created": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Created"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "title": "PatchOp",
+      "type": "object"
+    },
+    "Ref": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/RefKind"
+        },
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "id"
+      ],
+      "title": "Ref",
+      "type": "object"
+    },
+    "RefKind": {
+      "enum": [
+        "MENTION",
+        "DESCRIPTION_CANDIDATE",
+        "CLAIM_CANDIDATE",
+        "MESH_RECORD",
+        "LOCAL_CONCEPT",
+        "LEXICAL_TERM",
+        "DESCRIPTION",
+        "MEDICAL_CLAIM",
+        "PROPOSAL"
+      ],
+      "title": "RefKind",
+      "type": "string"
+    },
+    "UpdateKind": {
+      "enum": [
+        "APPLY",
+        "COMPENSATION",
+        "STATUS_CHANGE",
+        "MESH_IMPORT"
+      ],
+      "title": "UpdateKind",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Row of `update_events` (§10.6) with the history fields of §9.3.",
+  "properties": {
+    "schema_version": {
+      "const": "1.0",
+      "default": "1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "update_event_id": {
+      "title": "Update Event Id",
+      "type": "string"
+    },
+    "kind": {
+      "$ref": "#/$defs/UpdateKind"
+    },
+    "proposal_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Proposal Id"
+    },
+    "action": {
+      "title": "Action",
+      "type": "string"
+    },
+    "graph_revision_before": {
+      "minimum": 0,
+      "title": "Graph Revision Before",
+      "type": "integer"
+    },
+    "graph_revision_after": {
+      "minimum": 0,
+      "title": "Graph Revision After",
+      "type": "integer"
+    },
+    "target_ref_after": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Ref"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "patch": {
+      "items": {
+        "$ref": "#/$defs/PatchOp"
+      },
+      "title": "Patch",
+      "type": "array"
+    },
+    "inverse_patch": {
+      "items": {
+        "$ref": "#/$defs/PatchOp"
+      },
+      "title": "Inverse Patch",
+      "type": "array"
+    },
+    "evidence_ids": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Evidence Ids",
+      "type": "array"
+    },
+    "source_ids": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Source Ids",
+      "type": "array"
+    },
+    "document_version_ids": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Document Version Ids",
+      "type": "array"
+    },
+    "validated_by": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Validated By"
+    },
+    "validation_run_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Validation Run Id"
+    },
+    "review_task_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Review Task Id"
+    },
+    "applied_by": {
+      "title": "Applied By",
+      "type": "string"
+    },
+    "actor_role": {
+      "$ref": "#/$defs/ActorRole"
+    },
+    "idempotency_key": {
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Idempotency Key",
+      "type": "string"
+    },
+    "model_config_hash": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Model Config Hash"
+    },
+    "mesh_snapshot_id": {
+      "title": "Mesh Snapshot Id",
+      "type": "string"
+    },
+    "rebased_from_revision": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Rebased From Revision"
+    },
+    "merged_duplicate_proposal_ids": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Merged Duplicate Proposal Ids",
+      "type": "array"
+    },
+    "compensates_update_event_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Compensates Update Event Id"
+    },
+    "trigger_event_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Trigger Event Id"
+    },
+    "reason": {
+      "default": "",
+      "title": "Reason",
+      "type": "string"
+    },
+    "writer_version": {
+      "title": "Writer Version",
+      "type": "string"
+    },
+    "policy_version": {
+      "title": "Policy Version",
+      "type": "string"
+    },
+    "applied_at": {
+      "title": "Applied At",
+      "type": "string"
+    }
+  },
+  "required": [
+    "update_event_id",
+    "kind",
+    "action",
+    "graph_revision_before",
+    "graph_revision_after",
+    "patch",
+    "inverse_patch",
+    "applied_by",
+    "actor_role",
+    "idempotency_key",
+    "mesh_snapshot_id",
+    "writer_version",
+    "policy_version",
+    "applied_at"
+  ],
+  "title": "UpdateEvent",
+  "type": "object"
+}

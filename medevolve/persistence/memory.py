@@ -34,6 +34,7 @@ from medevolve.domain.enums import (
     ReviewTaskStatus,
 )
 from medevolve.domain.errors import ConcurrentStatusChange
+from medevolve.domain.evolution import UpdateEvent, UpdateKind
 from medevolve.domain.hashing import event_id_for, sha256_hex
 from medevolve.domain.normalization import description_content_hash, normalize_surface, qualifiers_hash
 from medevolve.domain.ports import (
@@ -469,3 +470,44 @@ class InMemoryAlignmentRepository:
 
     def for_extraction(self, extraction_run_id: str) -> list[AlignmentRunRecord]:
         return [r for r in self._by_key.values() if r.request.extraction_run_id == extraction_run_id]
+
+
+# ------------------------------------------------------------------ Module 6
+
+
+class InMemoryUpdateEventRepository:
+    """Mirrors `update_events` (§10.6): append-only, UNIQUE(update_event_id), one APPLY per proposal."""
+
+    def __init__(self) -> None:
+        self._events: dict[str, UpdateEvent] = {}
+        self._apply_by_proposal: dict[str, str] = {}
+
+    def __len__(self) -> int:
+        return len(self._events)
+
+    def all(self) -> list[UpdateEvent]:
+        return sorted(self._events.values(), key=lambda e: e.graph_revision_after)
+
+    def get(self, update_event_id: str) -> UpdateEvent | None:
+        return self._events.get(update_event_id)
+
+    def save(self, event: UpdateEvent) -> tuple[UpdateEvent, bool]:
+        existing = self._events.get(event.update_event_id)
+        if existing is None and event.kind is UpdateKind.APPLY and event.proposal_id is not None:
+            existing = self.apply_event_for(event.proposal_id)
+        if existing is not None:
+            return existing, False
+        self._events[event.update_event_id] = event
+        if event.kind is UpdateKind.APPLY and event.proposal_id is not None:
+            self._apply_by_proposal[event.proposal_id] = event.update_event_id
+        return event, True
+
+    def apply_event_for(self, proposal_id: str) -> UpdateEvent | None:
+        event_id = self._apply_by_proposal.get(proposal_id)
+        return self._events.get(event_id) if event_id else None
+
+    def for_proposal(self, proposal_id: str) -> list[UpdateEvent]:
+        return [e for e in self.all() if e.proposal_id == proposal_id]
+
+    def of_kind(self, kind: UpdateKind) -> list[UpdateEvent]:
+        return [e for e in self.all() if e.kind is kind]

@@ -1,0 +1,76 @@
+{
+  "additionalProperties": false,
+  "description": "`mesh.snapshot.updated` (§12.1): consumed by alignment revalidation. Lists the local mappings\nmarked for review; nothing was remapped (§9.4 step 5).",
+  "properties": {
+    "schema_version": {
+      "const": "1.0",
+      "default": "1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "event_type": {
+      "const": "mesh.snapshot.updated",
+      "default": "mesh.snapshot.updated",
+      "title": "Event Type",
+      "type": "string"
+    },
+    "event_id": {
+      "title": "Event Id",
+      "type": "string"
+    },
+    "update_event_id": {
+      "title": "Update Event Id",
+      "type": "string"
+    },
+    "previous_mesh_snapshot_id": {
+      "title": "Previous Mesh Snapshot Id",
+      "type": "string"
+    },
+    "mesh_snapshot_id": {
+      "title": "Mesh Snapshot Id",
+      "type": "string"
+    },
+    "source_digest": {
+      "title": "Source Digest",
+      "type": "string"
+    },
+    "graph_revision_after": {
+      "title": "Graph Revision After",
+      "type": "integer"
+    },
+    "diff_counts": {
+      "additionalProperties": {
+        "type": "integer"
+      },
+      "title": "Diff Counts",
+      "type": "object"
+    },
+    "changed_mesh_ids": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Changed Mesh Ids",
+      "type": "array"
+    },
+    "affected_local_refs": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Affected Local Refs",
+      "type": "array"
+    }
+  },
+  "required": [
+    "event_id",
+    "update_event_id",
+    "previous_mesh_snapshot_id",
+    "mesh_snapshot_id",
+    "source_digest",
+    "graph_revision_after",
+    "diff_counts",
+    "changed_mesh_ids",
+    "affected_local_refs"
+  ],
+  "title": "MeshSnapshotUpdated",
+  "type": "object"
+}

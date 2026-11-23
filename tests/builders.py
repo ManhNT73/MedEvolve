@@ -10,7 +10,7 @@ import copy
 import hashlib
 from typing import Any
 
-from medevolve.domain.enums import MappingType
+from medevolve.domain.enums import ActorRole, MappingType
 from medevolve.domain.ports import DocumentVersionView, SourceView
 from medevolve.domain.schemas import AlignmentResult, ExtractionResult
 from medevolve.enrichment import EnrichmentPolicyConfig, EnrichmentService
@@ -565,3 +565,62 @@ def candidate_id(messages: list[dict], target_label: str) -> str:
             if card["preferred_label"] == target_label:
                 return card["candidate_id"]
     raise AssertionError(f"no candidate labelled {target_label!r} was shown")
+
+
+# ------------------------------------------------------------------ Module 6
+
+CLINICIAN = dict(reviewer_id="dr_a", role=ActorRole.CLINICAL_REVIEWER)
+
+
+class EvolutionPipeline(Pipeline):
+    """Modules 4 -> 5 -> 6 over shared in-memory stores and a writable graph projection.
+
+    `self.kg` is always a snapshot of `self.graph` at the revision the next module run will see;
+    call `refresh()` after the graph changes (that is what a new batch does).
+    """
+
+    def __init__(self, kg_data: dict | None = None, *, evolution_config=None, **kw: Any):
+        from medevolve.persistence.graph_memory import InMemoryGraphStore
+        from medevolve.persistence.memory import InMemoryUpdateEventRepository
+
+        self.graph = InMemoryGraphStore.from_kg_fixture(copy.deepcopy(kg_data or BASE_KG))
+        super().__init__(self.graph.snapshot(), **kw)
+        self.update_events = InMemoryUpdateEventRepository()
+        self.evolution_config = evolution_config
+
+    def refresh(self):
+        self.kg = self.graph.snapshot()
+        return self.kg
+
+    def writer(self, **kw: Any):
+        from medevolve.evolution import KGEvolutionService
+
+        return KGEvolutionService(
+            graph=self.graph, ledger=self.ledger, upstream=self.upstream, validations=self.validations,
+            reviews=self.reviews, audit=self.audit, events=self.update_events, outbox=self.outbox,
+            processed=self.processed, config=kw.pop("config", self.evolution_config), **kw,
+        )
+
+    def accepted_events(self, proposal_id: str | None = None) -> list[dict]:
+        return [e for e in self.events("proposal.accepted") if proposal_id is None or e["proposal_id"] == proposal_id]
+
+    def apply_accepted(self, **kw: Any) -> list:
+        """Deliver every `proposal.accepted` event (already-handled ones are skipped by the consumer)."""
+        writer = self.writer(**kw)
+        return [r for r in (writer.handle_proposal_accepted(e) for e in self.accepted_events()) if r is not None]
+
+    def approve(self, proposal_id: str, reason: str = "fixture approval"):
+        from medevolve.domain.enums import ReviewDecision, ReviewTaskKind, ReviewTaskStatus
+
+        [task] = [t for t in self.reviews.for_proposal(proposal_id)
+                  if t.kind is ReviewTaskKind.PRE_APPLY and t.status is ReviewTaskStatus.OPEN]
+        return self.reviewer().decide(task.review_task_id, decision=ReviewDecision.APPROVE, reason=reason, **CLINICIAN)
+
+    def apply(self, proposal_id: str, **kw: Any):
+        """Apply with the latest validation run, as the `proposal.accepted` event would."""
+        run = self.validations.latest_for(proposal_id)
+        proposal = self.ledger.get(proposal_id)
+        writer = self.writer(config=kw.pop("config", self.evolution_config))
+        return writer.apply(proposal_id, expected_kg_revision=kw.pop("expected_kg_revision", run.kg_revision_validated),
+                            validation_run_id=kw.pop("validation_run_id", run.validation_run_id),
+                            idempotency_key=kw.pop("idempotency_key", proposal.idempotency_key), **kw)

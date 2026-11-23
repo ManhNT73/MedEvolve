@@ -1,0 +1,21 @@
+# Module 6 — KG Evolution Service (spec §9, §13.2–§13.4, §16.3 `evolution:`).
+# Deterministic writer: no LLM. Bump policy_version whenever anything here changes.
+evolution:
+  policy_name: deterministic-kg-writer
+  policy_version: evolution-v1
+  writer_version: kg-writer-v1
+
+  # §9.2 rule 1. The loader refuses false.
+  official_mesh_read_only: true
+  # §12.3: the apply call must carry the proposal's idempotency key.
+  require_idempotency_key: true
+  # §13.3: optimistic concurrency on kg_revision. The loader refuses false.
+  require_revision_check: true
+  # STRICT: any commit after the validated revision -> 409 + revalidation.
+  # REBASE_IF_DISJOINT: apply on a newer revision only if no intermediate commit touched a lookup
+  # key the validation read (lexical surface, concept, description target, claim S/P/O, local label).
+  stale_revision_policy: REBASE_IF_DISJOINT
+  # Graph-write failures before the proposal goes to MANUAL_RECOVERY (§8.3).
+  max_apply_attempts: 3
+  # Module 4 contract: attach the verified evidence of ACCEPTED NO_OP duplicates on apply.
+  gather_duplicate_evidence: true

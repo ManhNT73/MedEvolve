@@ -7,6 +7,7 @@
         "validator_service",
         "clinical_reviewer",
         "kg_writer",
+        "mesh_sync_service",
         "admin"
       ],
       "title": "ActorRole",

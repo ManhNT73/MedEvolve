@@ -293,6 +293,8 @@ class ActorRole(StrEnum):
     VALIDATOR_SERVICE = "validator_service"
     CLINICAL_REVIEWER = "clinical_reviewer"
     KG_WRITER = "kg_writer"
+    # Manages MeSH snapshots separately from evidence updates (§9.4, §12.4).
+    MESH_SYNC_SERVICE = "mesh_sync_service"
     ADMIN = "admin"
 
 
