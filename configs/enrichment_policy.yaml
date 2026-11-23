@@ -1,0 +1,55 @@
+# Module 4 — Enrichment decision policy (rule-based baseline, spec §7.3).
+# Starting values for the MVP; NOT benchmarked. Bump policy_version whenever
+# anything here changes: it is part of every decision/idempotency key.
+enrichment:
+  policy_name: rule-based-baseline
+  policy_version: enrichment-policy-v1
+
+  # Mention strategy per alignment mapping_type (§6.3).
+  # Invariants enforced on load: only EXACT/SYNONYM may LINK; EXACT/SYNONYM never CREATE_PROVISIONAL.
+  mapping_type_actions:
+    EXACT: LINK_OR_ENRICH_LEXICAL
+    SYNONYM: LINK_OR_ENRICH_LEXICAL
+    BROADER: CREATE_PROVISIONAL
+    NARROWER: CREATE_PROVISIONAL
+    RELATED: CREATE_PROVISIONAL
+    NIL: CREATE_PROVISIONAL
+    AMBIGUOUS: HUMAN_REVIEW
+    COMPOSITE: HUMAN_REVIEW
+
+  default_term_type: SYNONYM
+  default_description_type: GENERAL
+
+  # §5.3 MVP relation set — placeholder until decision D4 is agreed with experts.
+  allowed_predicates:
+    - HAS_SYMPTOM
+    - PREVENTION
+    - TREATMENT_CONTEXT
+    - CONTRAINDICATION
+    - ADVERSE_EFFECT
+    - ASSOCIATION
+    - HAS_RISK_FACTOR
+
+  # §8.4: these always get risk_hint=HIGH + HIGH_RISK_CLAIM flag (Module 5 routes to human review).
+  high_risk_predicates:
+    - TREATMENT_CONTEXT
+    - CONTRAINDICATION
+    - ADVERSE_EFFECT
+    - HAS_RISK_FACTOR
+
+  honor_alignment_requires_review: true
+  enable_local_merge_detection: true
+
+  # §15.3 example risk policy (not clinically approved). Hint only; Module 5 decides.
+  base_risk:
+    LINK: LOW
+    ENRICH_LEXICAL: LOW
+    ENRICH_DESCRIPTION: MEDIUM
+    ENRICH_CLAIM: MEDIUM
+    CREATE_PROVISIONAL: MEDIUM
+    MERGE_LOCAL: HIGH
+    ATTACH_EVIDENCE: LOW
+    VERIFY_MORE: MEDIUM
+    HUMAN_REVIEW: MEDIUM
+    REJECT: LOW
+    NO_OP: LOW

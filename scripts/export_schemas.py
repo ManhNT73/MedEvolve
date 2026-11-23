@@ -1,0 +1,35 @@
+"""Write JSON Schemas for the module-boundary contracts into `schemas/` (spec §22).
+
+Usage: python scripts/export_schemas.py
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from medevolve.domain.proposal import UpdateProposal  # noqa: E402
+from medevolve.domain.schemas import AlignmentResult, ExtractionResult  # noqa: E402
+
+MODELS = {
+    "extraction": ExtractionResult,
+    "alignment": AlignmentResult,
+    "update_proposal": UpdateProposal,
+}
+
+
+def main() -> None:
+    out_dir = ROOT / "schemas"
+    out_dir.mkdir(exist_ok=True)
+    for name, model in MODELS.items():
+        path = out_dir / f"{name}.schema.json"
+        path.write_text(json.dumps(model.model_json_schema(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(f"wrote {path.relative_to(ROOT)}")
+
+
+if __name__ == "__main__":
+    main()
