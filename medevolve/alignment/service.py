@@ -90,7 +90,12 @@ def build_chat_client(agent: AgentConfig) -> ChatClient:
     api_key = os.environ.get(agent.api_key_env)
     if not api_key:
         raise RuntimeError(f"{agent.api_key_env} is required for LLM calls")
-    endpoint = {"base_url": agent.base_url} if agent.base_url else {}
+    base_url = agent.base_url
+    if agent.base_url_env:
+        base_url = os.environ.get(agent.base_url_env, "").strip()
+        if not base_url:
+            raise RuntimeError(f"{agent.base_url_env} is required (router base URL)")
+    endpoint = {"base_url": base_url} if base_url else {}
     return OpenRouterChatClient(provider=agent.provider, api_key=api_key,
                                 timeout_seconds=agent.request_timeout_seconds, **endpoint)
 

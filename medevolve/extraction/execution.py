@@ -16,8 +16,9 @@ class Lease:
 
 
 class ExecutionStore:
-    def __init__(self, repository):
-        self.repository = repository
+    def __init__(self, repository, *, lease_seconds=180):
+        # The lease is renewed before every model call, so it must outlive the longest single call.
+        self.repository, self.lease_seconds = repository, lease_seconds
         self.state, self.artifacts, self.clock = repository.state, repository.artifacts, repository.clock
 
     def acquire(self, run_id):
@@ -29,7 +30,7 @@ class ExecutionStore:
             if run["lease_owner"] and run["lease_until"] and run["lease_until"] > now:
                 raise ExtractionError("WORKER_LEASE_BUSY")
             lease = Lease(run_id, uid("worker"), run["fencing_token"] + 1)
-            until = (datetime.fromisoformat(now) + timedelta(seconds=180)).isoformat()
+            until = (datetime.fromisoformat(now) + timedelta(seconds=self.lease_seconds)).isoformat()
             self.state.db.execute("UPDATE extraction_runs SET status='RUNNING',lease_owner=?,lease_until=?,fencing_token=?,checkpoint=json_set(checkpoint,'$.phase','RUNNING') WHERE run_id=?", (lease.owner, until, lease.token, run_id))
             return lease
 
@@ -42,7 +43,7 @@ class ExecutionStore:
     def renew(self, lease):
         with self.state.transaction():
             self.assert_current(lease)
-            until = (datetime.fromisoformat(self.clock()) + timedelta(seconds=180)).isoformat()
+            until = (datetime.fromisoformat(self.clock()) + timedelta(seconds=self.lease_seconds)).isoformat()
             self.state.db.execute("UPDATE extraction_runs SET lease_until=? WHERE run_id=?", (until, lease.run_id))
 
     def release(self, lease):

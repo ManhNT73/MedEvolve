@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from medevolve.ingestion.config import load_experiment
 from medevolve.ingestion.storage import ArtifactStore, State
 from .config import load_profile
+from .backends.openai_compatible import OpenAICompatibleBackend
 from .backends.openrouter import OpenRouterBackend
 from .errors import ExtractionError
 from .intake import verify_input
@@ -60,7 +61,17 @@ def parser():
             sub.add_argument("--output", required=True)
         if name == "reprocess":
             sub.add_argument("--reason", required=True)
+            sub.add_argument("--reuse-across-models", action="store_true", help="with --reuse-responses: also replay responses of a different model/backend (each replayed attempt keeps its source model); for finishing a run on another model")
+            sub.add_argument("--reuse-responses", action="store_true", help="replay validated responses of the parent runs for identical requests (no model call); default: an independent replicate")
     return root
+
+
+def _backend(profile):
+    """OpenRouter by default; a self-hosted OpenAI-compatible router when the profile names an endpoint."""
+    if profile.config.backend.exchange:
+        from .backends.exchange import ExchangeBackend
+        return ExchangeBackend(profile)
+    return OpenAICompatibleBackend(profile) if profile.config.backend.endpoint else OpenRouterBackend(profile)
 
 
 def main(argv=None):
@@ -86,7 +97,7 @@ def main(argv=None):
                     server.server_close()
                 return 0
             if args.command == "doctor":
-                backend = OpenRouterBackend(profile)
+                backend = _backend(profile)
                 report = backend.doctor()
                 print(json.dumps(report, ensure_ascii=False, indent=2))
                 return 0 if report["ready"] else 2
@@ -107,7 +118,7 @@ def main(argv=None):
             elif args.command == "worker":
                 if not 1 <= args.limit <= 100:
                     raise ExtractionError("INTAKE_LIMIT_INVALID")
-                backend = OpenRouterBackend(profile)
+                backend = _backend(profile)
                 reports = []
                 while True:
                     repository.consume_once(profile, limit=args.limit, variant=args.variant)
@@ -134,12 +145,12 @@ def main(argv=None):
                     generation = state.one("SELECT COALESCE(MAX(generation),0)+1 AS n FROM extraction_runs WHERE document_version_id=?", (parent["document_version_id"],))["n"]
                     new = repository.enqueue_version(parent["document_version_id"], profile, variant=parent["variant"], generation=generation, parent_run_id=args.run_id)
                     with state.transaction():
-                        state.db.execute("UPDATE extraction_runs SET checkpoint=json_set(checkpoint,'$.reprocess_reason',?) WHERE run_id=?", (args.reason, new["run_id"]))
-                        state.audit("operator", "EXTRACTION_REPROCESS_REQUESTED", details={"parent_run_id": args.run_id, "extraction_run_id": new["run_id"], "reason": args.reason})
+                        state.db.execute("UPDATE extraction_runs SET checkpoint=json_set(checkpoint,'$.reprocess_reason',?,'$.reuse_lineage',json(?)) WHERE run_id=?", (args.reason, json.dumps("any_model" if args.reuse_responses and args.reuse_across_models else bool(args.reuse_responses)), new["run_id"]))
+                        state.audit("operator", "EXTRACTION_REPROCESS_REQUESTED", details={"parent_run_id": args.run_id, "extraction_run_id": new["run_id"], "reason": args.reason, "reuse_responses": args.reuse_responses, "reuse_across_models": args.reuse_across_models})
                     run_id = new["run_id"]
                 else:
                     run_id = repository.enqueue_version(args.document_version, profile, variant=args.variant)["run_id"] if args.command == "run" else args.run_id
-                backend = OpenRouterBackend(profile)
+                backend = _backend(profile)
                 runtime_type = BaselineRuntime if repository.run(run_id)["variant"] == "EXT-B1-DIRECT" else AdaptiveRuntime
                 result = runtime_type(repository, profile, backend).run(run_id)
             elif args.command == "trace":

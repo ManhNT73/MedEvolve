@@ -7,9 +7,10 @@ import random
 import time
 from datetime import datetime
 
-from medevolve.ingestion.models import canonical, digest
+from medevolve.ingestion.models import canonical, digest, uid
 from medevolve.ingestion.storage import atomic_json
 from .budget import BudgetLedger, request_reservation
+from .reuse import LineageResponses
 from .assertion import check_assertions
 from .contracts import validate_completed
 from .errors import ExtractionError
@@ -25,11 +26,12 @@ class BaselineRuntime:
     def __init__(self, repository, profile, backend, *, sleep=time.sleep, fault=None):
         self.repository, self.profile, self.backend = repository, profile, backend
         self.state, self.artifacts = repository.state, repository.artifacts
-        self.execution = ExecutionStore(repository)
+        self.execution = ExecutionStore(repository, lease_seconds=max(180, profile.config.backend.request_timeout_seconds + 60))
         self.budget = BudgetLedger(self.execution, profile)
         self.sleep = sleep
         self.fault = fault or (lambda point: None)
         self.preflight_uri = None
+        self.lineage_responses = None
 
     def _receipt_path(self, attempt_id):
         if not re.fullmatch(r"ext_call_[0-9a-f]{32}", attempt_id):
@@ -106,6 +108,11 @@ class BaselineRuntime:
                     return result, last["attempt_id"]
             elif last and last["status"] != "PREPARED":
                 raise ExtractionError("MODEL_OUTCOME_UNKNOWN")
+            if last is None and kind != "CONTROL":
+                reused = self._reusable(lease.run_id, kind, body)
+                if reused is not None:
+                    last = self._record_reuse(lease, unit, kind, key, body, *reused)
+                    continue
             if last is None:
                 last = self.budget.reserve(lease, unit.unit_id, kind, key, body)
             self.budget.start(lease, last["attempt_id"])
@@ -119,6 +126,28 @@ class BaselineRuntime:
                 raise
             uri = self._persist_response(last, response)
             self.budget.settle(last["attempt_id"], uri, response)
+
+    def _reusable(self, run_id, kind, body):
+        """A validated response to the same request in the reprocess lineage (see reuse.py), or None."""
+        if self.lineage_responses is None or self.lineage_responses[0] != run_id:
+            enabled = json.loads(self.repository.run(run_id)["checkpoint"]).get("reuse_lineage")
+            self.lineage_responses = (run_id, LineageResponses(self.state, self.artifacts, run_id, self.profile.config.backend, any_model=enabled == "any_model") if enabled else None)
+        index = self.lineage_responses[1]
+        return index.lookup(kind, body, self.profile.config.backend) if index else None
+
+    def _record_reuse(self, lease, unit, kind, key, body, response, source_attempt):
+        request_uri = self.artifacts.json(body)
+        with self.state.transaction():
+            self.execution.assert_current(lease)
+            number = self.state.one("SELECT COALESCE(MAX(attempt_no),0)+1 AS n FROM extraction_attempts WHERE unit_id=?", (unit.unit_id,))["n"]
+            attempt_id = uid("ext_call")
+            self.state.db.execute("INSERT INTO extraction_attempts(attempt_id,run_id,unit_id,attempt_no,request_hash,request_uri,status,reserved_tokens,reserved_cost,created_at,kind,logical_key,pilot_id,fencing_token,accounting_status) VALUES(?,?,?,?,?,?,'PREPARED',0,0,?,?,?,?,?,'REUSED')", (attempt_id, lease.run_id, unit.unit_id, number, digest(body), request_uri, self.repository.clock(), kind, key, self.profile.config.limits.pilot_id, lease.token))
+            attempt = self.state.one("SELECT * FROM extraction_attempts WHERE attempt_id=?", (attempt_id,))
+        uri = self._persist_response(attempt, response)
+        with self.state.transaction():
+            self.state.db.execute("UPDATE extraction_attempts SET status='RECEIVED',response_uri=?,usage=? WHERE attempt_id=?", (uri, canonical({"reused_from_attempt_id": source_attempt}).decode(), attempt_id))
+            self.budget._update_snapshot(lease.run_id)
+        return attempt
 
     def _source_view(self, verified, unit):
         from .context import range_id
@@ -282,7 +311,11 @@ class BaselineRuntime:
                 for segment in unit.segments:
                     if unit.text[segment.unit_start:segment.unit_end] != verified.parsed.text[segment.document_start:segment.document_end]:
                         raise ExtractionError("INPUT_MAPPING_INVALID")
-            if len(rows) * 2 > self.profile.config.limits.max_model_calls_per_run:
+            # `reprocess --reuse-responses`: validated responses of the lineage are replayed without a call
+            # (reuse.py). Otherwise a reprocess is an independent replicate and calls the model again.
+            reuse = checkpoint.get("reuse_lineage")
+            self.lineage_responses = (run_id, LineageResponses(self.state, self.artifacts, run_id, self.profile.config.backend, any_model=reuse == "any_model") if reuse else None)
+            if len(rows) * 2 - (len(self.lineage_responses[1].index) if self.lineage_responses[1] else 0) > self.profile.config.limits.max_model_calls_per_run:
                 raise ExtractionError("BUDGET_ADMISSION_DENIED")
             for row in rows:
                 if row["disposition"] in {"PASSED", "EMPTY_VALID"}:

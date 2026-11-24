@@ -57,16 +57,47 @@ class OpenRouterChatClient:
             "temperature": temperature,
             "max_tokens": max_tokens,
             "response_format": {"type": "json_object"},
+            "stream": False,
         }
         if self.provider:
             body["provider"] = {"order": [self.provider], "allow_fallbacks": False, "require_parameters": True}
         response = self.client.post("/chat/completions", json=body, headers={"Authorization": "Bearer " + self.api_key})
         response.raise_for_status()
-        data = response.json()
+        data = _completion_json(response)
         usage = {k: int(v) for k, v in (data.get("usage") or {}).items() if isinstance(v, int)}
         return ChatCompletion(
             text=data["choices"][0]["message"]["content"] or "", model_version=data.get("model"), usage=usage
         )
+
+
+def _completion_json(response: httpx.Response) -> dict[str, Any]:
+    """The completion body. Some OpenAI-compatible routers stream (SSE) even with `stream: false`; the
+    chunks are joined into one message. Anything else raises with the content type and the body head."""
+    try:
+        return response.json()
+    except ValueError:
+        pass
+    text = response.text
+    chunks = []
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("data:") and line[5:].strip() not in ("", "[DONE]"):
+            try:
+                chunks.append(json.loads(line[5:].strip()))
+            except ValueError:
+                break
+    if chunks:
+        content = "".join(
+            ((c.get("choices") or [{}])[0].get("delta") or (c.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+            for c in chunks)
+        usage = next((c["usage"] for c in reversed(chunks) if c.get("usage")), None)
+        model = next((c["model"] for c in chunks if c.get("model")), None)
+        finish = next((ch[0].get("finish_reason") for c in reversed(chunks)
+                       if (ch := c.get("choices")) and ch[0].get("finish_reason")), None)
+        return {"model": model, "usage": usage, "streamed": True,
+                "choices": [{"message": {"content": content}, "finish_reason": finish}]}
+    raise ValueError(f"completion body is not JSON (content-type {response.headers.get('content-type')!r}, "
+                     f"{len(text)} chars): {text[:600]!r}")
 
 
 class AnswerPending(RuntimeError):
@@ -83,8 +114,10 @@ class ExchangeChatClient:
     once answered + still-pending requests reach it.
     """
 
-    def __init__(self, directory: str | Path, *, max_answers: int, responder: str) -> None:
-        self.dir, self.max_answers, self.responder = Path(directory), max_answers, responder
+    def __init__(self, directory: str | Path, *, max_answers: int, responder: str, wait_seconds: float = 0) -> None:
+        # wait_seconds > 0: block until the answer arrives (the responder runs concurrently), like an HTTP
+        # call; no answer in time -> TimeoutError. 0: raise AnswerPending at once (run again in rounds).
+        self.dir, self.max_answers, self.responder, self.wait_seconds = Path(directory), max_answers, responder, wait_seconds
         self.pending_dir, self.answers_dir = self.dir / "pending", self.dir / "answers"
 
     def answered(self) -> list[str]:
@@ -105,15 +138,24 @@ class ExchangeChatClient:
         answer = self.answers_dir / f"{key}.txt"
         if answer.exists():
             return ChatCompletion(text=answer.read_text(encoding="utf-8"), model_version=self.responder)
-        if (self.pending_dir / f"{key}.json").exists():
+        if not (self.pending_dir / f"{key}.json").exists():
+            if len(self.answered()) + len(self.waiting()) >= self.max_answers:
+                raise RequestCapExceeded(f"request cap reached ({self.max_answers} answers incl. pending)")
+            self.pending_dir.mkdir(parents=True, exist_ok=True)
+            (self.pending_dir / f"{key}.json").write_text(
+                json.dumps({"key": key, "answer_file": f"answers/{key}.txt", **request}, ensure_ascii=False, indent=2),
+                encoding="utf-8")
+        if self.wait_seconds <= 0:
             raise AnswerPending(key)
-        if len(self.answered()) + len(self.waiting()) >= self.max_answers:
-            raise RequestCapExceeded(f"request cap reached ({self.max_answers} answers incl. pending)")
-        self.pending_dir.mkdir(parents=True, exist_ok=True)
-        (self.pending_dir / f"{key}.json").write_text(
-            json.dumps({"key": key, "answer_file": f"answers/{key}.txt", **request}, ensure_ascii=False, indent=2),
-            encoding="utf-8")
-        raise AnswerPending(key)
+        import time
+
+        deadline = time.monotonic() + self.wait_seconds
+        while not answer.exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"no answer for {key} within {self.wait_seconds}s")
+            time.sleep(1)
+        time.sleep(0.2)
+        return ChatCompletion(text=answer.read_text(encoding="utf-8"), model_version=self.responder)
 
 
 class ResponseCache(Protocol):
@@ -201,7 +243,7 @@ class CappedChatClient:
                 entry["http_status"] = response.status_code
                 entry["error_body"] = response.text[:1000]
             else:
-                entry["error"] = str(exc)[:300]
+                entry["error"] = str(exc)[:1000]
             self._save()
             raise
         entry.update(status="OK", model_version=result.model_version, usage=result.usage)

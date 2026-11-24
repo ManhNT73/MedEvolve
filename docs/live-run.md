@@ -39,6 +39,48 @@ Module 2 bắt buộc gọi model. Đặt `OPENROUTER_API_KEY` theo [Module_2_De
 & $py -m medevolve.extraction doctor     # cần api_key_visible: true, ready: true; không tốn tiền
 ```
 
+## 2b. Module 2 qua 9router (thay OpenRouter)
+
+Profile `configs/extraction/medical-vi-zh-9router.yaml` có `backend.endpoint` (base_url, `api_key_env:
+NINEROUTER_KEY`, context_length) → CLI dùng `OpenAICompatibleBackend`: preflight chỉ `GET /models`; không pin
+provider; tên model upstream được lưu theo từng call (không bắt buộc = `IR-benchmark`); schema output được nêu
+thêm trong một system message (9router→Gemini bỏ qua `response_format`), một lớp ```json fence được gỡ, kiểm
+schema giữ nguyên; router không báo giá → cost ước tính từ token thật × giá danh nghĩa trong profile, đánh dấu
+`ESTIMATED_FROM_PROFILE_NOMINAL_PRICES`. Trần thật là `max_model_calls_per_run: 95`.
+
+```bash
+set -a; source <(grep '^NINEROUTER_KEY=' .env); set +a      # CLI không tự đọc .env
+python -m medevolve.extraction --profile configs/extraction/medical-vi-zh-9router.yaml doctor
+python -m medevolve.extraction --profile configs/extraction/medical-vi-zh-9router.yaml run --document-version DV_ID --variant EXT-B1-DIRECT
+```
+
+Lần chạy 2026-11-24 (bài Addison, 37 unit, EXT-B1-DIRECT, run `ext_d4dfa6ef…`): 61 call; 18/37 unit xong (16 PASSED, 2 EMPTY_VALID), 14 chưa chạy, 5 kẹt review. Nguyên nhân: (1) 7 unit `CONTEXT_UNRESOLVED` (tên bệnh chỉ ở heading) — retry kèm HEADING giải quyết được 4, 3 unit hết 2 lượt đọc ngữ cảnh và bản nháp của model vẫn bị gate trả về; (2) upstream chập chờn: Gemini free tier hết quota (403/429 → 503), rồi model fallback chậm → timeout 120 s (`MODEL_OUTCOME_UNKNOWN`) làm run dừng mỗi lần, cần quyết định review mới chạy tiếp. Run chưa COMPLETED nên Module 3–6 chưa chạy trên output thật. Run hết hạn (`run_deadline_seconds`) thì `reprocess`. Mặc định reprocess là một lần lặp **độc lập** (gọi
+model lại); `reprocess RUN_ID --reuse-responses --reason ...` thì phát lại mọi câu trả lời VALIDATED của các run
+cha cho request giống hệt (so khớp sau khi bỏ id riêng của run, `medevolve/extraction/reuse.py`), ghi thành attempt
+`accounting_status=REUSED` (0 call, 0 cost, `reused_from_attempt_id`), gate chạy lại trên đó. Timeout/5xx/output
+lỗi không bao giờ được dùng lại. Lease của worker = max(180 s, timeout + 60 s) nên timeout có thể > 120 s
+(trần 600 s).
+
+Lần 2 (run `ext_f578adf2…`, thế hệ 2, `--reuse-responses`): dùng lại được ngay, nhưng upstream fallback
+`gemini-3.8-flash` cũng hết quota free tier (429) sau 3 call → dừng. Tổng thử nghiệm: 66 request.
+
+Lần 3 (run `ext_2eefb767…`, profile `medical-vi-zh-subagent.yaml`: sub-agent Claude Code (haiku) trả lời qua
+file, `backends/exchange.py` + `scripts/exchange_wait.py`; `reprocess --reuse-responses --reuse-across-models`):
+49 câu trả lời Gemini được phát lại, 44 câu trả lời Haiku (0 lỗi schema). Kết quả 29/37 unit (18 từ Gemini: 38
+mention, 11 claim HAS_SYMPTOM; 11 từ Haiku: 26 mention, 0 claim), 4 review, 4 chưa chạy → chạm trần 44
+(`BUDGET_EXHAUSTED`); tổng thử nghiệm 110/120. Module 3 qua file: `run_live.py --alignment-policy
+configs/alignment_policy.subagent.yaml --exchange out/live_subagent/exchange_m3 --max-requests 10`.
+
+Lần 4 (+26 request được duyệt; run `ext_5a9b0ba7…`, trần 16): 8 câu trả lời Haiku mới → vẫn 29/37; 8 unit
+còn lại không thể tiến tiếp nếu không có người sửa bản trích (hết lượt đọc ngữ cảnh, hoặc CHECK của Haiku báo
+`SEMANTIC_COVERAGE_UNRESOLVED`/`CHECKER_REFERENCES_INVALID`). Run chưa COMPLETED.
+
+**Demo partial (chỉ để xem, không phải kết quả Module 2):** 29 unit đã qua mọi gate được gộp
+(`reduce_records`) thành một `ExtractionResult` mà phạm vi là chính 29 unit đó, có ghi
+`PARTIAL_DEMO` trong `uncertainty_notes`, ghi ra `out/live_partial/stream_input.json` (store không đổi), rồi
+`run_live.py --stream out/live_partial/stream_input.json ...` (tùy chọn `--stream` kiểm lại mọi evidence span
+với văn bản). Baseline luật: `out/live_partial_rule/`; agent Haiku (≤10): `out/live_partial_haiku/`.
+
 ## 3. Module 2 — trích xuất
 
 ```powershell
@@ -149,3 +191,19 @@ Ba lớp, đều không sửa MeSH chính thức và giữ evidence bằng ngôn
 - Không có gold: `A_align` = null. Không dùng các con số này làm kết quả nghiên cứu.
 - Mọi thứ của Module 3–6 vẫn chạy trên store in-memory (chưa có PostgreSQL/Neo4j); trạng thái giữa các lần chạy
   chỉ được giữ qua `--kg kg_after.json` và `llm_cache.json`.
+
+## Lần chạy với model `bio` (9router từ xa, 2026-11-24)
+
+Profile `configs/extraction/medical-vi-zh-bio.yaml` (key `API_KEY_1`, prompt CHECK v2 qua `prompt_files`),
+policy `configs/alignment_policy.bio.yaml`. Địa chỉ router không nằm trong repo: cả hai dùng `base_url_env:
+BIO_ROUTER_BASE_URL`, đặt `BIO_ROUTER_BASE_URL=http://<host>:20128/v1` trong `.env` (`run_live.py` tự đọc `.env`;
+CLI Module 2 thì phải export: `source <(grep -E '^(API_KEY_1|BIO_ROUTER_BASE_URL)=' .env)` trong `set -a`). Gate đã đổi: `empty_supported` bị bỏ qua khi có record
+(`docs/decision-log.md`). Module 2 (run `ext_e807fc86…`): 83 call → 32/37 unit (29 PASSED, 3 EMPTY_VALID),
+5 unit kẹt do lỗi trích xuất (EVIDENCE_FIELD_INVALID, MODALITY_DROPPED, ASSERTION_EVIDENCE_MISSING,
+SPAN_AMBIGUOUS); 2 lần `PROVIDER_USAGE_EXCEEDS_RESERVATION` (upstream đếm token prompt nhiều hơn cận theo
+byte). Demo partial: `out/live_bio/stream_input.json` (85 mention, 9 claim, 8 description) →
+`out/live_bio_rule/` và `out/live_bio_agent/` (agent `bio`, 20/20 request OK): SYNONYM 6→14, EXACT 4→7,
+AMBIGUOUS 58→48; 29 cập nhật được áp. N_rel = 0: chủ ngữ của các claim ("bệnh Addison" ở lần xuất hiện
+sau) vẫn AMBIGUOUS vì ngân sách agent đã dùng cho các lần xuất hiện trước — Module 3 căn chỉnh từng
+mention, không dùng lại quyết định cho cùng surface trong một tài liệu.
+

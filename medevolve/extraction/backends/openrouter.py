@@ -10,6 +10,8 @@ from email.utils import parsedate_to_datetime
 
 import httpx
 
+from medevolve.llm import _completion_json
+
 from ..errors import ExtractionError
 
 
@@ -117,13 +119,16 @@ class OpenRouterBackend:
             response = self.client.post("/chat/completions", json=body, headers={"Authorization": "Bearer " + self.api_key})
         except httpx.HTTPError as exc:
             raise ExtractionError("MODEL_OUTCOME_UNKNOWN", details={"exception_type": type(exc).__name__}) from exc
+        unparsed = None
         try:
-            raw = response.json()
+            raw = _completion_json(response)  # JSON, or SSE chunks joined (some routers stream anyway)
         except ValueError:
-            raw = {}
+            raw, unparsed = {}, response.text[:600]
         if not isinstance(raw, dict):
             raw = {}
         result = {key: raw[key] for key in ("id", "model", "provider", "created", "usage", "system_fingerprint") if key in raw}
+        if unparsed is not None:
+            result["unparsed_body_head"] = unparsed
         result["http_status"] = response.status_code
         result["test_double"] = not self.owns_client
         if isinstance(raw.get("error"), dict):
@@ -148,6 +153,13 @@ class OpenRouterBackend:
                 pass
         return self.redact(result)
 
+    def check_identity(self, response):
+        if response.get("model") != self.config.model_id:
+            raise ExtractionError("MODEL_IDENTITY_MISMATCH")
+        provider = response.get("provider")
+        if provider and provider.casefold() not in {self.config.provider.casefold(), self.endpoint.get("provider_name", "").casefold()}:
+            raise ExtractionError("MODEL_PROVIDER_MISMATCH")
+
     def decode(self, response, model):
         status = response["http_status"]
         if status >= 400 or response.get("error"):
@@ -156,11 +168,7 @@ class OpenRouterBackend:
                 status = int(inner_code)
             code = {400: "MODEL_REQUEST_INVALID", 401: "MODEL_AUTH_FAILED", 402: "MODEL_CREDITS_EXHAUSTED", 403: "MODEL_ACCESS_DENIED", 429: "MODEL_RATE_LIMIT"}.get(status, "MODEL_5XX" if status >= 500 else "MODEL_PROVIDER_ERROR")
             raise ExtractionError(code)
-        if response.get("model") != self.config.model_id:
-            raise ExtractionError("MODEL_IDENTITY_MISMATCH")
-        provider = response.get("provider")
-        if provider and provider.casefold() not in {self.config.provider.casefold(), self.endpoint.get("provider_name", "").casefold()}:
-            raise ExtractionError("MODEL_PROVIDER_MISMATCH")
+        self.check_identity(response)
         if response.get("refusal") or response.get("finish_reason") == "content_filter":
             raise ExtractionError("MODEL_REFUSAL")
         if response.get("finish_reason") == "length" or response.get("native_finish_reason") in {"max_tokens", "max_output_tokens"}:

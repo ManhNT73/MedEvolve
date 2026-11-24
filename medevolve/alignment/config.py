@@ -99,6 +99,9 @@ class AgentConfig(_Strict):
     # OpenAI-compatible endpoint (None = OpenRouter) and the env var holding its key; e.g. a local
     # router at http://localhost:20128/v1. The key itself never goes into config or logs.
     base_url: str | None = None
+    # Alternative to base_url: env var holding the URL (a private router address stays out of the
+    # committed policy, the agent identity and the cache keys, which record the var's name instead).
+    base_url_env: str | None = None
     api_key_env: str = "OPENROUTER_API_KEY"
     temperature: float = Field(default=0, ge=0, le=2)
     max_output_tokens: int = Field(default=900, ge=100)
@@ -136,6 +139,8 @@ class AdjudicationConfig(_Strict):
     def _guards(self) -> AdjudicationConfig:
         if self.unverified_candidates_mapping in RESOLVABLE_MAPPING_TYPES:
             raise ValueError("unverified candidates can never become EXACT/SYNONYM (§6.2, §18.1)")
+        if self.agent.base_url and self.agent.base_url_env:
+            raise ValueError("adjudication.agent: set base_url or base_url_env, not both")
         if self.kind == "llm_agent" and not self.agent.model:
             raise ValueError("adjudication.kind=llm_agent requires adjudication.agent.model")
         return self

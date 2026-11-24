@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from collections import Counter
@@ -40,15 +41,26 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from medevolve.alignment import load_alignment_config  # noqa: E402
-from medevolve.alignment.service import build_adjudicator  # noqa: E402
+from medevolve.alignment.service import build_adjudicator, build_chat_client  # noqa: E402
 from medevolve.enrichment import load_policy_config  # noqa: E402
 from medevolve.evaluation import Variant, accepted_relations, run_experiment  # noqa: E402
 from medevolve.evolution import load_evolution_config  # noqa: E402
-from medevolve.llm import FileResponseCache  # noqa: E402
+from medevolve.llm import CappedChatClient, ExchangeChatClient, FileResponseCache  # noqa: E402
 from medevolve.mesh import kg_mesh_records, load_nlm_xml  # noqa: E402
 from medevolve.orchestration import ServiceAligner, approve_all  # noqa: E402
 from medevolve.orchestration.live import stream_from_extraction_store, stream_to_json  # noqa: E402
+from medevolve.orchestration.stream import load_stream  # noqa: E402
 from medevolve.validation import ValidationPolicyConfig, load_validation_config  # noqa: E402
+
+
+def load_dotenv(path: Path) -> None:
+    """Sets variables from .env that are not already set (e.g. NINEROUTER_KEY). Values are never printed."""
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, value = line.split("=", 1)
+                os.environ.setdefault(key.strip(), value.strip().strip("'\""))
 
 
 def _write(path: Path, data) -> None:
@@ -59,6 +71,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", type=Path, default=Path("configs/experiment.yaml"), help="Module 1/2 storage config")
     parser.add_argument("--profile", type=Path, default=Path("configs/extraction/medical-vi-zh-v1.yaml"))
+    parser.add_argument("--stream", type=Path, help="read records + extractions from this stream JSON instead of the "
+                        "Module 1/2 store (e.g. a labelled partial demo); every evidence span is re-checked against the text")
     parser.add_argument("--source", action="append", help="only records of this source (repeatable)")
     parser.add_argument("--extraction-variant", action="append", choices=["EXT-B1-DIRECT", "EXT-B2-FIXED", "EXT-FULL"],
                         help="only extraction runs of this variant (repeatable; default: any)")
@@ -75,12 +89,32 @@ def main() -> int:
     parser.add_argument("--auto-accept-tier", action="append", default=[])
     parser.add_argument("--out", type=Path, default=Path("out/live"))
     parser.add_argument("--llm-cache", type=Path, help="default: <out>/llm_cache.json")
+    parser.add_argument("--exchange", type=Path,
+                        help="the alignment agent answers through files in this directory (e.g. a Claude Code sub-agent "
+                             "running scripts/exchange_wait.py); each call waits for its answer")
+    parser.add_argument("--max-requests", type=int,
+                        help="cap on alignment-agent requests, shared across runs (ledger <out>/llm_requests.json); "
+                             "a slot is taken before each request, failed ones included. Default: no cap")
     args = parser.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
+    load_dotenv(ROOT / ".env")
 
     # ---- Module 1/2 store -> records
     mesh_id = args.mesh_snapshot_id or f"mesh-{args.mesh_desc_xml.stem}"
+    if args.stream:
+        stream = load_stream(args.stream)
+        stream.mesh_snapshot_id = mesh_id
+        texts = {r.record_id: r.text for r in stream.records}
+        for extraction in stream.extractions:
+            for span in extraction.evidence_spans:
+                if texts[extraction.document_version_id][span.start_char:span.end_char] != span.quote:
+                    print(f"evidence span {span.evidence_id} does not match the record text")
+                    return 1
+        notes = sorted({n for e in stream.extractions for n in e.uncertainty_notes})
+        print(f"stream {args.stream}: {len(stream.records)} record(s), {len(stream.extractions)} extraction(s)"
+              + "".join(f"\n  NOTE {n}" for n in notes))
+        return _run(args, stream, mesh_id)
     stream, read = stream_from_extraction_store(
         experiment_config=args.config, extraction_profile=args.profile, mesh_snapshot_id=mesh_id,
         source_ids=set(args.source) if args.source else None,
@@ -95,6 +129,10 @@ def main() -> int:
     if not stream.records:
         print("\nNo completed, verified extraction to run on. Run Module 2 first (docs/live-run.md, step 3).")
         return 1
+    return _run(args, stream, mesh_id)
+
+
+def _run(args, stream, mesh_id) -> int:
     for src in stream.sources:
         print(f"  source {src.source_id}: trust_tier={src.trust_tier} approved={src.approved}")
 
@@ -119,11 +157,20 @@ def main() -> int:
 
     # ---- policies
     alignment_config = load_alignment_config(args.alignment_policy)
-    adjudicator = None
+    adjudicator = client = None
     cache_path = args.llm_cache or args.out / "llm_cache.json"
     if alignment_config.adjudication.kind == "llm_agent":
         try:
-            adjudicator = build_adjudicator(alignment_config, cache=FileResponseCache(cache_path))
+            if args.exchange:
+                client = ExchangeChatClient(args.exchange, max_answers=args.max_requests or 10**6, wait_seconds=900,
+                                            responder=f"exchange:{alignment_config.adjudication.agent.model}")
+            else:
+                client = build_chat_client(alignment_config.adjudication.agent)
+            if args.max_requests is not None and not args.exchange:
+                args.out.mkdir(parents=True, exist_ok=True)
+                client = CappedChatClient(client, max_requests=args.max_requests, ledger_path=args.out / "llm_requests.json")
+                print(f"alignment agent requests used before this run: {client.used}/{args.max_requests}")
+            adjudicator = build_adjudicator(alignment_config, chat_client=client, cache=FileResponseCache(cache_path))
         except RuntimeError as exc:  # missing OPENROUTER_API_KEY
             print(f"\n{exc}. Set it, or use --alignment-policy configs/alignment_policy.yaml (rule baseline).")
             return 1
@@ -185,6 +232,10 @@ def main() -> int:
     print(f"cycles done in {time.time() - t0:.0f}s")
     runner, metrics, graph = run.runner, run.metrics, run.runner.graph
     print("metrics:", json.dumps({k: v for k, v in metrics.items() if k != "cycles"}, ensure_ascii=False))
+    if isinstance(client, ExchangeChatClient):
+        print(f"alignment agent answers (file exchange): {len(client.answered())}/{args.max_requests or '-'}")
+    if isinstance(client, CappedChatClient):
+        print(f"alignment agent requests used: {client.used}/{args.max_requests} (ledger {client.path})")
 
     # ---- outputs
     out = args.out

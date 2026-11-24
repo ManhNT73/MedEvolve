@@ -153,7 +153,7 @@ def main() -> int:
             return 1
         client = CappedChatClient(build_chat_client(agent), max_requests=args.max_requests,
                                   ledger_path=args.out / "llm_requests.json")
-        via = agent.base_url or "OpenRouter"
+        via = agent.base_url or (f"${agent.base_url_env}" if agent.base_url_env else "OpenRouter")
         print(f"\nrequests used before this run: {client.used}/{args.max_requests}")
     adjudicator = build_adjudicator(policy, chat_client=client, cache=FileResponseCache(args.out / "llm_cache.json"))
     agent_repo = InMemoryAlignmentRepository()

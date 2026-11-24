@@ -1,0 +1,33 @@
+schema_version: '1.0'
+profile_id: medical-vi-zh-bio
+# Module 2 through a remote 9router (OpenAI-compatible), model "bio". URL: env var BIO_ROUTER_BASE_URL,
+# key: env var API_KEY_1 (both in .env, never printed). Same prompts/registries as medical-vi-zh-v1; transport notes in backends/openai_compatible.py.
+# local_support_check v2: states that empty_supported must be false when records exist (bio always set it
+# true under v1, so every unit with records failed CHECKER_REFERENCES_INVALID). See docs/decision-log.md.
+prompt_files:
+  local_support_check.v1.txt: local_support_check.v2.txt
+backend:
+  model_id: bio
+  provider: 9router
+  revision: bio@2026-11-24
+  temperature: 0
+  max_output_tokens: 16384   # 8192 ran out on reasoning for one dense unit
+  tool_choice: auto
+  # Nominal accounting ceilings for the run budget (9router does not report a price); the binding
+  # limit for this profile is the call count below.
+  input_price_per_million: 0.07
+  output_price_per_million: 0.281
+  request_timeout_seconds: 300   # fallback upstreams took > 120 s
+  max_transport_attempts: 2
+  endpoint:
+    base_url_env: BIO_ROUTER_BASE_URL   # router URL kept in .env, not in the repo
+    api_key_env: API_KEY_1
+    context_length: 128000
+limits:
+  # Small real-data trial (2026-11-24): 1 article; Module 2 <= 100 calls, Module 3 <= 20.
+  max_model_calls_per_run: 100
+  max_total_model_tokens_per_run: 2000000
+  run_deadline_seconds: 14400
+  max_cost_usd_per_run: 1
+  pilot_cost_cap_usd: 1
+  pilot_id: module2-bio-trial-v1

@@ -165,8 +165,9 @@ def check_semantics(check, records, verified, unit):
     ids = records.record_ids()
     if check.unit_id != unit.unit_id or len(check.verdicts) != len(ids) or {v.record_id for v in check.verdicts} != set(ids):
         raise ExtractionError("CHECKER_REFERENCES_INVALID")
-    if ids and check.empty_supported:
-        raise ExtractionError("CHECKER_REFERENCES_INVALID")
+    # `empty_supported` only judges an EMPTY extraction. When records exist it carries no information and
+    # is ignored (decision 2026-11-24, docs/decision-log.md): support is decided per record below, every
+    # verdict must be SUPPORTED with evidence that resolves in the unit, and coverage must be complete.
     if not check.coverage_complete or check.uncertainty_notes or (not ids and not check.empty_supported):
         raise ExtractionError("SEMANTIC_COVERAGE_UNRESOLVED", details={"coverage_complete":check.coverage_complete,"empty_supported":check.empty_supported,"uncertainty_notes":check.uncertainty_notes})
     mention_spans = {m.mention_id: (m.start_char, m.end_char) for m in records.mentions}

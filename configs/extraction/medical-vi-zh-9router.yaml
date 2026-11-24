@@ -1,0 +1,31 @@
+schema_version: '1.0'
+profile_id: medical-vi-zh-9router
+# Module 2 through the local 9router (OpenAI-compatible). The router decides which upstream model
+# serves the IR-benchmark combo; the upstream name is stored with every response. Same registries
+# and prompts as medical-vi-zh-v1. Key: env var NINEROUTER_KEY (in .env, never printed).
+backend:
+  model_id: IR-benchmark
+  provider: 9router
+  revision: IR-benchmark@2026-11-24
+  temperature: 0
+  max_output_tokens: 16384   # 8192 ran out on reasoning for one dense unit
+  tool_choice: auto
+  # Nominal accounting ceilings for the run budget (9router does not report a price); the binding
+  # limit for this profile is the call count below.
+  input_price_per_million: 0.07
+  output_price_per_million: 0.281
+  request_timeout_seconds: 300   # fallback upstreams took > 120 s
+  max_transport_attempts: 2
+  endpoint:
+    base_url: http://localhost:20128/v1
+    api_key_env: NINEROUTER_KEY
+    context_length: 128000
+limits:
+  # User budget for the whole-pipeline trial: <= 120 requests in all (63 used before this run, <= 10 kept
+  # for Module 3). Responses reused from the reprocess lineage do not count (reuse.py).
+  max_model_calls_per_run: 45
+  max_total_model_tokens_per_run: 2000000
+  run_deadline_seconds: 14400
+  max_cost_usd_per_run: 1
+  pilot_cost_cap_usd: 1
+  pilot_id: module2-9router-trial-v1

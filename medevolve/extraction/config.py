@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -10,6 +12,39 @@ from pydantic import Field, model_validator
 
 from medevolve.ingestion.models import Contract, digest
 from .models import ControllerDraft, EntityType, ExtractionDraft, ExtractionResult, Language, Predicate, QualifierType, SupportCheck
+
+
+class OpenAICompatibleEndpoint(Contract):
+    """A self-hosted OpenAI-compatible router (e.g. 9router) instead of OpenRouter. The router picks the
+    upstream model, so `model_id` names the router's model/combo; the upstream name is recorded per call.
+    Exactly one of `base_url` or `base_url_env`: a private router address goes in an env var (e.g. in .env),
+    so it never lands in a committed profile or in the profile hash (which then records the var's name)."""
+    base_url: str | None = Field(default=None, min_length=1)
+    base_url_env: str | None = Field(default=None, min_length=1)
+    api_key_env: str = Field(min_length=1)
+    context_length: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def one_base_url(self):
+        if (self.base_url is None) == (self.base_url_env is None):
+            raise ValueError("ENDPOINT_BASE_URL_AMBIGUOUS")
+        return self
+
+    def resolve_base_url(self) -> str:
+        if self.base_url is not None:
+            return self.base_url
+        value = os.environ.get(self.base_url_env, "").strip()
+        if not value:
+            raise ValueError(f"{self.base_url_env} is required (router base URL)")
+        return value
+
+
+class ExchangeEndpoint(Contract):
+    """The model answers through files (e.g. a Claude Code sub-agent): each request is written to
+    `<directory>/pending/<key>.json` and the call waits for `<directory>/answers/<key>.txt`."""
+    directory: str = Field(min_length=1)
+    responder: str = Field(min_length=1)
+    context_length: int = Field(ge=1)
 
 
 class BackendProfile(Contract):
@@ -21,9 +56,18 @@ class BackendProfile(Contract):
     tool_choice: Literal["auto"] = "auto"
     input_price_per_million: float = Field(gt=0, allow_inf_nan=False)
     output_price_per_million: float = Field(gt=0, allow_inf_nan=False)
-    request_timeout_seconds: float = Field(default=90, gt=0, le=120)
+    # Up to 600 s: reasoning upstreams behind a router can take minutes per call (seen: >120 s on 9router).
+    request_timeout_seconds: float = Field(default=90, gt=0, le=600)
     max_transport_attempts: int = Field(default=3, ge=1, le=3)
     reasoning_enabled: Literal[False] = False
+    endpoint: OpenAICompatibleEndpoint | None = None
+    exchange: ExchangeEndpoint | None = None
+
+    @model_validator(mode="after")
+    def one_transport(self):
+        if self.endpoint is not None and self.exchange is not None:
+            raise ValueError("BACKEND_TRANSPORT_AMBIGUOUS")
+        return self
 
 
 class RuntimeLimits(Contract):
@@ -62,6 +106,20 @@ class ExtractionProfile(Contract):
     entity_registry: str = "entity_registry.v1.yaml"
     relation_registry: str = "relation_registry.v1.yaml"
     qualifier_registry: str = "qualifier_registry.v1.yaml"
+    # Prompt slot -> versioned file in extraction/prompts (e.g. {"local_support_check.v1.txt":
+    # "local_support_check.v2.txt"}). The file's text is what the profile hash records (prompt_hashes).
+    prompt_files: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def known_prompt_files(self):
+        for slot, name in self.prompt_files.items():
+            if slot not in PROMPT_SLOTS or not re.fullmatch(r"[a-z_]+\.v[0-9]+\.(txt|json)", name) or not (PROMPT_ROOT / name).is_file():
+                raise ValueError("PROMPT_FILE_UNKNOWN")
+        return self
+
+
+PROMPT_ROOT = Path(__file__).parent / "prompts"
+PROMPT_SLOTS = ("direct.v1.txt", "local_support_check.v1.txt", "examples.v1.json", "mentions.v1.txt", "staged.v1.txt", "targeted_repair.v1.txt", "controller.v1.txt")
 
 
 class EntityRegistry(Contract):
@@ -102,12 +160,22 @@ class LoadedProfile:
     def snapshot(self):
         if self.snapshot_override is not None:
             return self.snapshot_override
-        return {"config": self.config.model_dump(), "registry_hash": self.registry_hash, "registries": {"entities": self.entities.model_dump(), "relations": self.relations.model_dump(), "qualifiers": self.qualifiers.model_dump()}, "assertion_rules": self.rules, "prompt_hashes": {name: digest(value) for name, value in self.prompts.items()}, "runtime_version": "extraction-agent-v3"}
+        # An OpenRouter profile (no endpoint/exchange) keeps the hash it had before those fields existed.
+        unset = {name for name in ("endpoint", "exchange") if getattr(self.config.backend, name) is None}
+        exclude = {**({"backend": unset} if unset else {}), **({"prompt_files": True} if not self.config.prompt_files else {})}
+        config = self.config.model_dump(exclude=exclude or None)
+        endpoint = config["backend"].get("endpoint")
+        if endpoint is not None:
+            # Only the base URL field in use is hashed, so profiles with a literal base_url keep their old hash.
+            for name in ("base_url", "base_url_env"):
+                if endpoint[name] is None:
+                    del endpoint[name]
+        return {"config": config, "registry_hash": self.registry_hash, "registries": {"entities": self.entities.model_dump(), "relations": self.relations.model_dump(), "qualifiers": self.qualifiers.model_dump()}, "assertion_rules": self.rules, "prompt_hashes": {name: digest(value) for name, value in self.prompts.items()}, "runtime_version": "extraction-agent-v3"}
 
     @property
     def prompts(self):
-        root = Path(__file__).parent / "prompts"
-        return {name: (root / name).read_text(encoding="utf-8") for name in ("direct.v1.txt", "local_support_check.v1.txt", "examples.v1.json", "mentions.v1.txt", "staged.v1.txt", "targeted_repair.v1.txt", "controller.v1.txt")}
+        files = self.config.prompt_files
+        return {slot: (PROMPT_ROOT / files.get(slot, slot)).read_text(encoding="utf-8") for slot in PROMPT_SLOTS}
 
     @property
     def rules(self):

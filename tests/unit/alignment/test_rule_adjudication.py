@@ -128,3 +128,23 @@ def test_unverified_candidates_may_be_configured_as_nil_but_never_link():
     r = AlignmentHarness(config=config, mesh=alignment_mesh()).align("sot xuat huyet dengue")
     assert r.mapping_type is MappingType.NIL and r.selected_target_uri is None
     assert r.candidates  # candidate mappings are still recorded for the provisional concept
+
+
+def test_agent_base_url_from_env_stays_out_of_identity(monkeypatch):
+    from medevolve.alignment.agent import LLMAlignmentAgent
+    from medevolve.alignment.service import build_chat_client
+
+    config = load_alignment_config("configs/alignment_policy.bio.yaml")
+    agent = config.adjudication.agent
+    assert agent.base_url is None and agent.base_url_env == "BIO_ROUTER_BASE_URL"
+    monkeypatch.setenv("API_KEY_1", "k")
+    monkeypatch.setenv("BIO_ROUTER_BASE_URL", "http://10.0.0.1:20128/v1")
+    client = build_chat_client(agent)
+    assert str(client.client.base_url).startswith("http://10.0.0.1:20128/v1")
+    identity = LLMAlignmentAgent(client, config).identity()
+    assert identity["base_url_env"] == "BIO_ROUTER_BASE_URL" and "base_url" not in identity
+    monkeypatch.delenv("BIO_ROUTER_BASE_URL")
+    with pytest.raises(RuntimeError, match="BIO_ROUTER_BASE_URL"):
+        build_chat_client(agent)
+    with pytest.raises(ValidationError):
+        AlignmentPolicyConfig.model_validate({"adjudication": {"agent": {"base_url": "http://a", "base_url_env": "X"}}})
