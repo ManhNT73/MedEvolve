@@ -1,29 +1,39 @@
-"""Run modules 3–6 over cycles on REAL data: what Module 1/2 persisted + a real NLM MeSH release.
+"""Modules 1–6 over cycles on REAL data: the Module 1/2 store + a real NLM MeSH release.
 
-Prerequisites (see docs/live-run.md):
-  1. Module 1 acquired documents   python -m medevolve.ingestion run --source youmed_vi --mode bootstrap
-  2. Module 2 extracted them        python -m medevolve.extraction run --document-version DV_ID --variant EXT-FULL
-  3. MeSH release XML               data/mesh/desc2026.xml (https://nlmpubs.nlm.nih.gov/projects/mesh/MESH_FILES/xmlmesh/)
+Usage (docs/live-run.md):
+  python scripts/run_live.py [--mode replay] [--cycles 2] [--review approve-all] [--out out/live]
+  python scripts/run_live.py --mode live --profile configs/extraction/medical-vi-zh-9router.yaml \
+      --extraction-runs-per-cycle 1 [--acquire youmed_vi --acquire-mode incremental] --max-requests 10
 
-Usage:
-  python scripts/run_live.py [--alignment-policy configs/alignment_policy.live.yaml] \
-      [--cycles 2] [--review approve-all] [--out out/live]
+Each cycle (medevolve/orchestration/pipeline.py):
+  1. Module 1   (live + --acquire) one acquisition run per source (ACQ-B0: no model call);
+  2. Module 2   (live) inbox -> planned runs; with --extraction-runs-per-cycle N, up to N runnable runs of
+                the versions due now are executed; validated responses already in the store are replayed
+                for identical requests (0 cost), only misses call the model (per-run budget of the profile);
+  3. handoff    a version enters modules 3–6 only when its run is COMPLETED and verified; the others are
+                listed as waiting (status + review reasons) and enter a later cycle once complete.
+                No partial result is ever handed over (docs/decision-log.md 2026-11-25);
+  4. Module 3–6 Module 3 live on G_{t-1} (ServiceAligner), modules 4–6 as in scripts/run_cycles.py.
 
-What happens:
-  - every COMPLETED extraction run is re-verified (`medevolve.extraction verify`) and becomes one
-    record (normalized text + ExtractionResult 2.0); runs that fail verification are skipped and listed;
-  - G_0 = projection of the MeSH release (no local layer), or --kg to continue from a previous kg_after.json;
-  - records are replayed in acquisition order over --cycles cycles; Module 3 runs LIVE on G_{t-1} at
-    every cycle (`ServiceAligner`), so local concepts accepted earlier become candidates later;
-  - modules 4–6 as in scripts/run_cycles.py (variant FULL).
+Modes — what may cost money:
+  replay (default)  no network, no model call: the store is opened read-only (Module 1/2 do not run);
+                    the alignment agent / LLM judge answer from their caches only (a miss degrades to
+                    the rule verdict + review and is counted). Re-run this as often as you like.
+  live              Module 1 fetches (if --acquire), Module 2 may call its model (if
+                    --extraction-runs-per-cycle > 0), Module 3/5 call their model on a cache miss
+                    (cap: --max-requests / --max-judge-requests, ledgers in --out).
 
-Outputs (--out): stream.json (records + extractions + the alignments computed here: replay it with
-scripts/run_cycles.py, also for the wo_alignment / wo_validation variants, without model calls),
-kg_initial.json, kg_after.json, local_layer.json (only what MedEvolve added), alignments.json
-(one row per mention), reports.json, metrics.json, relations.json.
-LLM answers of the alignment agent are cached in --llm-cache, so re-running costs nothing.
+Without --acquire, the handed-off versions are cut into --cycles cycles by fetch time (chronological
+replay). With --acquire, every cycle takes what the store holds after that cycle's Module 1 run.
 
-`--review approve-all` stands in for reviewers between cycles (demo only, NOT a clinical judgement).
+Outputs (--out): pipeline.json (per cycle: Module 1/2 work, versions entered with their delay, versions
+waiting for extraction and why), stream.json (the verified records + extractions + alignments that
+entered, with the cycle composition: replay with scripts/run_cycles.py for the ablations), kg_initial.json,
+kg_after.json, local_layer.json, alignments.json, reports.json, metrics.json, relations.json,
+llm_cache.json / judge_cache.json (answers reused by later runs).
+
+`--review approve-all` stands in for reviewers of PROPOSALS between cycles (demo only, NOT a clinical
+judgement). It does not review Module 2 extractions: those are reviewed with `medevolve.extraction review`.
 """
 
 from __future__ import annotations
@@ -43,14 +53,18 @@ sys.path.insert(0, str(ROOT))
 from medevolve.alignment import load_alignment_config  # noqa: E402
 from medevolve.alignment.service import build_adjudicator, build_chat_client  # noqa: E402
 from medevolve.enrichment import load_policy_config  # noqa: E402
-from medevolve.evaluation import Variant, accepted_relations, run_experiment  # noqa: E402
+from medevolve.evaluation import Variant, accepted_relations, experiment_metrics, make_runner  # noqa: E402
 from medevolve.evolution import load_evolution_config  # noqa: E402
-from medevolve.llm import CappedChatClient, ExchangeChatClient, FileResponseCache  # noqa: E402
+from medevolve.llm import CacheOnlyChatClient, CappedChatClient, ExchangeChatClient, FileResponseCache  # noqa: E402
 from medevolve.mesh import kg_mesh_records, load_nlm_xml  # noqa: E402
-from medevolve.orchestration import ServiceAligner, approve_all  # noqa: E402
-from medevolve.orchestration.live import stream_from_extraction_store, stream_to_json  # noqa: E402
-from medevolve.orchestration.stream import load_stream  # noqa: E402
-from medevolve.validation import ValidationPolicyConfig, load_validation_config  # noqa: E402
+from medevolve.orchestration import PrecomputedExtractor, ServiceAligner, approve_all  # noqa: E402
+from medevolve.orchestration.live import ModuleStore, stream_to_json  # noqa: E402
+from medevolve.orchestration.pipeline import CyclePipeline  # noqa: E402
+from medevolve.orchestration.stream import RecordStream  # noqa: E402
+from medevolve.validation import ValidationPolicyConfig, build_judge, load_validation_config  # noqa: E402
+
+ACQ_VARIANTS = ["ACQ-B0", "ACQ-B1", "ACQ-Full"]
+EXT_VARIANTS = ["EXT-B1-DIRECT", "EXT-B2-FIXED", "EXT-FULL"]
 
 
 def load_dotenv(path: Path) -> None:
@@ -67,15 +81,27 @@ def _write(path: Path, data) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8")
 
 
-def main() -> int:
+def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--mode", choices=["replay", "live"], default="replay")
     parser.add_argument("--config", type=Path, default=Path("configs/experiment.yaml"), help="Module 1/2 storage config")
-    parser.add_argument("--profile", type=Path, default=Path("configs/extraction/medical-vi-zh-v1.yaml"))
-    parser.add_argument("--stream", type=Path, help="read records + extractions from this stream JSON instead of the "
-                        "Module 1/2 store (e.g. a labelled partial demo); every evidence span is re-checked against the text")
-    parser.add_argument("--source", action="append", help="only records of this source (repeatable)")
-    parser.add_argument("--extraction-variant", action="append", choices=["EXT-B1-DIRECT", "EXT-B2-FIXED", "EXT-FULL"],
+    parser.add_argument("--profile", type=Path, default=Path("configs/extraction/medical-vi-zh-v1.yaml"),
+                        help="Module 2 profile (verification, and the model of new runs in live mode)")
+    parser.add_argument("--source", action="append", help="only versions of this source (repeatable)")
+    parser.add_argument("--extraction-variant", action="append", choices=EXT_VARIANTS,
                         help="only extraction runs of this variant (repeatable; default: any)")
+    # Module 1 / Module 2 work (live mode)
+    parser.add_argument("--acquire", action="append", default=[], metavar="SOURCE",
+                        help="live: run Module 1 for this source at the start of every cycle (repeatable)")
+    parser.add_argument("--acquire-mode", choices=["bootstrap", "incremental", "refresh", "archive"], default="incremental")
+    parser.add_argument("--acquire-variant", choices=ACQ_VARIANTS, default="ACQ-B0",
+                        help="ACQ-B0 makes no model call; the others use Module 1's LLM controller")
+    parser.add_argument("--intake-variant", choices=EXT_VARIANTS, default="EXT-FULL", help="variant of runs planned by the inbox")
+    parser.add_argument("--extraction-runs-per-cycle", type=int, default=0,
+                        help="live: execute up to N runnable Module 2 runs per cycle (0 = Module 2 makes no model call)")
+    parser.add_argument("--no-response-reuse", action="store_true",
+                        help="Module 2 runs are independent replicates (never replay stored responses)")
+    # MeSH, G_0 and policies
     parser.add_argument("--mesh-desc-xml", type=Path, default=Path("data/mesh/desc2026.xml"))
     parser.add_argument("--mesh-supp-xml", type=Path)
     parser.add_argument("--mesh-snapshot-id", help="default: mesh-<descriptor file stem>")
@@ -84,66 +110,59 @@ def main() -> int:
     parser.add_argument("--policy", type=Path, default=ROOT / "configs" / "validation_policy.yaml")
     parser.add_argument("--enrichment-policy", type=Path, default=ROOT / "configs" / "enrichment_policy.yaml")
     parser.add_argument("--evolution-policy", type=Path, default=ROOT / "configs" / "evolution_policy.yaml")
-    parser.add_argument("--cycles", type=int, default=1, help="split the records (by fetch time) into N cycles")
+    parser.add_argument("--cycles", type=int, default=1)
     parser.add_argument("--review", choices=["none", "approve-all"], default="none")
     parser.add_argument("--auto-accept-tier", action="append", default=[])
+    # outputs, caches, caps
     parser.add_argument("--out", type=Path, default=Path("out/live"))
-    parser.add_argument("--llm-cache", type=Path, help="default: <out>/llm_cache.json")
+    parser.add_argument("--llm-cache", type=Path, help="alignment agent answers (default: <out>/llm_cache.json)")
+    parser.add_argument("--judge-cache", type=Path, help="LLM judge answers (default: <out>/judge_cache.json)")
     parser.add_argument("--exchange", type=Path,
-                        help="the alignment agent answers through files in this directory (e.g. a Claude Code sub-agent "
-                             "running scripts/exchange_wait.py); each call waits for its answer")
+                        help="live: the alignment agent answers through files in this directory (e.g. a Claude Code "
+                             "sub-agent running scripts/exchange_wait.py); each call waits for its answer")
     parser.add_argument("--max-requests", type=int,
-                        help="cap on alignment-agent requests, shared across runs (ledger <out>/llm_requests.json); "
-                             "a slot is taken before each request, failed ones included. Default: no cap")
+                        help="live: cap on alignment-agent requests, shared across runs (ledger <out>/llm_requests.json)")
+    parser.add_argument("--max-judge-requests", type=int,
+                        help="live: cap on LLM-judge requests, shared across runs (ledger <out>/judge_requests.json)")
     args = parser.parse_args()
+    if args.mode == "replay" and (args.acquire or args.extraction_runs_per_cycle or args.exchange):
+        parser.error("--acquire / --extraction-runs-per-cycle / --exchange need --mode live")
+    return args
+
+
+def main() -> int:
+    args = parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     load_dotenv(ROOT / ".env")
+    live = args.mode == "live"
 
-    # ---- Module 1/2 store -> records
-    mesh_id = args.mesh_snapshot_id or f"mesh-{args.mesh_desc_xml.stem}"
-    if args.stream:
-        stream = load_stream(args.stream)
-        stream.mesh_snapshot_id = mesh_id
-        texts = {r.record_id: r.text for r in stream.records}
-        for extraction in stream.extractions:
-            for span in extraction.evidence_spans:
-                if texts[extraction.document_version_id][span.start_char:span.end_char] != span.quote:
-                    print(f"evidence span {span.evidence_id} does not match the record text")
-                    return 1
-        notes = sorted({n for e in stream.extractions for n in e.uncertainty_notes})
-        print(f"stream {args.stream}: {len(stream.records)} record(s), {len(stream.extractions)} extraction(s)"
-              + "".join(f"\n  NOTE {n}" for n in notes))
-        return _run(args, stream, mesh_id)
-    stream, read = stream_from_extraction_store(
-        experiment_config=args.config, extraction_profile=args.profile, mesh_snapshot_id=mesh_id,
-        source_ids=set(args.source) if args.source else None,
-        variants=set(args.extraction_variant) if args.extraction_variant else None,
-    )
-    print(f"Module 2 store: {len(read.used)} verified extraction run(s) used, {len(read.skipped)} skipped, "
-          f"not completed: {read.not_completed or '-'}")
-    for u in read.used:
-        print(f"  {u['document_version_id']}  {u['variant']:<13} {u['url']}")
-    for s in read.skipped:
-        print(f"  SKIPPED {s['extraction_run_id']}: {s['reason']}")
-    if not stream.records:
-        print("\nNo completed, verified extraction to run on. Run Module 2 first (docs/live-run.md, step 3).")
-        return 1
-    return _run(args, stream, mesh_id)
+    # ---- Module 1/2 store (read-only in replay)
+    store = ModuleStore.open(args.config, args.profile, writable=live,
+                             source_ids=set(args.source) if args.source else None,
+                             variants=set(args.extraction_variant) if args.extraction_variant else None)
+    try:
+        return _run(args, store, live)
+    finally:
+        store.close()
 
 
-def _run(args, stream, mesh_id) -> int:
-    for src in stream.sources:
-        print(f"  source {src.source_id}: trust_tier={src.trust_tier} approved={src.approved}")
+def _run(args, store: ModuleStore, live: bool) -> int:
+    view = store.view()
+    print(f"[{args.mode}] Module 1/2 store {store.experiment.state_db}: {len(view.ready) + len(view.waiting)} "
+          f"document version(s), {len(view.ready)} with a verified complete extraction, {len(view.waiting)} waiting")
+    for s in view.skipped:
+        print(f"  VERIFY FAILED {s['extraction_run_id']}: {s['reason']}")
 
     # ---- MeSH release + G_0
     if not args.mesh_desc_xml.exists():
         print(f"\nMeSH XML not found: {args.mesh_desc_xml} (docs/live-run.md, step 0)")
         return 1
+    mesh_id = args.mesh_snapshot_id or f"mesh-{args.mesh_desc_xml.stem}"
     t0 = time.time()
     mesh = load_nlm_xml(args.mesh_desc_xml, args.mesh_supp_xml, mesh_snapshot_id=mesh_id,
                         release_identifier=args.mesh_desc_xml.name)
-    print(f"\nMeSH {mesh.snapshot_id}: {len(mesh)} records, digest {mesh.manifest.source_digest[:12]} "
+    print(f"MeSH {mesh.snapshot_id}: {len(mesh)} records, digest {mesh.manifest.source_digest[:12]} "
           f"({time.time() - t0:.0f}s)")
     if args.kg:
         kg_data = json.loads(args.kg.read_text(encoding="utf-8"))
@@ -155,93 +174,143 @@ def _run(args, stream, mesh_id) -> int:
                    "revision": 1, "mesh_snapshot_id": mesh.snapshot_id, "mesh_records": kg_mesh_records(mesh),
                    "local_concepts": [], "lexical_terms": [], "descriptions": [], "claims": []}
 
-    # ---- policies
+    # ---- Module 3 / Module 5 models: cache first; replay = cache only
+    args.out.mkdir(parents=True, exist_ok=True)
     alignment_config = load_alignment_config(args.alignment_policy)
     adjudicator = client = None
-    cache_path = args.llm_cache or args.out / "llm_cache.json"
     if alignment_config.adjudication.kind == "llm_agent":
         try:
-            if args.exchange:
+            if not live:
+                client = CacheOnlyChatClient()
+            elif args.exchange:
                 client = ExchangeChatClient(args.exchange, max_answers=args.max_requests or 10**6, wait_seconds=900,
                                             responder=f"exchange:{alignment_config.adjudication.agent.model}")
             else:
                 client = build_chat_client(alignment_config.adjudication.agent)
-            if args.max_requests is not None and not args.exchange:
-                args.out.mkdir(parents=True, exist_ok=True)
-                client = CappedChatClient(client, max_requests=args.max_requests, ledger_path=args.out / "llm_requests.json")
-                print(f"alignment agent requests used before this run: {client.used}/{args.max_requests}")
-            adjudicator = build_adjudicator(alignment_config, chat_client=client, cache=FileResponseCache(cache_path))
-        except RuntimeError as exc:  # missing OPENROUTER_API_KEY
+                if args.max_requests is not None:
+                    client = CappedChatClient(client, max_requests=args.max_requests, ledger_path=args.out / "llm_requests.json")
+                    print(f"alignment agent requests used before this run: {client.used}/{args.max_requests}")
+            adjudicator = build_adjudicator(alignment_config, chat_client=client,
+                                            cache=FileResponseCache(args.llm_cache or args.out / "llm_cache.json"))
+        except RuntimeError as exc:  # missing API key
             print(f"\n{exc}. Set it, or use --alignment-policy configs/alignment_policy.yaml (rule baseline).")
             return 1
     validation = load_validation_config(args.policy)
     if args.auto_accept_tier:
         validation = ValidationPolicyConfig.model_validate(
             {**validation.model_dump(mode="json"), "enable_auto_accept": True, "auto_accept_trust_tiers": args.auto_accept_tier})
-    aligner = ServiceAligner(mesh, config=alignment_config, adjudicator=adjudicator)
-    print(f"alignment: {alignment_config.adjudication.kind} ({alignment_config.policy_version}"
-          f"{', model ' + str(alignment_config.adjudication.agent.model) if adjudicator else ''}) | "
-          f"judge: {validation.judge.kind} | auto-accept: {validation.enable_auto_accept} | review: {args.review} | "
-          f"cycles: {args.cycles}\n")
+    judge = judge_client = None
+    if validation.judge.kind != "lexical":
+        judge_client = CacheOnlyChatClient() if not live else None
+        if live and args.max_judge_requests is not None:
+            from medevolve.llm import OpenRouterChatClient
 
-    mentions = {(e.document_version_id, m.mention_id): m for e in stream.extractions for m in e.mentions}
+            judge_client = CappedChatClient(
+                OpenRouterChatClient(provider=validation.judge.provider, timeout_seconds=validation.judge.request_timeout_seconds),
+                max_requests=args.max_judge_requests, ledger_path=args.out / "judge_requests.json")
+        judge = build_judge(validation.judge, judge_client, FileResponseCache(args.judge_cache or args.out / "judge_cache.json"))
 
-    def show(report, decided) -> None:
-        print(f"cycle {report.cycle}: {json.dumps(report.summary(), ensure_ascii=False)}")
+    # ---- Module 2 backend (live, only when runs may be executed)
+    backend = None
+    if live and args.extraction_runs_per_cycle > 0:
+        from medevolve.extraction.cli import _backend
+
+        backend = _backend(store.profile)
+    print(f"alignment: {alignment_config.adjudication.kind} ({alignment_config.policy_version}) | judge: "
+          f"{validation.judge.kind} | auto-accept: {validation.enable_auto_accept} | review: {args.review} | "
+          f"cycles: {args.cycles} | M1: {', '.join(args.acquire) or 'off'} | M2 runs/cycle: "
+          f"{args.extraction_runs_per_cycle if live else 0}"
+          f"{' (stored responses replayed first)' if backend is not None and not args.no_response_reuse else ''}\n")
+
+    # ---- cycles
+    aligned: dict[str, list] = {}
+    service_aligner = ServiceAligner(mesh, config=alignment_config, adjudicator=adjudicator)
+
+    def live_aligner(extraction, record, kg):
+        t = time.time()
+        results = service_aligner(extraction, record, kg)
+        aligned[record.record_id] = results
+        print(f"  [Module 3] {record.record_id}: {len(results)} mention(s) aligned on KG r{kg.revision} "
+              f"({time.time() - t:.0f}s)", flush=True)
+        return results
+
+    runner = make_runner(
+        kg_data, Variant.FULL, validation_config=validation, extractor=PrecomputedExtractor([]), aligner=live_aligner,
+        enrichment_config=load_policy_config(args.enrichment_policy),
+        evolution_config=load_evolution_config(args.evolution_policy), mesh=mesh, judge=judge,
+    )
+    pipeline = CyclePipeline(
+        store, runner, acquire_sources=args.acquire if live else [], acquire_mode=args.acquire_mode,
+        acquire_variant=args.acquire_variant, extraction_backend=backend,
+        extraction_runs_per_cycle=args.extraction_runs_per_cycle if live else 0, intake_variant=args.intake_variant,
+        reuse_responses=not args.no_response_reuse,
+    )
+
+    def show(cycle, decided) -> None:
+        report = cycle.report
+        print(f"cycle {cycle.cycle}: {json.dumps(cycle.summary(), ensure_ascii=False)}")
+        for a in cycle.acquisition:
+            print(f"  [Module 1] {a['source_id']}: {a['status']} {a.get('error_code', '')}"
+                  f"{'' if 'error_code' in a else ' versions observed ' + str(a['document_versions_observed'])}")
+        if cycle.intake.get("accepted_run_ids"):
+            print(f"  [Module 2] inbox: {len(cycle.intake['accepted_run_ids'])} run(s) planned")
+        for r in cycle.extraction:
+            print(f"  [Module 2] {r['extraction_run_id']} ({r['document_version_id']}): {r['status']}, "
+                  f"{r.get('calls', 0)} call(s), {r.get('reused_calls', 0)} replayed")
+        for e in cycle.entered:
+            late = f", {e['delay_cycles']} cycle(s) late" if e["delay_cycles"] else ""
+            print(f"  enters     {e['document_version_id']} (run {e['extraction_run_id']}{late})")
+        for w in cycle.waiting:
+            units = f", {w.unresolved_units} unit(s) unresolved" if w.unresolved_units else ""
+            print(f"  waiting    {w.document_version_id}: {w.status}{units} {' '.join(w.reasons[:4])}")
+        for o in cycle.obsolete:
+            print(f"  obsolete   {o['document_version_id']}: {o['reason']}")
         for d in report.duplicates:
-            print(f"  duplicate {d['record_id']} = copy of {d['copy_of']} ({d['reason']})")
+            print(f"  duplicate  {d['record_id']} = copy of {d['copy_of']} ({d['reason']})")
         for old, new in report.superseded:
-            print(f"  revision  {new} supersedes {old}")
-        for problem in report.refused_extractions:
-            print(f"  refused extraction: {problem}")
+            print(f"  revision   {new} supersedes {old}")
+        for record_id, problems in report.refused_extractions.items():
+            print(f"  refused    {record_id}: {problems[:3]}")
         types = Counter(a.mapping_type.value for rid in report.batch for a in aligned.get(rid, []))
-        print(f"  Module 3: {dict(types)}")
+        if types:
+            print(f"  Module 3: {dict(types)}")
         for step in report.steps:
             version = f"({step.graph_version[0]},{step.graph_version[1]})" if step.graph_version else "     "
             print(f"  {version} {step.action:<19} {step.outcome:<15} {step.delta or ''} {','.join(step.codes[:3])}")
         if report.blocked:
             print(f"  blocked (waiting for a dependency): {len(report.blocked)}")
         if args.review == "approve-all":
-            print(f"  reviewers: {len(decided)} task(s) approved between cycles")
+            print(f"  reviewers: {len(decided)} proposal task(s) approved between cycles")
         print()
 
-    # Records split by fetch time. Proposals approved between cycles are applied in the NEXT cycle, so
-    # with reviewers a last cycle without new records applies what was approved after the final batch.
-    stream.cycle_ids = [[r.record_id for r in cycle] for cycle in stream.cycles(args.cycles)]
-    if args.review != "none":
-        stream.cycle_ids.append([])
-
-    aligned: dict[str, list] = {}  # record id -> Module 3 results (for the per-cycle summary)
-
-    def live_aligner(extraction, record, kg):
-        t = time.time()
-        results = aligner(extraction, record, kg)
-        aligned[record.record_id] = results
-        print(f"  [Module 3] {record.record_id}: {len(results)} mention(s) aligned on KG r{kg.revision} "
-              f"({time.time() - t:.0f}s)", flush=True)
-        return results
-
     t0 = time.time()
-    run = run_experiment(
-        stream, kg_data, Variant.FULL, validation_config=validation,
-        enrichment_config=load_policy_config(args.enrichment_policy),
-        evolution_config=load_evolution_config(args.evolution_policy),
-        review=approve_all if args.review == "approve-all" else None, reviewer_id="demo_reviewer",
-        mesh=mesh, aligner=live_aligner, on_cycle=show,
-    )
+    pipeline.run(args.cycles, review=approve_all if args.review == "approve-all" else None, reviewer_id="demo_reviewer",
+                 extra_review_cycle=args.review != "none", on_cycle=show)
     print(f"cycles done in {time.time() - t0:.0f}s")
-    runner, metrics, graph = run.runner, run.metrics, run.runner.graph
+    metrics = experiment_metrics(runner, Variant.FULL)
     print("metrics:", json.dumps({k: v for k, v in metrics.items() if k != "cycles"}, ensure_ascii=False))
+    if isinstance(client, CacheOnlyChatClient) and client.misses:
+        print(f"alignment agent: {client.misses} cache miss(es) in replay -> rule verdict + review (run --mode live to ask the model)")
+    if isinstance(judge_client, CacheOnlyChatClient) and judge_client.misses:
+        print(f"LLM judge: {judge_client.misses} cache miss(es) in replay")
     if isinstance(client, ExchangeChatClient):
         print(f"alignment agent answers (file exchange): {len(client.answered())}/{args.max_requests or '-'}")
     if isinstance(client, CappedChatClient):
         print(f"alignment agent requests used: {client.used}/{args.max_requests} (ledger {client.path})")
+    if backend is not None:
+        backend.close()
 
     # ---- outputs
-    out = args.out
-    out.mkdir(parents=True, exist_ok=True)
+    out, graph = args.out, runner.graph
+    entered = [vid for c in pipeline.reports for vid in (e["document_version_id"] for e in c.entered)]
+    stream = RecordStream(
+        mesh_snapshot_id=mesh.snapshot_id, sources=[runner.upstream.get_source(s) for s in
+                                                    sorted({pipeline.records[v].source_id for v in entered})],
+        records=[pipeline.records[v] for v in entered], extractions=[pipeline.extractions[v] for v in entered],
+        alignments={}, cycle_ids=[[e["document_version_id"] for e in c.entered] for c in pipeline.reports],
+    )
+    mentions = {(e.document_version_id, m.mention_id): m for e in stream.extractions for m in e.mentions}
     run_of = {e.document_version_id: e.extraction_run_id for e in stream.extractions}
-    stream.alignments = {}
     rows = []
     for (record_id, mention_id), a in sorted(runner.alignment_log.items()):
         stream.alignments.setdefault(run_of[record_id], []).append(a)
@@ -256,9 +325,11 @@ def _run(args, stream, mesh_id) -> int:
             "reason_codes": a.reason_codes,
             "top_candidates": [f"{c.target_uri} {c.label or ''} [{c.semantic_relation.value}]" for c in a.candidates[:3]],
         })
+    _write(out / "pipeline.json", {"mode": args.mode, "cycles": [c.to_json() for c in pipeline.reports]})
     _write(out / "stream.json", stream_to_json(stream, note=(
-        "Live run (scripts/run_live.py): real Module 1/2 records, alignments computed live by Module 3 on "
-        f"{mesh.snapshot_id} with {alignment_config.policy_version}. Not expert-verified; no gold labels.")))
+        f"Live pipeline ({args.mode}): verified complete Module 2 results only, in the cycle they entered; "
+        f"alignments computed by Module 3 on {mesh.snapshot_id} with {alignment_config.policy_version}. "
+        "Not expert-verified; no gold labels.")))
     _write(out / "kg_initial.json", kg_data)
     after = graph.to_fixture()
     _write(out / "kg_after.json", after)
@@ -267,11 +338,17 @@ def _run(args, stream, mesh_id) -> int:
     _write(out / "reports.json", [asdict(r) for r in runner.reports])
     _write(out / "metrics.json", metrics)
     _write(out / "relations.json", accepted_relations(graph.state, runner.upstream))
-    print(f"\nmapping types: {dict(Counter(r['mapping_type'] for r in rows))}, "
+    waiting = pipeline.reports[-1].waiting if pipeline.reports else []
+    print(f"\nentered modules 3–6: {len(entered)} version(s); still waiting for extraction: {len(waiting)}"
+          + "".join(f"\n  {w.document_version_id} {w.status} ({w.extraction_run_id or 'no run'})" for w in waiting))
+    if waiting:
+        print("  -> review them (python -m medevolve.extraction serve | review --task ...) and run again: they enter "
+              "the next cycle once COMPLETED.")
+    print(f"mapping types: {dict(Counter(r['mapping_type'] for r in rows))}, "
           f"review: {sum(r['requires_review'] for r in rows)}/{len(rows)}")
-    print(f"wrote {out}/ (stream.json, kg_after.json, local_layer.json, alignments.json, reports.json, metrics.json, "
-          "relations.json)")
-    return 0
+    print(f"wrote {out}/ (pipeline.json, stream.json, kg_after.json, local_layer.json, alignments.json, reports.json, "
+          "metrics.json, relations.json)")
+    return 0 if entered else 1
 
 
 if __name__ == "__main__":

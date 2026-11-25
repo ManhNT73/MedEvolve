@@ -130,7 +130,7 @@ def make_server(config, profile, *, host="127.0.0.1", port=8002):
                     request = ExtractRequest.model_validate(body)
                     return self.reply(202, enqueue_request(repository, profile, parts[2], self.headers.get("Idempotency-Key"), request))
                 if write and len(parts) == 4 and parts[:2] == ["v1", "extraction-review-tasks"] and parts[3] == "decision":
-                    return self.reply(200, decide(repository, parts[2], ReviewDecision.model_validate(body)))
+                    return self.reply(200, decide(repository, parts[2], ReviewDecision.model_validate(body), profile))
                 if write:
                     return self.reply(404, {"error": "NOT_FOUND"})
                 with state.transaction():
@@ -165,7 +165,7 @@ def make_server(config, profile, *, host="127.0.0.1", port=8002):
             except ExtractionError as exc:
                 conflict = {"IDEMPOTENCY_KEY_CONFLICT", "REVIEW_REVISION_CONFLICT", "REVIEW_WORKER_BUSY", "PUBLISHED_RESULT_REQUIRES_REPROCESS"}
                 status = 409 if exc.code in conflict else 404 if exc.code.endswith("NOT_FOUND") else 403 if exc.code.endswith("DENIED") else 422
-                return self.reply(status, {"error": exc.code})
+                return self.reply(status, {"error": exc.code, **({"details": exc.details} if exc.details else {})})
             except (ValidationError, ValueError, TypeError):
                 return self.reply(422, {"error": "INVALID_REQUEST"})
             except (OSError, sqlite3.Error):

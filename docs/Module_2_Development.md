@@ -146,8 +146,13 @@ cần `X-MedEvolve-Local: 1`, Origin cùng host nếu có, và Idempotency-Key k
 Viewer hiển thị source/records/qualifiers, highlight code point, raw locator,
 trace và review. Source được render bằng text nodes để escape HTML. Quyết định
 review gồm CORRECT_EXTRACTION, RETRY_WITH_CONTEXT, REJECT, REQUEST_UPSTREAM_FIX.
-Correction tạo human attempt và chạy lại gates/checker; không sửa result đã
-publish. Stale revision/hash trả 409. CLI tương đương:
+Correction là quyết định cuối cho unit đó: tạo human attempt, chỉ kiểm cơ học
+(schema, registry, tham chiếu, quote khớp đúng offset, phạm vi bảng) ngay lúc gửi;
+sai thì trả `REVIEW_DRAFT_INVALID` kèm mã gốc (422) và không ghi gì. Không gửi lại cho
+checker LLM. Luật modality/phủ định/qualifier chỉ cảnh báo (trả trong `warnings`, ghi
+vào gate report và `uncertainty_notes` của result). Unit thành PASSED; nếu là unit cuối
+thì run được commit ngay, 0 call. RETRY_WITH_CONTEXT vẫn để model trích lại và qua mọi
+gate kể cả checker. Không sửa result đã publish. Stale revision/hash trả 409. CLI tương đương:
 
 ```powershell
 & $py -m medevolve.extraction review --task REVIEW_TASK_ID

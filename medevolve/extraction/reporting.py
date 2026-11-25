@@ -7,7 +7,7 @@ from medevolve.ingestion.storage import atomic_json
 from .contracts import validate_completed
 from .errors import ExtractionError
 from .intake import verify_input
-from .assertion import check_assertions
+from .assertion import assertion_findings, check_assertions
 from .context import check_table_rows
 from .gates import UnitRecords, canonicalize, check_semantics, reduce_records
 from .models import ExtractionDraft, ExtractionUnit, SupportCheck
@@ -72,8 +72,14 @@ def replay(repository, run_id, profile):
         response = repository.artifacts.load(producer["response_uri"])
         draft = ExtractionDraft.model_validate(repository.artifacts.load(response["candidate_uri"])) if producer["kind"] == "REVIEW" else ExtractionDraft.model_validate_json(response["content"])
         records = canonicalize(draft, verified, unit, run_id, profile)
-        check_assertions(records, verified, profile.rules)
         check_table_rows(verified, unit, records,require_relations=profile.snapshot['runtime_version'] not in {'extraction-agent-v1','extraction-agent-v2'})
+        if report.get("human_review"):
+            # A reviewer's correction: mechanical gates replayed, rule findings must equal the recorded warnings.
+            if producer["kind"] != "REVIEW" or output["check_attempt_id"] != output["draft_attempt_id"] or assertion_findings(records, verified, profile.rules) != report["human_review"]["warnings"] or records.model_dump() != repository.artifacts.load(output["records_uri"]):
+                raise ExtractionError("TRACE_GATE_REPLAY_MISMATCH")
+            groups.append(records)
+            continue
+        check_assertions(records, verified, profile.rules)
         checker = calls[output["check_attempt_id"]]
         check_response = repository.artifacts.load(checker["response_uri"])
         check = SupportCheck.model_validate_json(check_response["content"])

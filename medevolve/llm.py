@@ -203,6 +203,25 @@ class RequestCapExceeded(RuntimeError):
     pass
 
 
+class CacheMiss(RuntimeError):
+    """Replay mode: the answer is not cached and no model may be called."""
+
+
+class CacheOnlyChatClient:
+    """Stands behind a response cache in replay runs: cached answers are served by the caller, so
+    reaching this client means a cache miss. It never sends anything; callers treat the error like a
+    provider failure (Module 3 degrades to the rule verdict + review), and `misses` is reported."""
+
+    def __init__(self) -> None:
+        self.misses = 0
+
+    def complete(
+        self, *, model: str, messages: list[dict[str, str]], temperature: float, max_tokens: int
+    ) -> ChatCompletion:
+        self.misses += 1
+        raise CacheMiss(f"no cached answer for model {model} (replay mode: no model call)")
+
+
 class CappedChatClient:
     """Hard cap on model requests across runs: the count lives in a JSON ledger next to the outputs.
 

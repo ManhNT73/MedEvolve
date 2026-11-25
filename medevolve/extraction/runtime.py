@@ -131,9 +131,15 @@ class BaselineRuntime:
         """A validated response to the same request in the reprocess lineage (see reuse.py), or None."""
         if self.lineage_responses is None or self.lineage_responses[0] != run_id:
             enabled = json.loads(self.repository.run(run_id)["checkpoint"]).get("reuse_lineage")
-            self.lineage_responses = (run_id, LineageResponses(self.state, self.artifacts, run_id, self.profile.config.backend, any_model=enabled == "any_model") if enabled else None)
+            self.lineage_responses = (run_id, self._reuse_index(run_id, enabled))
         index = self.lineage_responses[1]
         return index.lookup(kind, body, self.profile.config.backend) if index else None
+
+    def _reuse_index(self, run_id, reuse):
+        if not reuse:
+            return None
+        return LineageResponses(self.state, self.artifacts, run_id, self.profile.config.backend,
+                                any_model=reuse == "any_model", scope="store" if reuse == "store" else "lineage")
 
     def _record_reuse(self, lease, unit, kind, key, body, response, source_attempt):
         request_uri = self.artifacts.json(body)
@@ -227,7 +233,7 @@ class BaselineRuntime:
         trace_uri = self.artifacts.json({"extraction_run_id": lease.run_id, "preflight_uri": self.preflight_uri, "source_state": source_state, "calls": calls, "actions": actions, "units": all_rows, "unit_outputs": outputs, "profile_snapshot": self.profile.snapshot, "budget": self.budget.snapshot(lease.run_id)})
         coverage = Coverage(required_units=len(rows), passed_units=sum(r["disposition"] == "PASSED" for r in rows), empty_valid_units=sum(r["disposition"] == "EMPTY_VALID" for r in rows), unresolved_units=0)
         backend, prompts = self.profile.config.backend, self.profile.prompts
-        result = ExtractionResult(extraction_run_id=lease.run_id, document_version_id=verified.event.document_version_id, source_id=verified.event.source_id, language=verified.event.language, input_manifest_hash=verified.manifest_hash, chunk_manifest_hash=verified.chunk_manifest_hash, extraction_profile_hash=run["profile_hash"], source_currentness="REMOVED" if source_state["removed_at"] else "CURRENT" if source_state["current_version_id"] == verified.event.document_version_id else "SUPERSEDED", **records.model_dump(), coverage=coverage, gate_report=GateReport(status="PASS"), uncertainty_notes=[], model_metadata=ModelMetadata(provider=backend.provider, model_id=backend.model_id, model_revision=backend.revision, prompt_hash=digest({name: text for name,text in prompts.items() if name.endswith('.txt')}), examples_hash=digest(prompts["examples.v1.json"]), schema_hash=digest(ExtractionResult.model_json_schema()), registry_hash=self.profile.registry_hash, parameters={"temperature": backend.temperature, "max_output_tokens": backend.max_output_tokens}, tool_versions={"runtime": self.profile.snapshot["runtime_version"], "execution_variant":run["variant"], "grounding": "exact-source-map-v1"}, trace_uri=trace_uri))
+        result = ExtractionResult(extraction_run_id=lease.run_id, document_version_id=verified.event.document_version_id, source_id=verified.event.source_id, language=verified.event.language, input_manifest_hash=verified.manifest_hash, chunk_manifest_hash=verified.chunk_manifest_hash, extraction_profile_hash=run["profile_hash"], source_currentness="REMOVED" if source_state["removed_at"] else "CURRENT" if source_state["current_version_id"] == verified.event.document_version_id else "SUPERSEDED", **records.model_dump(), coverage=coverage, gate_report=GateReport(status="PASS"), uncertainty_notes=self._review_notes(outputs), model_metadata=ModelMetadata(provider=backend.provider, model_id=backend.model_id, model_revision=backend.revision, prompt_hash=digest({name: text for name,text in prompts.items() if name.endswith('.txt')}), examples_hash=digest(prompts["examples.v1.json"]), schema_hash=digest(ExtractionResult.model_json_schema()), registry_hash=self.profile.registry_hash, parameters={"temperature": backend.temperature, "max_output_tokens": backend.max_output_tokens}, tool_versions={"runtime": self.profile.snapshot["runtime_version"], "execution_variant":run["variant"], "grounding": "exact-source-map-v1"}, trace_uri=trace_uri))
         uri = self.artifacts.json(result.model_dump())
         event = self._completed_event(result, uri, self.repository.clock())
         validate_completed(event.model_dump(), self.artifacts, verified, self.profile, variant=run["variant"])
@@ -253,6 +259,15 @@ class BaselineRuntime:
             self.state.audit("extraction", "RESULT_COMMITTED", source_id=verified.event.source_id, details={"extraction_run_id": lease.run_id, "result_hash": event.result_hash})
             self.fault("before_commit_end")
         return self.state.one("SELECT * FROM extraction_results WHERE run_id=?", (lease.run_id,))
+
+    def _review_notes(self, outputs):
+        """Rule warnings a reviewer kept in a correction stay visible in the published result."""
+        notes = []
+        for output in outputs:
+            review = self.artifacts.load(output["gate_report_uri"]).get("human_review")
+            for warning in (review or {}).get("warnings", []):
+                notes.append(f"REVIEWER_KEPT_DESPITE_RULE:{warning['code']}:{warning['claim_id']}")
+        return notes
 
     def _insert_records(self, run_id, result):
         links = []
@@ -292,7 +307,12 @@ class BaselineRuntime:
             raise ExtractionError("VARIANT_NOT_IMPLEMENTED")
         if run["profile_hash"] != profile_hash(self.profile, run["variant"]):
             raise ExtractionError("EXTRACTION_PROFILE_CHANGED")
-        self.preflight_uri = self.artifacts.json(self.backend.preflight())
+        if self.backend is None:
+            # Commit-only (e.g. after a reviewer corrected the last open unit): no model may be called.
+            if any(r["disposition"] == "PENDING" for r in self.repository.units(run_id)):
+                raise ExtractionError("MODEL_BACKEND_REQUIRED")
+        else:
+            self.preflight_uri = self.artifacts.json(self.backend.preflight())
         lease = self.execution.acquire(run_id)
         try:
             verified = verify_input(self.state, self.artifacts, json.loads(run["input_snapshot"])["event"], self.profile)
@@ -312,10 +332,11 @@ class BaselineRuntime:
                     if unit.text[segment.unit_start:segment.unit_end] != verified.parsed.text[segment.document_start:segment.document_end]:
                         raise ExtractionError("INPUT_MAPPING_INVALID")
             # `reprocess --reuse-responses`: validated responses of the lineage are replayed without a call
-            # (reuse.py). Otherwise a reprocess is an independent replicate and calls the model again.
-            reuse = checkpoint.get("reuse_lineage")
-            self.lineage_responses = (run_id, LineageResponses(self.state, self.artifacts, run_id, self.profile.config.backend, any_model=reuse == "any_model") if reuse else None)
-            if len(rows) * 2 - (len(self.lineage_responses[1].index) if self.lineage_responses[1] else 0) > self.profile.config.limits.max_model_calls_per_run:
+            # (reuse.py); "store" (cycle pipeline): those of any run in the store. Otherwise a run is an
+            # independent replicate and calls the model again.
+            self.lineage_responses = (run_id, self._reuse_index(run_id, checkpoint.get("reuse_lineage")))
+            # Admission counts the units still to do (resolved units, e.g. corrected by a reviewer, need no call).
+            if sum(r["disposition"] == "PENDING" for r in rows) * 2 - (len(self.lineage_responses[1].index) if self.lineage_responses[1] else 0) > self.profile.config.limits.max_model_calls_per_run:
                 raise ExtractionError("BUDGET_ADMISSION_DENIED")
             for row in rows:
                 if row["disposition"] in {"PASSED", "EMPTY_VALID"}:

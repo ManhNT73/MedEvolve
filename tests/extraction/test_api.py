@@ -48,7 +48,7 @@ def test_api_idempotency_source_result_and_origin_scope(lab, monkeypatch):
         assert client.get('/v1/artifacts/'+('0'*64)+'?run_id='+run["run_id"]).status_code == 403
 
 
-def test_review_correction_is_revision_checked_and_gated_before_publish(lab, monkeypatch):
+def test_review_correction_is_revision_checked_and_published_without_a_model_call(lab, monkeypatch):
     pipeline, repository, profile, run = prose_input(lab, monkeypatch)
     provider = ProviderDouble(profile, mode="unsupported")
     assert BaselineRuntime(repository, profile, provider.backend).run(run["run_id"])["status"] == "REVIEW_REQUIRED"
@@ -57,14 +57,16 @@ def test_review_correction_is_revision_checked_and_gated_before_publish(lab, mon
         task = client.get('/v1/extraction-review-tasks/'+task_id).json()
         body = {"expected_revision": task["revision"], "reviewed_artifact_hash": task["reviewed_artifact_hash"], "decision": "CORRECT_EXTRACTION", "reason": "Rechecked source and preserved population", "draft": task["draft"]}
         headers = {"X-MedEvolve-Local": "1"}
-        assert client.post('/v1/extraction-review-tasks/'+task_id+'/decision', headers=headers, json=body).status_code == 200
+        bad = {**body, "draft": {**task["draft"], "mentions": [{**task["draft"]["mentions"][0], "source": {**task["draft"]["mentions"][0]["source"], "quote": "không có trong nguồn"}}, *task["draft"]["mentions"][1:]]}}
+        refused = client.post('/v1/extraction-review-tasks/'+task_id+'/decision', headers=headers, json=bad)
+        assert refused.status_code == 422 and refused.json()["error"] == "REVIEW_DRAFT_INVALID" and refused.json()["details"]["code"]
+        calls = len(provider.posts)
+        decided = client.post('/v1/extraction-review-tasks/'+task_id+'/decision', headers=headers, json=body)
+        assert decided.status_code == 200 and decided.json()["run_status"] == "COMPLETED"
         assert client.post('/v1/extraction-review-tasks/'+task_id+'/decision', headers=headers, json=body).status_code == 409
-    assert not pipeline.state.rows("SELECT * FROM extraction_results")
-    provider.mode = "normal"
-    report = BaselineRuntime(repository, profile, provider.backend).run(run["run_id"])
-    assert report["status"] == "COMPLETED", report
+    # The correction is the decision for its unit: committed without asking the model again.
+    assert len(provider.posts) == calls and pipeline.state.rows("SELECT * FROM extraction_results")
     assert pipeline.state.one("SELECT COUNT(*) AS n FROM extraction_attempts WHERE run_id=? AND kind='REVIEW'", (run["run_id"],))["n"] == 1
-    assert report["budget"]["calls"] == len(provider.posts)
 
 
 def test_viewer_uses_code_point_highlights_and_escapes_source(lab, monkeypatch):

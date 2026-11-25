@@ -6,7 +6,8 @@ One cycle:
    extracted. A retained record that is a new version of a known document supersedes the old version
    (Module 1 `document.version.superseded`): temporal revalidation runs before anything else.
 2. Extraction — assertions with anchors (x, b, e); an extraction whose anchors are not valid spans of
-   a record of B_t (0 <= b < e <= L_x, quote matches) or with an assertion without anchors is refused.
+   a record of B_t (0 <= b < e <= L_x, quote matches) or with an assertion without anchors is refused,
+   and so is a result labelled partial (`handoff_problems`): only complete Module 2 results enter.
 3. Alignment — per mention, against MeSH + the local layer of G_{t-1}.
 4. Proposals — Module 4 over the whole batch on G_{t-1} (batch-level equivalence check before CREATE;
    pending duplicates become NO_OP; dependents reference concepts introduced by other proposals).
@@ -79,6 +80,9 @@ class PrecomputedExtractor:
     def __init__(self, extractions: Iterable[ExtractionResult]):
         self._by_record = {e.document_version_id: e for e in extractions}
 
+    def add(self, extraction: ExtractionResult) -> None:
+        self._by_record[extraction.document_version_id] = extraction
+
     def __call__(self, record: AcquiredRecord) -> ExtractionResult | None:
         return self._by_record.get(record.record_id)
 
@@ -119,7 +123,19 @@ def approve_all(task: ReviewTask, proposal: UpdateProposal) -> tuple[ReviewDecis
     return ReviewDecision.APPROVE, "approve-all review policy (not a clinical judgement)"
 
 
-# ------------------------------------------------------------------ anchors
+# ------------------------------------------------------------------ handoff + anchors
+
+
+def handoff_problems(extraction: ExtractionResult) -> list[str]:
+    """Module 2 hands over complete results only (spec M2 §4.17, `publish_partial_results=false`).
+
+    The 2.0 contract already refuses unresolved units and a non-PASS gate (`RESULT_NOT_COMPLETE`); a
+    result labelled partial (e.g. a demo assembled from the staged units of a run still in review)
+    is refused here, so no path — store, stream file or fixture — feeds a partial result to modules 3–6.
+    """
+    return [f"EXTRACTION_PARTIAL:{note.split(':', 1)[0].strip()}" for note in extraction.uncertainty_notes
+            if note.strip().upper().startswith("PARTIAL")]
+
 
 
 def anchor_problems(extraction: ExtractionResult, record: AcquiredRecord) -> list[str]:
@@ -304,7 +320,7 @@ class CycleRunner:
             if extraction is None:
                 report.refused_extractions[record.record_id] = ["NO_EXTRACTION"]
                 continue
-            problems = anchor_problems(extraction, record)
+            problems = handoff_problems(extraction) or anchor_problems(extraction, record)
             if problems:
                 report.refused_extractions[record.record_id] = problems
                 continue

@@ -285,7 +285,8 @@ class AdaptiveRuntime(BaselineRuntime):
         if review_input:
             effective = self._effective(original, state)
             if "draft_uri" in review_input:
-                state.update(review_input, initialized=True, initial_pending=False, ready=False, error_code=None, review_check_pending=True, review_fast_finish=True, review_requested=False, no_progress=0)
+                # A reviewer's draft is staged by review.decide and never sent to the model checker.
+                raise ExtractionError("REVIEW_INPUT_UNSUPPORTED")
             else:
                 if state["context_reads"] >= self.profile.config.limits.max_context_reads_per_unit:
                     raise ExtractionError("CONTEXT_READ_LIMIT_EXCEEDED")

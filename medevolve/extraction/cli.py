@@ -114,7 +114,7 @@ def main(argv=None):
                 result = {"run_id": run["run_id"], "status": run["status"], "checkpoint": json.loads(run["checkpoint"]), "model_called": False}
             elif args.command == "review":
                 from .review import ReviewDecision, decide, task_view
-                result = decide(repository, args.task, ReviewDecision.model_validate_json(Path(args.file).read_text(encoding="utf-8"))) if args.file else task_view(repository, args.task, profile)
+                result = decide(repository, args.task, ReviewDecision.model_validate_json(Path(args.file).read_text(encoding="utf-8")), profile) if args.file else task_view(repository, args.task, profile)
             elif args.command == "worker":
                 if not 1 <= args.limit <= 100:
                     raise ExtractionError("INTAKE_LIMIT_INVALID")

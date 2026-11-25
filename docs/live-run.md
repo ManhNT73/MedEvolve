@@ -1,8 +1,11 @@
 # Chạy thử toàn pipeline với dữ liệu thật
 
-Luồng: **Module 1** thu thập bài thật (SQLite `data/state.sqlite` + artifact store) → **Module 2** trích xuất
-bằng model thật → `scripts/run_live.py` đọc kết quả đã kiểm chứng, nạp **MeSH chính thức của NLM**, rồi chạy
-**Module 3–6** theo chu kỳ (Module 3 chạy trực tiếp trên G_{t-1} ở mỗi chu kỳ).
+Luồng: `scripts/run_live.py` chạy **Module 1–6 theo chu kỳ** (`medevolve/orchestration/pipeline.py`). Mỗi chu kỳ:
+**Module 1** thu thập (tùy chọn) → **Module 2** nhận event và chạy run trích xuất (tùy chọn) → **cổng bàn giao**:
+chỉ tài liệu có run COMPLETED đã verify mới sang → **Module 3–6** trên G_{t-1} với **MeSH chính thức của NLM**.
+Tài liệu chưa xong (đang review, chưa chạy…) được liệt kê là *đang chờ* và vào chu kỳ đầu tiên sau khi xong.
+**Không bao giờ bàn giao kết quả partial** (`docs/decision-log.md`, 2026-11-25). Các bước 1–3 bên dưới chạy
+Module 1/2 bằng CLI riêng; bước 4 chạy cả vòng.
 
 Lệnh viết cho PowerShell, chạy từ thư mục gốc repo. `$py = '.\.venv\Scripts\python.exe'`.
 
@@ -68,18 +71,17 @@ Lần 3 (run `ext_2eefb767…`, profile `medical-vi-zh-subagent.yaml`: sub-agent
 file, `backends/exchange.py` + `scripts/exchange_wait.py`; `reprocess --reuse-responses --reuse-across-models`):
 49 câu trả lời Gemini được phát lại, 44 câu trả lời Haiku (0 lỗi schema). Kết quả 29/37 unit (18 từ Gemini: 38
 mention, 11 claim HAS_SYMPTOM; 11 từ Haiku: 26 mention, 0 claim), 4 review, 4 chưa chạy → chạm trần 44
-(`BUDGET_EXHAUSTED`); tổng thử nghiệm 110/120. Module 3 qua file: `run_live.py --alignment-policy
+(`BUDGET_EXHAUSTED`); tổng thử nghiệm 110/120. Module 3 qua file: `run_live.py --mode live --alignment-policy
 configs/alignment_policy.subagent.yaml --exchange out/live_subagent/exchange_m3 --max-requests 10`.
 
 Lần 4 (+26 request được duyệt; run `ext_5a9b0ba7…`, trần 16): 8 câu trả lời Haiku mới → vẫn 29/37; 8 unit
 còn lại không thể tiến tiếp nếu không có người sửa bản trích (hết lượt đọc ngữ cảnh, hoặc CHECK của Haiku báo
 `SEMANTIC_COVERAGE_UNRESOLVED`/`CHECKER_REFERENCES_INVALID`). Run chưa COMPLETED.
 
-**Demo partial (chỉ để xem, không phải kết quả Module 2):** 29 unit đã qua mọi gate được gộp
-(`reduce_records`) thành một `ExtractionResult` mà phạm vi là chính 29 unit đó, có ghi
-`PARTIAL_DEMO` trong `uncertainty_notes`, ghi ra `out/live_partial/stream_input.json` (store không đổi), rồi
-`run_live.py --stream out/live_partial/stream_input.json ...` (tùy chọn `--stream` kiểm lại mọi evidence span
-với văn bản). Baseline luật: `out/live_partial_rule/`; agent Haiku (≤10): `out/live_partial_haiku/`.
+**Demo partial đã bỏ (2026-11-25).** Trước đây 29 unit đã qua gate được gộp thành một `ExtractionResult`
+gắn `PARTIAL_DEMO` rồi đưa vào Module 3–6 qua `run_live.py --stream` (`out/live_partial*`). Lối này đã bị
+xóa: `--stream` không còn, và `CycleRunner` từ chối mọi extraction gắn nhãn partial (`EXTRACTION_PARTIAL`).
+Các thư mục `out/live_partial*` chỉ là dấu vết của demo cũ, không phải kết quả.
 
 ## 3. Module 2 — trích xuất
 
@@ -101,26 +103,48 @@ Hoặc từng bài: `extraction run --document-version DV_ID --variant EXT-FULL`
   (`pilot_id`, ledger nằm trong DB). Hết ngân sách thì run dừng trước khi gọi; muốn tăng phải sửa profile
   (đổi profile = run mới).
 
-## 4. Module 3–6 theo chu kỳ
+## 4. Module 1–6 theo chu kỳ
+
+Hai chế độ:
+
+| | `--mode replay` (mặc định) | `--mode live` |
+|---|---|---|
+| Store Module 1/2 | mở **chỉ đọc** | ghi được |
+| Module 1 | không chạy | `--acquire SOURCE` (mỗi chu kỳ một run; `ACQ-B0` không gọi LLM) |
+| Module 2 | chỉ đọc run đã COMPLETED | inbox → run mới; `--extraction-runs-per-cycle N` chạy tối đa N run/chu kỳ. Câu trả lời VALIDATED đã có trong store cho request giống hệt được **phát lại** (0 cost, `REUSED`), chỉ request mới mới gọi model; trần theo profile (`max_model_calls_per_run`…) |
+| Module 3 agent / judge LLM | **chỉ cache** (`llm_cache.json`, `judge_cache.json`); miss → phán quyết luật + review, có đếm | cache trước, miss thì gọi model; trần `--max-requests` / `--max-judge-requests` |
+| Mạng / tiền | không | có, theo các cờ trên |
 
 ```powershell
-# Alignment bằng LLM agent (khuyến nghị cho vi/zh, xem bên dưới); 2 chu kỳ; reviewer giả lập duyệt hết
-& $py scripts/run_live.py --alignment-policy configs/alignment_policy.live.yaml --cycles 2 --review approve-all
-
-# Baseline luật (B3), không gọi model
+# Lặp lại bao nhiêu lần cũng được, không tốn gì: dùng store + cache của các lần trước
 & $py scripts/run_live.py --cycles 2 --review approve-all --out out/live_rule
+& $py scripts/run_live.py --alignment-policy configs/alignment_policy.live.yaml --llm-cache out/live/llm_cache.json --cycles 2 --review approve-all
+
+# Live: Module 2 chạy tối đa 1 run/chu kỳ qua 9router, Module 3 agent tối đa 10 request
+& $py scripts/run_live.py --mode live --profile configs/extraction/medical-vi-zh-9router.yaml --extraction-runs-per-cycle 1 --alignment-policy configs/alignment_policy.9router.yaml --max-requests 10 --cycles 2 --review approve-all
+
+# Live có Module 1: mỗi chu kỳ thu thập incremental trước
+& $py scripts/run_live.py --mode live --acquire youmed_vi --acquire-mode incremental --cycles 3
 ```
 
-Script in ra: các run được dùng/bỏ qua (mọi run đều được `verify` lại như `extraction verify`), MeSH snapshot,
-rồi mỗi chu kỳ: mapping types của Module 3, từng đề xuất với phiên bản đồ thị `(t, j)`, outcome
-(ACCEPTED / DEFERRED / REJECTED…), Δ+/Δ-, mã lý do; cuối cùng là metrics (N_con, N_rel…).
+Không có `--acquire`: các phiên bản tài liệu được chia thành `--cycles` chu kỳ theo `fetched_at` (replay theo thời
+gian). Có `--acquire`: mỗi chu kỳ lấy mọi thứ có trong store sau run Module 1 của chu kỳ đó.
 
-Tùy chọn hay dùng: `--source youmed_vi`, `--extraction-variant EXT-FULL`, `--auto-accept-tier TIER`
-(bật auto-accept cho tier đó — YouMed đang là `UNASSESSED`, nên mặc định mọi thứ đi review), `--kg
-out/live/kg_after.json` (chạy tiếp từ đồ thị lần trước), `--review none` (giữ đề xuất ở trạng thái chờ).
+Script in ra mỗi chu kỳ: run Module 1/2 (số call thật / số call phát lại), tài liệu **vào** Module 3–6 (kèm số
+chu kỳ trễ), tài liệu **đang chờ** extraction (trạng thái, số unit chưa xác nhận, lý do review), mapping types,
+từng đề xuất với phiên bản đồ thị `(t, j)`, outcome, Δ+/Δ-; cuối cùng là metrics (N_con, N_rel…). Tài liệu
+đang chờ: review bằng `python -m medevolve.extraction serve` / `review --task ...`, rồi chạy lại script — run
+COMPLETED sẽ vào chu kỳ kế tiếp. Script trả mã 1 nếu không tài liệu nào vào được Module 3–6.
 
-Với `--review approve-all`, script thêm một chu kỳ cuối không có bản ghi mới: đề xuất được duyệt giữa các chu
-kỳ chỉ được áp ở chu kỳ **sau**. Đây là giả lập reviewer cho demo, **không** phải đánh giá lâm sàng.
+Tùy chọn hay dùng: `--source youmed_vi`, `--extraction-variant EXT-FULL` (lọc run được đọc), `--intake-variant`,
+`--no-response-reuse` (run Module 2 là lần lặp độc lập), `--auto-accept-tier TIER` (YouMed đang là
+`UNASSESSED`, nên mặc định mọi thứ đi review), `--kg out/live/kg_after.json` (chạy tiếp từ đồ thị lần trước;
+lưu ý: mọi tài liệu hoàn tất lại được bàn giao, trạng thái chu kỳ chưa được lưu giữa các lần chạy),
+`--review none` (giữ đề xuất ở trạng thái chờ).
+
+Với `--review approve-all`, script thêm một chu kỳ cuối không có việc Module 1/2: đề xuất được duyệt giữa các chu
+kỳ chỉ được áp ở chu kỳ **sau**. Đây là giả lập reviewer **đề xuất** cho demo, **không** phải đánh giá lâm
+sàng, và **không** review extraction của Module 2.
 
 ### Kết quả (`out/live/`)
 
@@ -131,7 +155,8 @@ kỳ chỉ được áp ở chu kỳ **sau**. Đây là giả lập reviewer cho
 | `reports.json` / `metrics.json` | Báo cáo từng chu kỳ/bước, metrics của paper |
 | `relations.json` | Quan hệ được chấp nhận kèm evidence trích dẫn (đầu vào blinded review) |
 | `kg_initial.json` / `kg_after.json` | G_0 và đồ thị sau cùng (kèm MeSH, ~15 MB) |
-| `stream.json` | Bản ghi + extraction + alignment đã tính: chạy lại không tốn tiền |
+| `pipeline.json` | Mỗi chu kỳ: run Module 1/2, tài liệu vào (kèm độ trễ), tài liệu đang chờ và lý do |
+| `stream.json` | Chỉ bản ghi + extraction hoàn chỉnh đã vào Module 3–6 (theo đúng chu kỳ) + alignment đã tính |
 | `llm_cache.json` | Cache câu trả lời của alignment agent (key gồm model + prompt hash + input) |
 
 So sánh biến thể trên **cùng** dữ liệu, không gọi model:
@@ -190,7 +215,8 @@ Ba lớp, đều không sửa MeSH chính thức và giữ evidence bằng ngôn
   `configs/validation_policy.yaml` (`judge.kind: llm`, `judge.model`, tăng `policy_version`) và `--policy`.
 - Không có gold: `A_align` = null. Không dùng các con số này làm kết quả nghiên cứu.
 - Mọi thứ của Module 3–6 vẫn chạy trên store in-memory (chưa có PostgreSQL/Neo4j); trạng thái giữa các lần chạy
-  chỉ được giữ qua `--kg kg_after.json` và `llm_cache.json`.
+  chỉ được giữ qua `--kg kg_after.json` và các cache. Module 1/2 thì bền (SQLite): chạy lại ở replay luôn thấy
+  đúng những gì Module 1/2 đã làm.
 
 ## Lần chạy với model `bio` (9router từ xa, 2026-11-24)
 
@@ -201,9 +227,8 @@ CLI Module 2 thì phải export: `source <(grep -E '^(API_KEY_1|BIO_ROUTER_BASE_
 (`docs/decision-log.md`). Module 2 (run `ext_e807fc86…`): 83 call → 32/37 unit (29 PASSED, 3 EMPTY_VALID),
 5 unit kẹt do lỗi trích xuất (EVIDENCE_FIELD_INVALID, MODALITY_DROPPED, ASSERTION_EVIDENCE_MISSING,
 SPAN_AMBIGUOUS); 2 lần `PROVIDER_USAGE_EXCEEDS_RESERVATION` (upstream đếm token prompt nhiều hơn cận theo
-byte). Demo partial: `out/live_bio/stream_input.json` (85 mention, 9 claim, 8 description) →
-`out/live_bio_rule/` và `out/live_bio_agent/` (agent `bio`, 20/20 request OK): SYNONYM 6→14, EXACT 4→7,
-AMBIGUOUS 58→48; 29 cập nhật được áp. N_rel = 0: chủ ngữ của các claim ("bệnh Addison" ở lần xuất hiện
-sau) vẫn AMBIGUOUS vì ngân sách agent đã dùng cho các lần xuất hiện trước — Module 3 căn chỉnh từng
-mention, không dùng lại quyết định cho cùng surface trong một tài liệu.
+byte). Run chưa COMPLETED: tài liệu chờ review, không vào Module 3–6. (Một demo partial cũ trên run này,
+`out/live_bio*`, dùng lối `--stream` đã bị bỏ; nhận xét còn giá trị từ đó: Module 3 căn chỉnh từng mention,
+không dùng lại quyết định cho cùng surface trong một tài liệu, nên ngân sách agent có thể hết trước khi tới
+chủ ngữ của các claim.)
 

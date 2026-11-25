@@ -1,4 +1,6 @@
-"""Reuse validated model responses along a reprocess lineage (a run and its `parent_run_id` ancestors).
+"""Reuse validated model responses: along a reprocess lineage (a run and its `parent_run_id` ancestors),
+or store-wide (`scope="store"`: every other run of the store, e.g. a new version of a document whose
+unchanged paragraphs were already extracted, or the cycle pipeline re-running a document).
 
 A reprocess is a new run: unit, record, evidence and action IDs are derived from the run ID, so the same
 question to the model carries different IDs (and lists sorted by ID come out in a different order). The
@@ -12,7 +14,7 @@ stored response is rewritten with the new IDs. Anything ambiguous (two list item
 blanked, different ID counts, an ID in the response that the request does not explain) is not reused.
 Only VALIDATED attempts are indexed; the replay is recorded as its own attempt (`accounting_status=
 'REUSED'`, zero cost, `reused_from_attempt_id`) and the gates run again on it. Timeouts, provider errors and
-invalid outputs are never reused.
+invalid outputs are never reused. Store-wide, runs that a reviewer REJECTED are not a source.
 """
 from __future__ import annotations
 
@@ -121,12 +123,22 @@ def lineage(state, run_id):
     return runs
 
 
-class LineageResponses:
-    """Index of the lineage's validated responses, built once per run."""
+def store_runs(state, run_id):
+    """Every other run of the store, oldest first, except runs whose review ended in REJECT."""
+    return [row["run_id"] for row in state.rows(
+        "SELECT r.run_id FROM extraction_runs r WHERE r.run_id!=? AND NOT EXISTS ("
+        "SELECT 1 FROM extraction_review_decisions d JOIN extraction_review_tasks t ON t.task_id=d.task_id "
+        "WHERE t.run_id=r.run_id AND d.decision='REJECT') ORDER BY r.created_at,r.run_id", (run_id,))]
 
-    def __init__(self, state, artifacts, run_id, backend_config, *, any_model=False):
+
+class LineageResponses:
+    """Index of the validated responses of the lineage (or of the whole store), built once per run."""
+
+    def __init__(self, state, artifacts, run_id, backend_config, *, any_model=False, scope="lineage"):
+        if scope not in {"lineage", "store"}:
+            raise ValueError("reuse scope must be 'lineage' or 'store'")
         self.index, self.any_model = {}, any_model
-        for ancestor in lineage(state, run_id):
+        for ancestor in (store_runs(state, run_id) if scope == "store" else lineage(state, run_id)):
             for row in state.rows("SELECT attempt_id,kind,request_uri,response_uri FROM extraction_attempts WHERE run_id=? AND status='VALIDATED' AND kind!='REVIEW' AND response_uri IS NOT NULL ORDER BY created_at", (ancestor,)):
                 try:
                     body, response = artifacts.load(row["request_uri"]), artifacts.load(row["response_uri"])

@@ -22,6 +22,7 @@ from medevolve.orchestration.cycle import (
     ServiceAligner,
     anchor_problems,
     approve_all,
+    handoff_problems,
 )
 
 __all__ = [
@@ -38,5 +39,6 @@ __all__ = [
     "anchor_problems",
     "approve_all",
     "content_key",
+    "handoff_problems",
     "split_into_cycles",
 ]

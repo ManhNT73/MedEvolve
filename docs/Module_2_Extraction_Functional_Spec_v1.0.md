@@ -298,7 +298,7 @@ Qualifier registry MVP: `POPULATION`, `AGE`, `SEX`, `PREGNANCY`, `CONDITION`, `S
 - Qualifier theo heading/table header chỉ áp dụng trong scope có mapping đã đọc. Không lấy country của website làm jurisdiction của claim.
 - Citation/attribution: nếu nguồn đang bác bỏ claim được dẫn lại, lưu `author_stance=REFUTES` kèm cue; không gán phát biểu được dẫn thành kết luận của bài. Không xác minh bài được trích nếu chưa thu thập; ghi `citation_not_resolved`.
 
-`UNDETERMINED` cho polarity hoặc điều kiện làm đổi nghĩa → claim `REVIEW_REQUIRED`, không nằm trong tập claim đủ điều kiện bàn giao tự động. Mentions độc lập đã qua gate có thể được xử lý theo chính sách partial ở §4.17.
+`UNDETERMINED` cho polarity hoặc điều kiện làm đổi nghĩa → claim `REVIEW_REQUIRED`, không nằm trong tập claim đủ điều kiện bàn giao tự động. Cả tài liệu chờ review; mentions đã qua gate nằm ở staging, không bàn giao riêng (§4.17).
 
 ### 4.11. TABLE/CONTEXT — bảng, liên câu và thiếu ngữ cảnh
 
@@ -412,7 +412,7 @@ Unit dispositions: `PASSED`, `EMPTY_VALID`, `REVIEW_REQUIRED`, `BLOCKED_UPSTREAM
 
 **MVP mặc định `publish_partial_results=false`:** chỉ phát `extraction.completed` khi mọi required unit có disposition PASSED hoặc EMPTY_VALID, result gate PASS và coverage 100% theo inventory. Không đồng nghĩa recall 100% trên nội dung, chỉ nghĩa không còn unit chưa xử lý. Một claim review làm run `REVIEW_REQUIRED`; records đạt được lưu staging để không mất công việc.
 
-**[MỞ RỘNG]** Có thể bật partial handoff qua event riêng `extraction.partial.ready` với explicit eligible IDs, unresolved IDs, coverage và result revision. Consumer phải hỗ trợ phụ thuộc: claim chỉ eligible khi arguments/qualifiers/evidence cần thiết đều eligible. Không gửi partial bằng event completed cũ hoặc âm thầm bỏ các claim bị chặn. Baseline/benchmark báo partial riêng.
+**[ĐÃ BỎ — decision-log 2026-11-25: không bàn giao partial; tài liệu chưa xác nhận đủ thì chờ review]** ~~**[MỞ RỘNG]** Có thể bật partial handoff qua event riêng `extraction.partial.ready` với explicit eligible IDs, unresolved IDs, coverage và result revision. Consumer phải hỗ trợ phụ thuộc: claim chỉ eligible khi arguments/qualifiers/evidence cần thiết đều eligible. Không gửi partial bằng event completed cũ hoặc âm thầm bỏ các claim bị chặn. Baseline/benchmark báo partial riêng.~~
 
 `extraction.completed` chỉ xác nhận hoàn tất extraction theo contract. Records có `epistemic_status=SOURCE_REPORTED`, `validation_status=NOT_EVALUATED`, không `ACCEPTED` và không clinical approval. Module 3 nhận cả polarity/modality/evidence/context; không biến claim thành cạnh khẳng định trong bước này.
 
@@ -642,9 +642,9 @@ Consumer Module 3 phải kiểm tra schema trước khi nhận, đọc đúng `r
 | `extraction.review.requested` 1.0 | Cần xử lý extraction, context, schema không phù hợp hoặc ngữ nghĩa | Extraction reviewer, không tự đưa vào clinical proposal review |
 | `extraction.failed` 1.0 | Lỗi terminal/hết retry; có error/report refs | Vận hành và coverage report; không trigger alignment |
 | `acquisition.review.requested` | Artifact/mapping/table/source text thiếu, đúng interface Module 1 | Gửi qua adapter của Module 1 với source/version/locator; không sửa parser từ M2 |
-| `extraction.partial.ready` | Chỉ khi mở rộng được bật và consumer hỗ trợ | Eligible subset + unresolved/coverage explicit; không dùng trong MVP mặc định |
+| ~~`extraction.partial.ready`~~ | Đã bỏ (decision-log 2026-11-25) | Không có partial handoff |
 
-Các hash/URI trong event mẫu là placeholders. Review/failed envelope phải có event ID/schema/run/version/unit IDs, reason codes, report refs và timestamps; partial envelope còn cần result revision và eligible/dependency IDs. Phát mọi event bằng outbox, không publish trực tiếp trong tool handler.
+Các hash/URI trong event mẫu là placeholders. Review/failed envelope phải có event ID/schema/run/version/unit IDs, reason codes, report refs và timestamps. Phát mọi event bằng outbox, không publish trực tiếp trong tool handler.
 
 ### 5.6. Prompt contract
 
@@ -681,7 +681,7 @@ Tất cả endpoints dưới đây là **đề xuất**, không phải API hiệ
 | `GET /v1/extraction-review-tasks/{task_id}` | Source view, draft, errors, impacted records và reviewed artifact hash |
 | `POST /v1/extraction-review-tasks/{task_id}/decision` | `RETRY_WITH_CONTEXT/CORRECT_EXTRACTION/REJECT/REQUEST_UPSTREAM_FIX`; expected task revision bắt buộc |
 
-409 khi idempotency key bị tái dùng với body khác hoặc task revision stale; 422 cho request/schema invalid; 404 theo access policy; 503 khi không thể enqueue. Request trùng body/key trả cùng run. “Retry” xử lý failed attempt của run chưa commit; “reprocess” là run mới theo §6.3. Reviewer sửa extraction tạo reviewed candidate/attempt mới rồi chạy lại gates, không chỉnh result bất biến đã publish.
+409 khi idempotency key bị tái dùng với body khác hoặc task revision stale; 422 cho request/schema invalid; 404 theo access policy; 503 khi không thể enqueue. Request trùng body/key trả cùng run. “Retry” xử lý failed attempt của run chưa commit; “reprocess” là run mới theo §6.3. Reviewer sửa extraction tạo reviewed candidate/attempt mới; bản sửa chỉ chạy lại các kiểm tra cơ học (schema, registry, tham chiếu, quote/offset, phạm vi bảng), không gửi lại checker LLM; luật modality/phủ định/qualifier chỉ cảnh báo và được ghi lại (decision-log 2026-11-25). Không chỉnh result bất biến đã publish.
 
 Viewer tối thiểu hiển thị nguồn đúng snapshot, highlight code-point spans, subject/predicate/object, polarity/modality/qualifiers, context đã đọc và gate failures; có liên kết raw locator. Escape mọi nội dung nguồn/model trong HTML. Có thể mượn visualization của LangExtract cho thử nghiệm, nhưng phải giữ được schema/offsets/qualifier links của MedEvolve; không coi việc highlight đẹp là kiểm định chất lượng.
 
@@ -1095,7 +1095,7 @@ Không cần chờ agent hoàn thiện mới đo baseline; nếu direct extracti
 | UIE medical cho ZH | Baseline service riêng, không bắt buộc route production | Nhóm NLP, trước báo cáo benchmark |
 | Multi-pass/self-consistency | Tắt mặc định; nếu thử dùng budget tương đương, score ghi là consistency | Chủ nhiệm thí nghiệm, trước test |
 | Description paraphrase/discontinuous mentions | Tắt; extractive/continuous spans trước | Chủ nhiệm schema, trước mở rộng |
-| Partial handoff | Tắt; staging + review, completed chỉ khi đủ coverage | Nhóm pipeline, trước bật consumer production |
+| Partial handoff | **Đã quyết định (2026-11-25): không có.** Staging + review, completed chỉ khi đủ coverage | — |
 | Registry 2.0 migration | Chuyển consumer trước producer; reextract legacy không rõ offsets | Chủ sở hữu M2/M3, trước kết nối thật |
 | Gold, critical qualifiers và release thresholds | Pilot 100 → kế hoạch 600 docs, targets §8.4 | Nhóm đánh giá/chuyên gia, khóa trước test |
 | Storage/trace retention và quyền provider theo source | Theo policy nguồn; raw/normalized/evidence có version/hash | Người quản trị dữ liệu, trước chạy nguồn thật |

@@ -4,7 +4,7 @@
 `variants` (FULL, WO_ALIGNMENT, WO_VALIDATION; SINGLE_AGENT pending).
 """
 
-from medevolve.evaluation.experiment import ExperimentRun, run_experiment
+from medevolve.evaluation.experiment import ExperimentRun, experiment_metrics, make_runner, run_experiment
 from medevolve.evaluation.metrics import (
     AlignmentPrediction,
     GoldMention,
@@ -32,6 +32,8 @@ __all__ = [
     "cohen_kappa",
     "graph_counts",
     "lexical_aligner",
+    "experiment_metrics",
+    "make_runner",
     "run_experiment",
     "score_reviews",
     "validation_config_for",
