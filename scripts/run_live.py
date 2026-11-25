@@ -13,15 +13,16 @@ Each cycle (medevolve/orchestration/pipeline.py):
   3. handoff    a version enters modules 3–6 only when its run is COMPLETED and verified; the others are
                 listed as waiting (status + review reasons) and enter a later cycle once complete.
                 No partial result is ever handed over (docs/decision-log.md 2026-11-25);
-  4. Module 3–6 Module 3 live on G_{t-1} (ServiceAligner), modules 4–6 as in scripts/run_cycles.py.
+  4. Module 3–6 Module 3 live on G_{t-1} (ServiceAligner), modules 4–6 as in scripts/run_cycles.py; Module 5
+                uses the LLM judge of --policy (default configs/validation_policy.agent.yaml, 9router).
 
 Modes — what may cost money:
   replay (default)  no network, no model call: the store is opened read-only (Module 1/2 do not run);
                     the alignment agent / LLM judge answer from their caches only (a miss degrades to
                     the rule verdict + review and is counted). Re-run this as often as you like.
   live              Module 1 fetches (if --acquire), Module 2 may call its model (if
-                    --extraction-runs-per-cycle > 0), Module 3/5 call their model on a cache miss
-                    (cap: --max-requests / --max-judge-requests, ledgers in --out).
+                    --extraction-runs-per-cycle > 0), Module 3/4/5 call their model on a cache miss
+                    (cap: --max-requests, shared; --max-judge-requests = a separate judge cap; ledgers in --out).
 
 Without --acquire, the handed-off versions are cut into --cycles cycles by fetch time (chronological
 replay). With --acquire, every cycle takes what the store holds after that cycle's Module 1 run.
@@ -51,12 +52,18 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from medevolve.alignment import load_alignment_config  # noqa: E402
-from medevolve.alignment.service import build_adjudicator, build_chat_client  # noqa: E402
+from medevolve.alignment.service import build_adjudicator  # noqa: E402
 from medevolve.enrichment import load_policy_config  # noqa: E402
 from medevolve.evaluation import Variant, accepted_relations, experiment_metrics, make_runner  # noqa: E402
 from medevolve.evolution import load_evolution_config  # noqa: E402
-from medevolve.llm import CacheOnlyChatClient, CappedChatClient, ExchangeChatClient, FileResponseCache  # noqa: E402
-from medevolve.mesh import kg_mesh_records, load_nlm_xml  # noqa: E402
+from medevolve.llm import (  # noqa: E402
+    CacheOnlyChatClient,
+    CappedChatClient,
+    ExchangeChatClient,
+    FileResponseCache,
+    chat_client_for,
+)
+from medevolve.mesh import kg_mesh_records, load_nlm_xml, nlm_release_names  # noqa: E402
 from medevolve.orchestration import PrecomputedExtractor, ServiceAligner, approve_all  # noqa: E402
 from medevolve.orchestration.live import ModuleStore, stream_to_json  # noqa: E402
 from medevolve.orchestration.pipeline import CyclePipeline  # noqa: E402
@@ -88,6 +95,9 @@ def parse_args():
     parser.add_argument("--profile", type=Path, default=Path("configs/extraction/medical-vi-zh-v1.yaml"),
                         help="Module 2 profile (verification, and the model of new runs in live mode)")
     parser.add_argument("--source", action="append", help="only versions of this source (repeatable)")
+    parser.add_argument("--fetched-after", metavar="ISO",
+                        help="only versions fetched at/after this time (UTC ISO, e.g. 2026-11-25T00:00:00+00:00): "
+                             "older versions are neither extracted nor handed off")
     parser.add_argument("--extraction-variant", action="append", choices=EXT_VARIANTS,
                         help="only extraction runs of this variant (repeatable; default: any)")
     # Module 1 / Module 2 work (live mode)
@@ -103,11 +113,17 @@ def parse_args():
                         help="Module 2 runs are independent replicates (never replay stored responses)")
     # MeSH, G_0 and policies
     parser.add_argument("--mesh-desc-xml", type=Path, default=Path("data/mesh/desc2026.xml"))
-    parser.add_argument("--mesh-supp-xml", type=Path)
-    parser.add_argument("--mesh-snapshot-id", help="default: mesh-<descriptor file stem>")
+    parser.add_argument("--mesh-supp-xml", type=Path, default=Path("data/mesh/supp2026.xml"),
+                        help="Supplementary Concept Records (default: data/mesh/supp2026.xml; ~1 min, ~5 GB RAM)")
+    parser.add_argument("--no-mesh-supp", action="store_true",
+                        help="descriptors only (the snapshot of runs made before SCRs were loaded)")
+    parser.add_argument("--mesh-snapshot-id",
+                        help="default: mesh-<descriptor stem>[-<SCR stem>], e.g. mesh-desc2026-supp2026")
     parser.add_argument("--kg", type=Path, help="start from this KG fixture (e.g. a previous kg_after.json)")
     parser.add_argument("--alignment-policy", type=Path, default=ROOT / "configs" / "alignment_policy.yaml")
-    parser.add_argument("--policy", type=Path, default=ROOT / "configs" / "validation_policy.yaml")
+    parser.add_argument("--policy", type=Path, default=ROOT / "configs" / "validation_policy.agent.yaml",
+                        help="Module 5 policy (default: LLM judge via 9router; configs/validation_policy.yaml = "
+                             "lexical judge baseline, no model call)")
     parser.add_argument("--enrichment-policy", type=Path, default=ROOT / "configs" / "enrichment_policy.yaml")
     parser.add_argument("--evolution-policy", type=Path, default=ROOT / "configs" / "evolution_policy.yaml")
     parser.add_argument("--cycles", type=int, default=1)
@@ -115,15 +131,17 @@ def parse_args():
     parser.add_argument("--auto-accept-tier", action="append", default=[])
     # outputs, caches, caps
     parser.add_argument("--out", type=Path, default=Path("out/live"))
-    parser.add_argument("--llm-cache", type=Path, help="alignment agent answers (default: <out>/llm_cache.json)")
+    parser.add_argument("--llm-cache", type=Path,
+                        help="Module 3 / Module 4 agent answers (default: <out>/llm_cache.json)")
     parser.add_argument("--judge-cache", type=Path, help="LLM judge answers (default: <out>/judge_cache.json)")
     parser.add_argument("--exchange", type=Path,
                         help="live: the alignment agent answers through files in this directory (e.g. a Claude Code "
                              "sub-agent running scripts/exchange_wait.py); each call waits for its answer")
     parser.add_argument("--max-requests", type=int,
-                        help="live: cap on alignment-agent requests, shared across runs (ledger <out>/llm_requests.json)")
+                        help="live: cap on agent requests (Module 3 + 4, and the Module 5 judge unless "
+                             "--max-judge-requests), shared across runs (ledger <out>/llm_requests.json)")
     parser.add_argument("--max-judge-requests", type=int,
-                        help="live: cap on LLM-judge requests, shared across runs (ledger <out>/judge_requests.json)")
+                        help="live: separate cap on LLM-judge requests, shared across runs (ledger <out>/judge_requests.json)")
     args = parser.parse_args()
     if args.mode == "replay" and (args.acquire or args.extraction_runs_per_cycle or args.exchange):
         parser.error("--acquire / --extraction-runs-per-cycle / --exchange need --mode live")
@@ -140,7 +158,8 @@ def main() -> int:
     # ---- Module 1/2 store (read-only in replay)
     store = ModuleStore.open(args.config, args.profile, writable=live,
                              source_ids=set(args.source) if args.source else None,
-                             variants=set(args.extraction_variant) if args.extraction_variant else None)
+                             variants=set(args.extraction_variant) if args.extraction_variant else None,
+                             fetched_after=args.fetched_after)
     try:
         return _run(args, store, live)
     finally:
@@ -158,56 +177,79 @@ def _run(args, store: ModuleStore, live: bool) -> int:
     if not args.mesh_desc_xml.exists():
         print(f"\nMeSH XML not found: {args.mesh_desc_xml} (docs/live-run.md, step 0)")
         return 1
-    mesh_id = args.mesh_snapshot_id or f"mesh-{args.mesh_desc_xml.stem}"
+    supp_xml = None if args.no_mesh_supp else args.mesh_supp_xml
+    if supp_xml is not None and not supp_xml.exists():
+        print(f"\nMeSH SCR XML not found: {supp_xml} (docs/live-run.md, step 0; --no-mesh-supp = descriptors only)")
+        return 1
+    default_id, release = nlm_release_names(args.mesh_desc_xml, supp_xml)
     t0 = time.time()
-    mesh = load_nlm_xml(args.mesh_desc_xml, args.mesh_supp_xml, mesh_snapshot_id=mesh_id,
-                        release_identifier=args.mesh_desc_xml.name)
-    print(f"MeSH {mesh.snapshot_id}: {len(mesh)} records, digest {mesh.manifest.source_digest[:12]} "
-          f"({time.time() - t0:.0f}s)")
+    mesh = load_nlm_xml(args.mesh_desc_xml, supp_xml, mesh_snapshot_id=args.mesh_snapshot_id or default_id,
+                        release_identifier=release)
+    kinds = Counter(r.record_type.value for r in mesh.records())
+    print(f"MeSH {mesh.snapshot_id}: {len(mesh)} records ({', '.join(f'{n} {k}' for k, n in sorted(kinds.items()))}), "
+          f"digest {mesh.manifest.source_digest[:12]} ({time.time() - t0:.0f}s)")
     if args.kg:
         kg_data = json.loads(args.kg.read_text(encoding="utf-8"))
         if kg_data["mesh_snapshot_id"] != mesh.snapshot_id:
-            print(f"--kg is pinned to {kg_data['mesh_snapshot_id']}, not {mesh.snapshot_id}")
+            print(f"--kg is pinned to {kg_data['mesh_snapshot_id']}, not {mesh.snapshot_id}"
+                  + (" (a KG built before SCRs were loaded: add --no-mesh-supp)" if supp_xml else ""))
             return 1
     else:
-        kg_data = {"_note": f"G_0 = projection of {args.mesh_desc_xml.name}; no local layer yet.",
+        kg_data = {"_note": f"G_0 = projection of {release}; no local layer yet.",
                    "revision": 1, "mesh_snapshot_id": mesh.snapshot_id, "mesh_records": kg_mesh_records(mesh),
                    "local_concepts": [], "lexical_terms": [], "descriptions": [], "claims": []}
 
     # ---- Module 3 / Module 5 models: cache first; replay = cache only
     args.out.mkdir(parents=True, exist_ok=True)
     alignment_config = load_alignment_config(args.alignment_policy)
-    adjudicator = client = None
+    enrichment_config = load_policy_config(args.enrichment_policy)
+    # One answer cache and one request ledger (cap) for the Module 3 and Module 4 agents.
+    llm_cache = FileResponseCache(args.llm_cache or args.out / "llm_cache.json")
+
+    def agent_client(endpoint):
+        if not live:
+            return CacheOnlyChatClient()
+        if args.exchange:
+            return ExchangeChatClient(args.exchange, max_answers=args.max_requests or 10**6, wait_seconds=900,
+                                      responder=f"exchange:{endpoint.model}")
+        inner = chat_client_for(endpoint)
+        if args.max_requests is None:
+            return inner
+        return CappedChatClient(inner, max_requests=args.max_requests, ledger_path=args.out / "llm_requests.json")
+
+    adjudicator = client = enrichment_client = None
     if alignment_config.adjudication.kind == "llm_agent":
         try:
-            if not live:
-                client = CacheOnlyChatClient()
-            elif args.exchange:
-                client = ExchangeChatClient(args.exchange, max_answers=args.max_requests or 10**6, wait_seconds=900,
-                                            responder=f"exchange:{alignment_config.adjudication.agent.model}")
-            else:
-                client = build_chat_client(alignment_config.adjudication.agent)
-                if args.max_requests is not None:
-                    client = CappedChatClient(client, max_requests=args.max_requests, ledger_path=args.out / "llm_requests.json")
-                    print(f"alignment agent requests used before this run: {client.used}/{args.max_requests}")
-            adjudicator = build_adjudicator(alignment_config, chat_client=client,
-                                            cache=FileResponseCache(args.llm_cache or args.out / "llm_cache.json"))
+            client = agent_client(alignment_config.adjudication.agent)
+            if isinstance(client, CappedChatClient):
+                print(f"agent requests used before this run: {client.used}/{args.max_requests}")
+            adjudicator = build_adjudicator(alignment_config, chat_client=client, cache=llm_cache)
         except RuntimeError as exc:  # missing API key
             print(f"\n{exc}. Set it, or use --alignment-policy configs/alignment_policy.yaml (rule baseline).")
+            return 1
+    if enrichment_config.agent is not None:
+        try:
+            enrichment_client = agent_client(enrichment_config.agent)
+        except RuntimeError as exc:  # missing API key
+            print(f"\n{exc}. Set it, or use --enrichment-policy configs/enrichment_policy.yaml (rule baseline).")
             return 1
     validation = load_validation_config(args.policy)
     if args.auto_accept_tier:
         validation = ValidationPolicyConfig.model_validate(
             {**validation.model_dump(mode="json"), "enable_auto_accept": True, "auto_accept_trust_tiers": args.auto_accept_tier})
+    # Module 5 agent (LLM judge, V4): its own answer cache; the request cap is shared with Module 3/4
+    # (--max-requests, one ledger) unless --max-judge-requests gives it a separate one.
     judge = judge_client = None
     if validation.judge.kind != "lexical":
-        judge_client = CacheOnlyChatClient() if not live else None
-        if live and args.max_judge_requests is not None:
-            from medevolve.llm import OpenRouterChatClient
-
-            judge_client = CappedChatClient(
-                OpenRouterChatClient(provider=validation.judge.provider, timeout_seconds=validation.judge.request_timeout_seconds),
-                max_requests=args.max_judge_requests, ledger_path=args.out / "judge_requests.json")
+        try:
+            if live and args.max_judge_requests is not None and not args.exchange:
+                judge_client = CappedChatClient(chat_client_for(validation.judge), max_requests=args.max_judge_requests,
+                                                ledger_path=args.out / "judge_requests.json")
+            else:
+                judge_client = agent_client(validation.judge)
+        except RuntimeError as exc:  # missing API key
+            print(f"\n{exc}. Set it, or use --policy configs/validation_policy.yaml (lexical judge, no model call).")
+            return 1
         judge = build_judge(validation.judge, judge_client, FileResponseCache(args.judge_cache or args.out / "judge_cache.json"))
 
     # ---- Module 2 backend (live, only when runs may be executed)
@@ -216,8 +258,11 @@ def _run(args, store: ModuleStore, live: bool) -> int:
         from medevolve.extraction.cli import _backend
 
         backend = _backend(store.profile)
-    print(f"alignment: {alignment_config.adjudication.kind} ({alignment_config.policy_version}) | judge: "
-          f"{validation.judge.kind} | auto-accept: {validation.enable_auto_accept} | review: {args.review} | "
+    print(f"alignment: {alignment_config.adjudication.kind} ({alignment_config.policy_version}) | enrichment: "
+          f"{'agent ' + enrichment_config.agent.model if enrichment_config.agent else 'rules'} "
+          f"({enrichment_config.policy_version}) | judge: "
+          f"{'llm ' + str(validation.judge.model) if validation.judge.kind == 'llm' else 'lexical'} "
+          f"({validation.policy_version}) | auto-accept: {validation.enable_auto_accept} | review: {args.review} | "
           f"cycles: {args.cycles} | M1: {', '.join(args.acquire) or 'off'} | M2 runs/cycle: "
           f"{args.extraction_runs_per_cycle if live else 0}"
           f"{' (stored responses replayed first)' if backend is not None and not args.no_response_reuse else ''}\n")
@@ -236,8 +281,9 @@ def _run(args, store: ModuleStore, live: bool) -> int:
 
     runner = make_runner(
         kg_data, Variant.FULL, validation_config=validation, extractor=PrecomputedExtractor([]), aligner=live_aligner,
-        enrichment_config=load_policy_config(args.enrichment_policy),
+        enrichment_config=enrichment_config,
         evolution_config=load_evolution_config(args.evolution_policy), mesh=mesh, judge=judge,
+        enrichment_chat_client=enrichment_client, enrichment_cache=llm_cache,
     )
     pipeline = CyclePipeline(
         store, runner, acquire_sources=args.acquire if live else [], acquire_mode=args.acquire_mode,
@@ -292,11 +338,18 @@ def _run(args, store: ModuleStore, live: bool) -> int:
     if isinstance(client, CacheOnlyChatClient) and client.misses:
         print(f"alignment agent: {client.misses} cache miss(es) in replay -> rule verdict + review (run --mode live to ask the model)")
     if isinstance(judge_client, CacheOnlyChatClient) and judge_client.misses:
-        print(f"LLM judge: {judge_client.misses} cache miss(es) in replay")
+        print(f"LLM judge: {judge_client.misses} cache miss(es) in replay -> verdict ERROR -> PENDING_REVIEW "
+              "(run --mode live to ask the model)")
     if isinstance(client, ExchangeChatClient):
         print(f"alignment agent answers (file exchange): {len(client.answered())}/{args.max_requests or '-'}")
-    if isinstance(client, CappedChatClient):
-        print(f"alignment agent requests used: {client.used}/{args.max_requests} (ledger {client.path})")
+    if isinstance(enrichment_client, CacheOnlyChatClient) and enrichment_client.misses:
+        print(f"enrichment agent: {enrichment_client.misses} cache miss(es) in replay -> rule decision (AGENT_UNAVAILABLE)")
+    shared = [c for c in (client, enrichment_client, judge_client)
+              if isinstance(c, CappedChatClient) and c.path == args.out / "llm_requests.json"]
+    if shared:
+        print(f"agent requests used (Module 3 + 4 + 5): {shared[0].used}/{args.max_requests} (ledger {shared[0].path})")
+    if isinstance(judge_client, CappedChatClient) and judge_client not in shared:
+        print(f"LLM judge requests used: {judge_client.used}/{args.max_judge_requests} (ledger {judge_client.path})")
     if backend is not None:
         backend.close()
 

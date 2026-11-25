@@ -8,14 +8,12 @@ import httpx
 import pytest
 import yaml
 
-from medevolve.extraction.budget import BudgetLedger, PILOT_ID, request_reservation
+from medevolve.extraction.budget import BudgetLedger, request_reservation
 from medevolve.extraction.errors import ExtractionError
 from medevolve.extraction.execution import ExecutionStore
-from medevolve.extraction.models import ExtractionResult
 from medevolve.extraction.reporting import export_result, replay, verify_result
 from medevolve.extraction.runtime import BaselineRuntime
 from medevolve.extraction import cli
-from medevolve.ingestion.models import digest
 from .provider_double import ProviderDouble, prose_input
 from .support import prepared
 import tests.support.environment as environment

@@ -6,7 +6,6 @@ import re
 import unicodedata
 from importlib.metadata import version
 from pathlib import Path
-from urllib.parse import urljoin
 
 from charset_normalizer import from_bytes
 from lxml import etree, html

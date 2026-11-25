@@ -26,6 +26,7 @@ include = ["medevolve*"]
 "medevolve.extraction" = ["prompts/*.txt", "prompts/*.json", "rules/*.yaml", "ui/*.html"]
 "medevolve.validation" = ["prompts/*.txt"]
 "medevolve.alignment" = ["prompts/*.txt"]
+"medevolve.enrichment" = ["prompts/*.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

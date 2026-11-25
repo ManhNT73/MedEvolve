@@ -9,10 +9,10 @@ silently replayed under a different policy.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 from medevolve.domain.enums import RESOLVABLE_MAPPING_TYPES, Language, MappingType
 from medevolve.domain.hashing import stable_hash
@@ -107,6 +107,9 @@ class AgentConfig(_Strict):
     max_output_tokens: int = Field(default=900, ge=100)
     prompt_version: str = "alignment-agent-v1"
     request_timeout_seconds: float = Field(default=60, gt=0, le=180)
+    # OpenAI-compatible routers: sent as `reasoning_effort` (9router -> Gemini thinking level; "low" = no
+    # reasoning tokens on gemini-3.8-flash, "none" is refused). None = not sent, and not in the dump/hash.
+    reasoning_effort: Literal["low", "medium", "high"] | None = None
     # Model calls per mention, including SEARCH steps and one repair of an invalid answer.
     max_steps: int = Field(default=3, ge=1, le=6)
     max_queries_per_search: int = Field(default=3, ge=1, le=5)
@@ -116,6 +119,14 @@ class AgentConfig(_Strict):
     max_scope_note_chars: int = Field(default=300, ge=0, le=2000)
     # Hard cap on model calls for one service instance (one batch). None = no cap.
     max_model_calls_per_batch: int | None = Field(default=200, ge=1)
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_reasoning(self, handler: Any) -> dict[str, Any]:
+        # Unset = dumps (and hashes) exactly as before the field existed.
+        data = handler(self)
+        if data.get("reasoning_effort") is None:
+            data.pop("reasoning_effort", None)
+        return data
 
 
 class AdjudicationConfig(_Strict):

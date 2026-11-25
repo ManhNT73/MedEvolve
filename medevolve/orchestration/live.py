@@ -67,11 +67,14 @@ class StoreView:
 
 class ModuleStore:
     def __init__(self, state: Any, artifacts: Any, experiment: Any, profile: Any, *,
-                 source_ids: set[str] | None = None, variants: set[str] | None = None):
+                 source_ids: set[str] | None = None, variants: set[str] | None = None,
+                 fetched_after: str | None = None):
+        """`fetched_after` (ISO timestamp): only versions fetched at or after it are handed off or extracted
+        (e.g. a run that must not touch documents acquired before it started)."""
         from medevolve.extraction.repository import ExtractionRepository
 
         self.state, self.artifacts, self.experiment, self.profile = state, artifacts, experiment, profile
-        self.source_ids, self.variants = source_ids, variants
+        self.source_ids, self.variants, self.fetched_after = source_ids, variants, fetched_after
         self.repository = ExtractionRepository(state, artifacts)
         self.acquisition_pipeline: Any = None  # Module 1 `Pipeline`, created on first `acquire`
 
@@ -124,6 +127,8 @@ class ModuleStore:
             if self.source_ids and row["source_id"] not in self.source_ids:
                 continue
             payload = json.loads(row["payload"])
+            if self.fetched_after and payload["fetched_at"] < self.fetched_after:
+                continue
             version_id = row["document_version_id"]
             runs = runs_of.get(version_id, [])
             completed = next((r for r in runs if r["status"] == "COMPLETED"), None)
@@ -222,12 +227,47 @@ class ModuleStore:
                 "lifecycle_events": lifecycle["processed_event_ids"]}
 
     def runnable(self, version_ids: set[str] | None = None) -> list[dict]:
-        rows = self.state.rows(
-            "SELECT run_id, document_version_id, variant, checkpoint FROM extraction_runs WHERE status IN "
-            f"({','.join('?' * len(RUNNABLE))}) AND (lease_owner IS NULL OR lease_until<=?) ORDER BY created_at, run_id",
-            (*RUNNABLE, self.repository.clock()))
-        return [r for r in rows if (version_ids is None or r["document_version_id"] in version_ids)
-                and (not self.variants or r["variant"] in self.variants)]
+        """Runs this store's profile may execute now, oldest first (see `_classify_runnable`)."""
+        return self._classify_runnable(version_ids)[0]
+
+    def _classify_runnable(self, version_ids: set[str] | None = None) -> tuple[list[dict], list[dict]]:
+        """(eligible, skipped) among the unfinished runs (PLANNED/RUNNING/RETRY_WAIT, lease free).
+
+        A run is pinned to the profile it was planned with; the runtime refuses any other
+        (`EXTRACTION_PROFILE_CHANGED`). Such runs are skipped here, otherwise a run left over from an earlier
+        profile would take the slot of a runnable one in every cycle. Among the runs of one version under
+        this profile, only the highest generation is eligible: a reprocess supersedes its ancestors.
+        Generations are compared within the profile only, so the first run of a new profile is not
+        blocked by a higher generation planned under an older one.
+        """
+        from medevolve.extraction.repository import profile_hash
+
+        rows = [r for r in self.state.rows(
+            "SELECT run_id, document_version_id, variant, generation, profile_hash, status, lease_owner, lease_until, "
+            "checkpoint FROM extraction_runs ORDER BY created_at, run_id")
+            if (version_ids is None or r["document_version_id"] in version_ids)
+            and (not self.variants or r["variant"] in self.variants)]
+        expected = {v: profile_hash(self.profile, v) for v in {r["variant"] for r in rows}}
+        newest: dict[tuple[str, str], int] = {}
+        for r in rows:
+            if r["profile_hash"] == expected[r["variant"]]:
+                key = (r["document_version_id"], r["profile_hash"])
+                newest[key] = max(newest.get(key, -1), r["generation"])
+        now = self.repository.clock()
+        eligible, skipped = [], []
+        for r in rows:
+            if r["status"] not in RUNNABLE or (r["lease_owner"] and r["lease_until"] and r["lease_until"] > now):
+                continue
+            if r["profile_hash"] != expected[r["variant"]]:
+                reason = "EXTRACTION_PROFILE_CHANGED"
+            elif r["generation"] < newest[(r["document_version_id"], r["profile_hash"])]:
+                reason = f"SUPERSEDED_BY_GENERATION_{newest[(r['document_version_id'], r['profile_hash'])]}"
+            else:
+                eligible.append(r)
+                continue
+            skipped.append({"extraction_run_id": r["run_id"], "document_version_id": r["document_version_id"],
+                            "variant": r["variant"], "status": f"SKIPPED:{reason}", "calls": 0, "reused_calls": 0})
+        return eligible, skipped
 
     def execute(self, backend: Any, *, version_ids: set[str] | None = None, max_runs: int = 1,
                 reuse_responses: bool = True) -> list[dict[str, Any]]:
@@ -236,14 +276,21 @@ class ModuleStore:
         With `reuse_responses`, a run that has no reuse setting yet replays validated responses already in
         the store for identical requests (`reuse.py`, scope "store"; zero cost, `accounting_status=REUSED`)
         and only calls the model on a miss. The profile's per-run budget caps the calls.
+
+        Runs of another profile and superseded generations are reported as `SKIPPED:<reason>`; they and runs
+        the runtime refuses before starting (`NOT_RUN:<code>`) do not use up `max_runs`.
         """
         from medevolve.extraction.adaptive import AdaptiveRuntime
         from medevolve.extraction.errors import ExtractionError
         from medevolve.extraction.runtime import BaselineRuntime
 
         self._require_writable()
-        out: list[dict[str, Any]] = []
-        for row in self.runnable(version_ids)[:max(0, max_runs)]:
+        eligible, skipped = self._classify_runnable(version_ids)
+        out: list[dict[str, Any]] = list(skipped)
+        executed = 0
+        for row in eligible:
+            if executed >= max(0, max_runs):
+                break
             run_id = row["run_id"]
             if reuse_responses and not json.loads(row["checkpoint"] or "{}").get("reuse_lineage"):
                 with self.state.transaction():
@@ -254,8 +301,9 @@ class ModuleStore:
                 report = runtime_type(self.repository, self.profile, backend).run(run_id)
             except ExtractionError as exc:
                 out.append({"extraction_run_id": run_id, "document_version_id": row["document_version_id"],
-                            "status": f"NOT_RUN:{exc.code}"})
+                            "variant": row["variant"], "status": f"NOT_RUN:{exc.code}", "calls": 0, "reused_calls": 0})
                 continue
+            executed += 1
             budget = report.get("budget") or {}
             out.append({"extraction_run_id": run_id, "document_version_id": row["document_version_id"],
                         "variant": row["variant"], "status": report["status"], "calls": budget.get("calls", 0),

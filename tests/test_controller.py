@@ -155,3 +155,102 @@ def test_b1_fixed_plan_uses_one_model_call(lab):
     model = OneShotModel()
     assert run_agent(pipeline, run, controller=model)["status"] == "COMPLETED_SCOPE"
     assert model.calls == 1
+
+
+def test_document_quota_stops_the_run_and_leaves_due_urls_for_later(lab):
+    """limits.max_new_versions: the run ends as BUDGET_EXHAUSTED (DOCUMENT_QUOTA_REACHED) once it has created
+    that many versions while due URLs remain; the rest stay PENDING in the frontier."""
+    env, pipeline, source, _ = lab
+    source.policy.limits.max_new_versions = 1
+    pipeline.register(source)
+    run = pipeline.create_run(source.source_id, variant="ACQ-Full")
+    model = ObservingModel(pipeline, [
+        {"action": "DISCOVER_URLS", "channel": "rss", "endpoint": env.base + "/feed/vi"},
+        {"action": "RUN_BATCH", "max_documents": 10},
+    ])
+    model_decide = model.decide
+
+    def decide(run_id):  # after discovery, a second due URL ranked below the real article
+        if len(model.observations) == 1:
+            now = pipeline.clock()
+            pipeline.state.db.execute(
+                "INSERT INTO url_frontier(frontier_id,source_id,normalized_url,url_role,discovery_method,first_seen_at,"
+                "last_seen_at,next_fetch_at,priority) VALUES('url_extra',?,?, 'ARTICLE','rss',?,?,?,-1)",
+                (source.source_id, env.base + "/vi/article?extra=1", now, now, now))
+        return model_decide(run_id)
+
+    model.decide = decide
+    result = run_agent(pipeline, run, controller=model)
+    assert result["status"] == "BUDGET_EXHAUSTED"
+    batch = json.loads(pipeline.state.rows("SELECT observation FROM acquisition_actions ORDER BY created_at")[-1]["observation"])
+    assert batch["measured_changes"]["error_code"] == "DOCUMENT_QUOTA_REACHED"
+    assert [o["result_code"] for o in batch["measured_changes"]["outcomes"]] == ["VERSION_CREATED"]
+    assert pipeline.state.one("SELECT status FROM url_frontier WHERE frontier_id='url_extra'")["status"] == "PENDING"
+
+
+def test_document_quota_without_due_urls_lets_the_run_complete(lab):
+    env, pipeline, source, _ = lab
+    source.policy.limits.max_new_versions = 1
+    pipeline.register(source)
+    run = pipeline.create_run(source.source_id, variant="ACQ-Full")
+    model = ObservingModel(pipeline, [
+        {"action": "DISCOVER_URLS", "channel": "rss", "endpoint": env.base + "/feed/vi"},
+        {"action": "RUN_BATCH", "max_documents": 10},
+        {"action": "STOP_RUN", "status": "COMPLETED_SCOPE"},
+    ])
+    assert run_agent(pipeline, run, controller=model)["status"] == "COMPLETED_SCOPE"
+
+
+def test_controller_on_a_router_endpoint(lab, monkeypatch):
+    """base_url_env/api_key_env: OpenAI-compatible router; OpenRouter-only fields are not sent."""
+    env, pipeline, source, _ = lab
+    monkeypatch.setenv("ROUTER_KEY", "router-key")
+    pipeline.experiment.limits.max_cost_usd = 1
+    pipeline.experiment.llm = LLMConfig(model="bio", provider="9router", base_url_env="ROUTER_URL", api_key_env="ROUTER_KEY",
+                                        max_cost_usd=1, input_price_per_million=1, output_price_per_million=2,
+                                        tool_choice_mode="auto", send_parallel_tool_calls=False)
+    run = pipeline.create_run(source.source_id, variant="ACQ-Full")
+    draft = ControllerDraft(action={"action": "REQUEST_REVIEW", "reason": "Example"}, reason_code="TEST", decision_summary="Test response", expected_postcondition="review queued", objective="Fixture acquisition", discovery_channels=["rss"], completion_checks=["frontier empty"])
+
+    def handle(request):
+        assert request.headers["Authorization"] == "Bearer router-key"
+        if request.method == "GET":  # a router lists model ids without supported_parameters
+            return httpx.Response(200, json={"data": [{"id": "bio"}]})
+        body = json.loads(request.content)
+        assert "provider" not in body and "usage" not in body and body["stream"] is False
+        tools = json.dumps(body["tools"])
+        assert "discriminator" not in tools and "\"const\"" not in tools and "$ref" not in tools
+        return httpx.Response(200, json={"choices": [{"message": {"tool_calls": [{"function": {"name": "take_action", "arguments": canonical(draft.model_dump()).decode()}}]}}], "usage": {"total_tokens": 100}})
+
+    controller = OpenRouterController(pipeline, client=httpx.Client(base_url="http://router.test/v1", transport=httpx.MockTransport(handle)))
+    assert controller.custom_endpoint
+    assert controller.decide(run)[0] == draft
+    controller.close()
+
+
+def test_controller_on_a_router_refuses_an_unlisted_model(lab, monkeypatch):
+    env, pipeline, source, _ = lab
+    monkeypatch.setenv("ROUTER_KEY", "router-key")
+    pipeline.experiment.llm = LLMConfig(model="bio", provider="9router", base_url="http://router.test/v1", api_key_env="ROUTER_KEY",
+                                        max_cost_usd=1, input_price_per_million=1, output_price_per_million=2)
+    client = httpx.Client(base_url="http://router.test/v1", transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"data": [{"id": "other"}]})))
+    controller = OpenRouterController(pipeline, client=client)
+    with pytest.raises(AcquisitionError) as exc:
+        controller.preflight()
+    assert exc.value.code == "MODEL_NOT_AVAILABLE"
+    controller.close()
+
+
+def test_baseline_stops_at_the_document_quota(lab):
+    env, pipeline, source, _ = lab
+    source.policy.limits.max_new_versions = 1
+    pipeline.register(source)
+    run = pipeline.create_run(source.source_id, variant="ACQ-B0")
+    pipeline.state.db.execute(  # a second due URL ranked below the fixture article
+        "INSERT INTO url_frontier(frontier_id,source_id,normalized_url,url_role,discovery_method,first_seen_at,"
+        "last_seen_at,next_fetch_at,priority) VALUES('url_extra',?,?,'ARTICLE','rss','0','0','0',-1)",
+        (source.source_id, env.base + "/vi/article?extra=1"))
+    result = pipeline.baseline(run)
+    assert result["status"] == "BUDGET_EXHAUSTED"
+    assert json.loads(result["result"])["error_code"] == "DOCUMENT_QUOTA_REACHED"
+    assert pipeline.state.one("SELECT status FROM url_frontier WHERE frontier_id='url_extra'")["status"] == "PENDING"

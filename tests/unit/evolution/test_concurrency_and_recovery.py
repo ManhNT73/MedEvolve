@@ -211,7 +211,8 @@ def test_claim_endpoints_must_still_exist():
     ext.claim("c1", "m1", "HAS_SYMPTOM", "m2")
     claim = one(pl.enrich(ext, [alignment("m1", "EXACT", DENGUE), alignment("m2", "EXACT", FEVER)]),
                 UpdateAction.ENRICH_CLAIM)
-    pl.graph.state.nodes[("MeSHRecord", FEVER)]["record_status"] = "OBSOLETE"
+    nodes = pl.graph.state.nodes
+    nodes[("MeSHRecord", FEVER)] = {**nodes[("MeSHRecord", FEVER)], "record_status": "OBSOLETE"}
     with pytest.raises(PatchConflict) as exc:
         PatchBuilder(pl.graph.state, pl.upstream).build(claim, update_event_id="e", validation_run_id="r")
     assert exc.value.codes == ["CLAIM_OBJECT_NOT_IN_GRAPH"]

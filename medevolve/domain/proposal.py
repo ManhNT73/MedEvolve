@@ -107,6 +107,9 @@ class ClaimQualifier(ContractModel):
 
 
 class EnrichClaimPayload(ContractModel):
+    """New claim information object about `subject_ref` (local-layer-design.md §2): the conditions
+    of the source statement (polarity, modality, qualifiers) are kept, never dropped."""
+
     subject_ref: Ref
     predicate: str
     object_ref: Ref
@@ -124,11 +127,16 @@ class EnrichClaimPayload(ContractModel):
     related_claim_ids: list[str] = Field(default_factory=list)
     # Same S/P/O and qualifiers, different polarity: POTENTIALLY_CONFLICTING (§14.3).
     conflicting_claim_ids: list[str] = Field(default_factory=list)
+    # Language of the source statement: every local concept the claim references must share it
+    # (VI–VI / ZH–ZH); MeSH concepts are reachable from both (VI–EN / ZH–EN).
+    language: Language
     origin: Origin = "MEDEVOLVE"
 
 
 class CreateProvisionalPayload(ContractModel):
-    """New LocalConcept(status=PROVISIONAL) + its label term. Candidate mappings stay unconfirmed."""
+    """New LocalConcept(status=PROVISIONAL) in the MeSH-compatible local record structure
+    (Record -> Concepts[] -> Terms[], local-layer-design.md §3) + its label term. Candidate mappings
+    stay unconfirmed; only MeSH concepts or local concepts of the same language are kept."""
 
     proposed_local_concept_id: str = Field(pattern=r"^MEDE:LC:[0-9a-f-]{36}$")
     preferred_label: str
@@ -259,6 +267,15 @@ class UpdateProposal(ContractModel):
         """Paper change type (LINK / ENRICH / CREATE / MERGE); None for non-mutating outcomes."""
         entity = self.payload.get("entity_ref") if self.action is UpdateAction.ATTACH_EVIDENCE else None
         return change_type_of(self.action, RefKind(entity["kind"]) if entity else None)
+
+    @property
+    def output_group(self):
+        """local-layer-design.md: information object (alias/description/claim) or local concept graph
+        (new concept, relation, merge); None for non-mutating outcomes."""
+        from medevolve.domain.local_layer import output_group_of
+
+        entity = self.payload.get("entity_ref") if self.action is UpdateAction.ATTACH_EVIDENCE else None
+        return output_group_of(self.action, RefKind(entity["kind"]) if entity else None)
 
     @property
     def anchors(self) -> list[str]:

@@ -12,7 +12,7 @@ from medevolve.domain.evolution import ApplyOutcome, EdgeKey, EdgeType, NodeKey,
 from medevolve.domain.refs import Ref
 from medevolve.evolution import MeshSyncService
 from medevolve.mesh import kg_mesh_records, mesh_snapshot_from_data
-from medevolve.persistence.graph_memory import InMemoryGraphStore
+from medevolve.persistence.graph_memory import GraphSnapshot, InMemoryGraphStore
 from medevolve.persistence.memory import InMemoryKGSnapshot, InMemoryOutbox, InMemoryUpdateEventRepository
 
 FIXTURES = Path(__file__).resolve().parents[2] / "fixtures"
@@ -151,3 +151,19 @@ def test_graph_history_reconstructs_every_revision():
         pl.graph.state_at(KG_REVISION - 1)
     base = copy.deepcopy(pl.graph.to_fixture(KG_REVISION))
     assert base["lexical_terms"] == []
+
+
+def test_official_layer_is_shared_read_only_and_copied_on_write():
+    _, graph, _, _, _ = _synced_graph()
+    state, fork = graph.state, graph.state.copy()
+    assert fork.nodes.official is state.nodes.official  # MeSH (~1M entries with SCRs) is not deep-copied
+    key = (NodeLabel.MESH_RECORD.value, COLD)
+    with pytest.raises(TypeError):
+        state.nodes[key]["record_status"] = "OBSOLETE"  # in-place edits of official records fail at once
+    token = state.official_token
+    fork.nodes[key] = {**fork.nodes[key], "record_status": "OBSOLETE"}  # what a MeSH import does
+    assert fork.official_token != token and state.official_token == token
+    assert state.nodes[key]["record_status"] == "ACTIVE"
+    cold = Ref(kind=RefKind.MESH_RECORD, id=COLD)
+    assert graph.snapshot().concept_exists(cold)
+    assert not GraphSnapshot(fork).concept_exists(cold)  # the cached official index follows the version

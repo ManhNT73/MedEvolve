@@ -14,7 +14,7 @@ from .discovery import Discovery
 from .models import (Action, AcquisitionDecision, AcquisitionManifest, AcquisitionPlan,
                      DocumentVersionCreated, Source, SourceAdapter, ToolObservation,
                      canonical, digest, uid, utcnow)
-from .network import AcquisitionError, Budget, Fetcher, normalize_url, render
+from .network import AcquisitionError, Budget, Fetcher, PolicyGuard, normalize_url, render
 from .parsing import (chunks, content_hash, html_tree, node_text, normalize_blocks,
                       parse_document, parser_version, select, verify_locators)
 
@@ -142,7 +142,8 @@ class Pipeline:
             raise AcquisitionError("SOURCE_ONBOARDING_REQUIRED")
         limits = self.experiment.limits.model_dump()
         for key, value in source.policy.limits.model_dump().items():
-            limits[key] = min(limits[key], value)
+            # None = no cap on that side (max_new_versions); otherwise the stricter limit wins.
+            limits[key] = value if limits[key] is None else limits[key] if value is None else min(limits[key], value)
         if variant != "ACQ-B0" and self.experiment.llm:
             limits["max_cost_usd"] = min(limits["max_cost_usd"], self.experiment.llm.max_cost_usd)
         config = {"source": source.model_dump(), "experiment": self.experiment.model_dump(), "effective_limits": limits}
@@ -432,7 +433,11 @@ class Pipeline:
         run = self.run(run_id)
         checkpoint = self.checkpoint(run_id)
         rows = self.state.rows("SELECT * FROM url_frontier WHERE source_id=? AND next_fetch_at<=? AND status NOT IN ('OUT_OF_SCOPE','CRAWL_TRAP','ACCESS_BLOCKED') ORDER BY priority DESC,next_fetch_at,first_seen_at", (run["source_id"], self.clock()))
-        return [r for r in rows if r["frontier_id"] not in checkpoint["processed_frontier"]][:limit]
+        # The run's locked policy decides what is due: URLs discovered under an earlier, wider scope stay in
+        # the frontier (history) but are not fetched while they are outside it.
+        guard = PolicyGuard(self.locked_source(run_id))
+        return [r for r in rows if r["frontier_id"] not in checkpoint["processed_frontier"]
+                and guard.in_scope(r["normalized_url"], discovery=r["url_role"] in {"LISTING", "DISCOVERY_ENDPOINT"})][:limit]
 
     def batch(self, run_id, maximum):
         run = self.run(run_id)
@@ -440,8 +445,12 @@ class Pipeline:
         adapter, _ = self.adapter(source.source_id, run["adapter_id"])
         fetcher = self.fetcher(run_id)
         outcomes, artifacts = [], []
+        quota = json.loads(run["config"])["effective_limits"].get("max_new_versions")
+        quota_reached = False
         try:
             for frontier in self.due_frontier(run_id, maximum):
+                if quota is not None and self.checkpoint(run_id).get("versions_created", 0) >= quota:
+                    break
                 adapter = self.select_adapter(run_id, frontier["normalized_url"])
                 retry_delay = 3600
                 self.state.db.execute("UPDATE url_frontier SET status='FETCHING',claimed_run_id=?,attempt_no=attempt_no+1 WHERE frontier_id=?", (run_id, frontier["frontier_id"]))
@@ -485,11 +494,21 @@ class Pipeline:
                 checkpoint = self.checkpoint(run_id)
                 checkpoint["processed_frontier"].append(frontier["frontier_id"])
                 checkpoint.get("pending_fetches", {}).pop(frontier["frontier_id"], None)
+                if outcome == "VERSION_CREATED":
+                    checkpoint["versions_created"] = checkpoint.get("versions_created", 0) + 1
                 self.save_checkpoint(run_id, checkpoint)
                 outcomes.append({"frontier_id": frontier["frontier_id"], "url": frontier["normalized_url"], "result_code": outcome})
+            # Quota reached with due URLs left: the run must stop (they wait for a later run). If nothing is
+            # left, the run finishes normally (STOP_RUN COMPLETED_SCOPE is verified as usual).
+            if quota is not None and self.checkpoint(run_id).get("versions_created", 0) >= quota and self.due_frontier(run_id, 1):
+                quota_reached = True
         finally:
             fetcher.close()
-        return {"outcomes": outcomes, "artifact_refs": artifacts, "processed": len(outcomes), "accepted": sum(o["result_code"] in {"VERSION_CREATED", "UNCHANGED", "SOURCE_REVERT"} for o in outcomes)}
+        result = {"outcomes": outcomes, "artifact_refs": artifacts, "processed": len(outcomes), "accepted": sum(o["result_code"] in {"VERSION_CREATED", "UNCHANGED", "SOURCE_REVERT"} for o in outcomes)}
+        if quota_reached:
+            # The run's document quota is a budget: the run ends, due URLs wait for a later run.
+            result.update({"error_code": "DOCUMENT_QUOTA_REACHED", "max_new_versions": quota, "verified_terminal_status": "BUDGET_EXHAUSTED"})
+        return result
 
     def observe(self, run_id):
         run = self.run(run_id)
@@ -692,6 +711,8 @@ class Pipeline:
                     return self.finish(run_id, "BUDGET_EXHAUSTED")
                 if obs.result_code != "OK":
                     return self.finish(run_id, "FAILED", obs.measured_changes)
+                if terminal := obs.measured_changes.get("verified_terminal_status"):  # e.g. DOCUMENT_QUOTA_REACHED
+                    return self.finish(run_id, terminal, {"error_code": obs.measured_changes.get("error_code")})
             observed = self.observe(run_id)
             status = "REVIEW_REQUIRED" if observed["reviews"] or observed["obligations"] else "COMPLETED_SCOPE"
             return self.finish(run_id, status)

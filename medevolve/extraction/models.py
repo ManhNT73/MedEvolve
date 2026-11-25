@@ -460,6 +460,10 @@ class FinalizeArgs(Contract):
     unit_ledger_hash: Hash
 
 
+# Argument contract of each controller action (ControllerDraft.action_arguments; the router tool schema).
+CONTROLLER_ARGUMENTS = {"INSPECT_UNIT": UnitArgs, "GET_CONTEXT": ContextArgs, "EXTRACT_RECORDS": ExtractArgs, "RESOLVE_SPANS": DraftArgs, "CHECK_RECORDS": DraftArgs, "REPAIR_RECORDS": RepairArgs, "SPLIT_UNIT": UnitArgs, "REQUEST_REVIEW": ReviewArgs, "FINISH_UNIT": FinishArgs, "FINALIZE_RUN": FinalizeArgs}
+
+
 class ControllerDraft(Contract):
     action: Literal["INSPECT_UNIT", "GET_CONTEXT", "EXTRACT_RECORDS", "RESOLVE_SPANS", "CHECK_RECORDS", "REPAIR_RECORDS", "SPLIT_UNIT", "REQUEST_REVIEW", "FINISH_UNIT", "FINALIZE_RUN"]
     arguments: UnitArgs | ContextArgs | ExtractArgs | DraftArgs | RepairArgs | FinishArgs | ReviewArgs | FinalizeArgs
@@ -469,7 +473,7 @@ class ControllerDraft(Contract):
 
     @model_validator(mode="after")
     def action_arguments(self):
-        expected = {"INSPECT_UNIT": UnitArgs, "GET_CONTEXT": ContextArgs, "EXTRACT_RECORDS": ExtractArgs, "RESOLVE_SPANS": DraftArgs, "CHECK_RECORDS": DraftArgs, "REPAIR_RECORDS": RepairArgs, "SPLIT_UNIT": UnitArgs, "REQUEST_REVIEW": ReviewArgs, "FINISH_UNIT": FinishArgs, "FINALIZE_RUN": FinalizeArgs}[self.action]
+        expected = CONTROLLER_ARGUMENTS[self.action]
         if type(self.arguments) is not expected:
             raise ValueError("ACTION_ARGUMENTS_MISMATCH")
         return self

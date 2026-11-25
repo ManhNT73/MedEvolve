@@ -12,6 +12,9 @@ the checks only read the projection and the upstream records.
   document version: missing text, 0 <= b < e <= L_x violated, or the quote hash no longer matches.
 * REDIRECT_INCONSISTENT — a retired (MERGED) local concept has no single redirect to a live concept,
   a redirect chain loops, or active content still references a retired concept.
+* LANGUAGE_SCOPE_VIOLATED — an active local edge crosses the language scope (local-layer-design.md §4):
+  an alias/description/claim attached to a local concept of another language, or a relation, candidate
+  match or merge redirect between local concepts of different languages.
 """
 
 from __future__ import annotations
@@ -32,7 +35,7 @@ from medevolve.domain.evolution import (
 from medevolve.domain.hashing import sha256_hex
 from medevolve.domain.ports import UpstreamRecords
 from medevolve.evolution.statements import Statement, official_statements
-from medevolve.persistence.graph_memory import GraphState
+from medevolve.persistence.graph_memory import GraphState, official_cached
 
 _VISIBLE = {s.value for s in VISIBLE_STATUSES}
 _OFFICIAL_EDGE_TYPES = {e.value for e in OFFICIAL_EDGES}
@@ -65,15 +68,23 @@ def check_mesh_immutability(state: GraphState, baseline: frozenset[Statement]) -
 
 
 def check_layer_disjoint(state: GraphState) -> list[InvariantViolation]:
+    """Official entries are checked once per official layer (read-only between MeSH imports)."""
+    return [*official_cached(state, "layer_overlap", lambda: _check_layer_disjoint(state, official=True)),
+            *_check_layer_disjoint(state, official=False)]
+
+
+def _check_layer_disjoint(state: GraphState, *, official: bool) -> list[InvariantViolation]:
+    nodes = state.nodes.official if official else state.nodes.local
+    edges = state.edges.official if official else state.edges.local
     out = []
-    for (label, nid), props in state.nodes.items():
+    for (label, nid), props in nodes.items():
         lbl = NodeLabel(label)
         if lbl in OFFICIAL_LABELS:
             if props.get("origin") != "NLM":
                 out.append(InvariantViolation("LAYER_OVERLAP", f"{label}:{nid}", {"origin": props.get("origin")}))
         elif lbl not in PROVENANCE_LABELS and props.get("origin") != "MEDEVOLVE":
             out.append(InvariantViolation("LAYER_OVERLAP", f"{label}:{nid}", {"origin": props.get("origin")}))
-    for (etype, src, tgt), props in state.edges.items():
+    for (etype, src, tgt), props in edges.items():
         if etype in _OFFICIAL_EDGE_TYPES:
             if props.get("origin") != "NLM":
                 out.append(InvariantViolation("LAYER_OVERLAP", f"{etype}:{src[1]}->{tgt[1]}",
@@ -90,7 +101,7 @@ def check_layer_disjoint(state: GraphState) -> list[InvariantViolation]:
 def check_anchor_validity(state: GraphState, upstream: UpstreamRecords) -> list[InvariantViolation]:
     out = []
     cited: set[str] = set()
-    for (label, nid), props in state.nodes.items():
+    for (label, nid), props in state.nodes.local.items():
         if NodeLabel(label) in OFFICIAL_LABELS or NodeLabel(label) in PROVENANCE_LABELS or props.get("seeded"):
             continue
         if props.get("record_status", "ACTIVE") in _VISIBLE:
@@ -115,12 +126,12 @@ def check_anchor_validity(state: GraphState, upstream: UpstreamRecords) -> list[
 def check_redirect_consistency(state: GraphState) -> list[InvariantViolation]:
     out = []
     retired: dict[str, dict[str, Any]] = {
-        nid: props for (label, nid), props in state.nodes.items()
+        nid: props for (label, nid), props in state.nodes.local.items()
         if label == NodeLabel.LOCAL_CONCEPT.value and props.get("record_status") == RecordStatus.MERGED.value
     }
     for nid, props in retired.items():
         key = (NodeLabel.LOCAL_CONCEPT.value, nid)
-        redirects = [tgt for (etype, src, tgt), ep in state.edges.items()
+        redirects = [tgt for (etype, src, tgt), ep in state.edges.local.items()
                      if etype == EdgeType.SUPERSEDED_BY.value and src == key and ep.get("record_status") in _VISIBLE]
         if len(redirects) != 1 or redirects[0][1] != props.get("merged_into"):
             out.append(InvariantViolation("REDIRECT_INCONSISTENT", nid, {"redirects": [r[1] for r in redirects],
@@ -137,13 +148,13 @@ def check_redirect_consistency(state: GraphState) -> list[InvariantViolation]:
             final = state.nodes.get((NodeLabel.LOCAL_CONCEPT.value, current)) or {}
             if final.get("record_status") not in _VISIBLE:
                 out.append(InvariantViolation("REDIRECT_INCONSISTENT", nid, {"reason": "dangling", "to": current}))
-    for (etype, src, tgt), ep in state.edges.items():
+    for (etype, src, tgt), ep in state.edges.local.items():
         if etype in _REFERENCING and ep.get("record_status") in _VISIBLE:
             for end in (src, tgt):
                 if end[0] == NodeLabel.LOCAL_CONCEPT.value and end[1] in retired:
                     out.append(InvariantViolation("REDIRECT_INCONSISTENT", f"{etype}:{src[1]}->{tgt[1]}",
                                                   {"reason": "active edge on retired concept"}))
-    for (label, nid), props in state.nodes.items():
+    for (label, nid), props in state.nodes.local.items():
         if props.get("record_status", "ACTIVE") not in _VISIBLE:
             continue
         for f in ("target_ref", "subject_ref", "object_ref"):
@@ -151,6 +162,31 @@ def check_redirect_consistency(state: GraphState) -> list[InvariantViolation]:
             if isinstance(ref, dict) and ref.get("kind") == "LOCAL_CONCEPT" and ref.get("id") in retired:
                 out.append(InvariantViolation("REDIRECT_INCONSISTENT", f"{label}:{nid}",
                                               {"reason": f"{f} references a retired concept"}))
+    return out
+
+
+_SCOPED_INFO_EDGES = {EdgeType.DENOTES.value, EdgeType.DESCRIBES.value, EdgeType.ABOUT_SUBJECT.value,
+                      EdgeType.ABOUT_OBJECT.value}
+_LOCAL_LOCAL_EDGES = {EdgeType.CONCEPT_RELATION.value, EdgeType.CANDIDATE_MATCH.value, EdgeType.SUPERSEDED_BY.value}
+
+
+def check_language_scope(state: GraphState) -> list[InvariantViolation]:
+    out = []
+    local_concept = NodeLabel.LOCAL_CONCEPT.value
+    for (etype, src, tgt), ep in state.edges.local.items():
+        if ep.get("record_status") not in _VISIBLE or tgt[0] != local_concept:
+            continue
+        target_lang = (state.nodes.get(tgt) or {}).get("language")
+        if etype in _SCOPED_INFO_EDGES:
+            source_lang = ep.get("language") or (state.nodes.get(src) or {}).get("language")
+            if source_lang is not None and source_lang != target_lang:
+                out.append(InvariantViolation("LANGUAGE_SCOPE_VIOLATED", f"{etype}:{src[1]}->{tgt[1]}",
+                                              {"information_language": source_lang, "concept_language": target_lang}))
+        elif etype in _LOCAL_LOCAL_EDGES and src[0] == local_concept:
+            source_lang = (state.nodes.get(src) or {}).get("language")
+            if source_lang != target_lang:
+                out.append(InvariantViolation("LANGUAGE_SCOPE_VIOLATED", f"{etype}:{src[1]}->{tgt[1]}",
+                                              {"source_language": source_lang, "target_language": target_lang}))
     return out
 
 
@@ -162,4 +198,5 @@ def check_graph_invariants(
         *check_layer_disjoint(state),
         *check_anchor_validity(state, upstream),
         *check_redirect_consistency(state),
+        *check_language_scope(state),
     ]

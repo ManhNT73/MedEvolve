@@ -1,0 +1,229 @@
+{
+  "$defs": {
+    "Language": {
+      "enum": [
+        "vi",
+        "zh",
+        "en",
+        "mixed"
+      ],
+      "title": "Language",
+      "type": "string"
+    },
+    "LocalConceptUnit": {
+      "additionalProperties": false,
+      "description": "A concept inside a local record, shaped like `mesh.models.MeshConcept`.",
+      "properties": {
+        "preferred": {
+          "default": false,
+          "title": "Preferred",
+          "type": "boolean"
+        },
+        "relation_to_preferred": {
+          "anyOf": [
+            {
+              "enum": [
+                "NRW",
+                "BRD",
+                "REL"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Relation To Preferred"
+        },
+        "terms": {
+          "items": {
+            "$ref": "#/$defs/LocalTerm"
+          },
+          "minItems": 1,
+          "title": "Terms",
+          "type": "array"
+        },
+        "scope_note": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Scope Note"
+        }
+      },
+      "required": [
+        "terms"
+      ],
+      "title": "LocalConceptUnit",
+      "type": "object"
+    },
+    "LocalTerm": {
+      "additionalProperties": false,
+      "description": "A term of a local concept, shaped like `mesh.models.MeshTerm` (source = MEDEVOLVE).",
+      "properties": {
+        "label": {
+          "minLength": 1,
+          "title": "Label",
+          "type": "string"
+        },
+        "lang": {
+          "maxLength": 8,
+          "minLength": 2,
+          "title": "Lang",
+          "type": "string"
+        },
+        "term_type": {
+          "default": "PREFERRED_LABEL",
+          "title": "Term Type",
+          "type": "string"
+        },
+        "concept_preferred": {
+          "default": false,
+          "title": "Concept Preferred",
+          "type": "boolean"
+        },
+        "record_preferred": {
+          "default": false,
+          "title": "Record Preferred",
+          "type": "boolean"
+        },
+        "source": {
+          "const": "MEDEVOLVE",
+          "default": "MEDEVOLVE",
+          "title": "Source",
+          "type": "string"
+        },
+        "term_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Term Id"
+        },
+        "status": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Status"
+        }
+      },
+      "required": [
+        "label",
+        "lang"
+      ],
+      "title": "LocalTerm",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "A new concept of the local layer: Record -> Concepts[] -> Terms[] like a MeSH record, but with\na `MEDE:LC:` ID, `origin=MEDEVOLVE`, a source language, evidence, status and history of its own.\nIt never carries an NLM UI or an official tree number.",
+  "properties": {
+    "concept_id": {
+      "pattern": "^MEDE:LC:[0-9a-f-]{36}$",
+      "title": "Concept Id",
+      "type": "string"
+    },
+    "record_type": {
+      "const": "LOCAL",
+      "default": "LOCAL",
+      "title": "Record Type",
+      "type": "string"
+    },
+    "preferred_label": {
+      "minLength": 1,
+      "title": "Preferred Label",
+      "type": "string"
+    },
+    "language": {
+      "$ref": "#/$defs/Language"
+    },
+    "entity_type": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Entity Type"
+    },
+    "status": {
+      "title": "Status",
+      "type": "string"
+    },
+    "record_status": {
+      "default": "ACTIVE",
+      "title": "Record Status",
+      "type": "string"
+    },
+    "origin": {
+      "const": "MEDEVOLVE",
+      "default": "MEDEVOLVE",
+      "title": "Origin",
+      "type": "string"
+    },
+    "tree_numbers": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 0,
+      "title": "Tree Numbers",
+      "type": "array"
+    },
+    "concepts": {
+      "items": {
+        "$ref": "#/$defs/LocalConceptUnit"
+      },
+      "minItems": 1,
+      "title": "Concepts",
+      "type": "array"
+    },
+    "evidence_ids": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Evidence Ids",
+      "type": "array"
+    },
+    "proposal_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Proposal Id"
+    }
+  },
+  "required": [
+    "concept_id",
+    "preferred_label",
+    "language",
+    "status",
+    "concepts"
+  ],
+  "title": "LocalConceptRecord",
+  "type": "object"
+}

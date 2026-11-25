@@ -60,6 +60,10 @@ class BackendProfile(Contract):
     request_timeout_seconds: float = Field(default=90, gt=0, le=600)
     max_transport_attempts: int = Field(default=3, ge=1, le=3)
     reasoning_enabled: Literal[False] = False
+    # OpenAI-compatible routers only (the OpenRouter body sends reasoning.enabled=false instead): sent as
+    # `reasoning_effort`. 9router -> Gemini maps it to a thinking level; "none" (MINIMAL) is refused by
+    # gemini-3.8-flash, "low" gives no reasoning tokens (probe 2026-11-26). Hashed only when set.
+    reasoning_effort: Literal["low", "medium", "high"] | None = None
     endpoint: OpenAICompatibleEndpoint | None = None
     exchange: ExchangeEndpoint | None = None
 
@@ -67,6 +71,8 @@ class BackendProfile(Contract):
     def one_transport(self):
         if self.endpoint is not None and self.exchange is not None:
             raise ValueError("BACKEND_TRANSPORT_AMBIGUOUS")
+        if self.reasoning_effort is not None and self.endpoint is None:
+            raise ValueError("REASONING_EFFORT_NEEDS_ENDPOINT")
         return self
 
 
@@ -109,6 +115,10 @@ class ExtractionProfile(Contract):
     # Prompt slot -> versioned file in extraction/prompts (e.g. {"local_support_check.v1.txt":
     # "local_support_check.v2.txt"}). The file's text is what the profile hash records (prompt_hashes).
     prompt_files: dict[str, str] = Field(default_factory=dict)
+    # CHUNK: one unit per M1 chunk (= block). SECTION: consecutive chunks of one section packed into a
+    # unit up to limits.target_source_context_tokens UTF-8 bytes (units.packed_groups). Part of the
+    # profile hash only when not CHUNK, so existing profiles keep their hash.
+    unit_packing: Literal["CHUNK", "SECTION"] = "CHUNK"
 
     @model_validator(mode="after")
     def known_prompt_files(self):
@@ -161,8 +171,9 @@ class LoadedProfile:
         if self.snapshot_override is not None:
             return self.snapshot_override
         # An OpenRouter profile (no endpoint/exchange) keeps the hash it had before those fields existed.
-        unset = {name for name in ("endpoint", "exchange") if getattr(self.config.backend, name) is None}
-        exclude = {**({"backend": unset} if unset else {}), **({"prompt_files": True} if not self.config.prompt_files else {})}
+        unset = {name for name in ("endpoint", "exchange", "reasoning_effort") if getattr(self.config.backend, name) is None}
+        exclude = {**({"backend": unset} if unset else {}), **({"prompt_files": True} if not self.config.prompt_files else {}),
+                   **({"unit_packing": True} if self.config.unit_packing == "CHUNK" else {})}
         config = self.config.model_dump(exclude=exclude or None)
         endpoint = config["backend"].get("endpoint")
         if endpoint is not None:

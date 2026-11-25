@@ -110,3 +110,18 @@ Với `stale_revision_policy: STRICT` cùng lệnh cho ra đúng accepted graph 
 - HTTP layer cho `POST /v1/update-proposals/{id}/apply`, `GET /v1/concepts/{id}`, `/v1/claims/{id}/evidence`, `/v1/kg/revisions/{id}`, `/v1/update-events` bọc `KGEvolutionService`/`GraphQueries`.
 - Consumer trong Module 4 cho `kg.update.applied` (chạy lại item có `depends_on`) và trong Module 5 cho `kg.apply.conflict`; Module 3 cho `mesh.snapshot.updated` (`alignment.revalidation.affected_alignments`).
 - Chốt D5 (khi nào LocalConcept được nâng khỏi `PROVISIONAL`), D10 (lưu quote trong graph), D11/D12 và ghi vào `docs/decision-log.md`.
+
+
+## Local layer writes and read side (2026-11-26, docs/local-layer-design.md)
+
+The patch writes information objects (alias = LexicalTerm + DENOTES edge with `info_kind=ALIAS`, `language`,
+`target_ref`; Description and MedicalClaim nodes with `info_kind` and `language`) or the local concept graph.
+CREATE_PROVISIONAL stores the MeSH-compatible record (`record_type: LOCAL`, `concepts[{preferred, terms[],
+scope_note}]`, `tree_numbers: []`). The language scope is re-checked on the patch (`PatchInvalid`
+`LANGUAGE_PAIR_NOT_ALLOWED` / `MERGE_ACROSS_LANGUAGES` / `LOCAL_CONCEPT_LANGUAGE_NOT_ALLOWED`); CANDIDATE_MATCH
+edges only go to MeSH or same-language local concepts; MERGE carries `target_ref` of moved aliases to the
+survivor. `check_language_scope` (`LANGUAGE_SCOPE_VIOLATED`) runs with the other graph invariants.
+`GraphQueries.concept_view(id)` returns a `ConceptView` (MeSH record or `LocalConceptRecord` — accepted
+same-language aliases as further terms, an accepted DEFINITION as scope note — plus `local_information`
+{aliases, descriptions, claims} and allowed links); `export_local_layer()` lists every concept the local
+layer says something about.

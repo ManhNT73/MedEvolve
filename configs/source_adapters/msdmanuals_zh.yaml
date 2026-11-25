@@ -1,0 +1,30 @@
+source_id: msdmanuals_zh
+template_id: disease-article
+version: reviewed-msd-zh-v1
+document_type: disease_entry
+seed_urls:
+- https://www.msdmanuals.cn/home/infections/bacterial-infections-gram-positive-bacteria
+article_url_patterns:
+- ^https://www\.msdmanuals\.cn/home/infections/bacterial-infections-gram-positive-bacteria/[a-z0-9-]+$
+listing_link_selector: main a[href*="/home/infections/bacterial-infections-gram-positive-bacteria/"]
+next_page_selector: null
+title_selector: main h1
+body_selector: '[data-testid="topic-main-content"]'
+excluded_selectors:
+- nav
+- footer
+- '[data-testid="topic-helper-icons-container"]'
+- '[data-testid="test-your-knowledge"]'
+- '[data-testid="marketing-block-container"]'
+- '[data-testid="findInTopicButton"]'
+- '[data-testid="textToSpeechButton"]'
+- '[data-testid="caraouselItem"]'
+- figure
+- script
+- style
+metadata_selectors:
+  publisher: meta[property="og:site_name"]
+  author: meta[property="og:author"]
+render_mode: none
+fallback_extractor: false
+quality_profile_approved: true

@@ -249,6 +249,19 @@ def _iter_xml(path: Path, tag: str) -> Iterator[Any]:
         element.clear(keep_tail=False)
 
 
+def nlm_release_names(descriptor_xml: str | Path, supplemental_xml: str | Path | None = None) -> tuple[str, str]:
+    """Default (snapshot id, release identifier) of NLM release files, e.g. `mesh-desc2026-supp2026`.
+
+    Descriptors alone and descriptors + SCRs are different snapshots: a KG built on one is refused
+    by the other, and alignment keys (which carry the source digest) never mix them.
+    """
+    desc = Path(descriptor_xml)
+    if supplemental_xml is None:
+        return f"mesh-{desc.stem}", desc.name
+    supp = Path(supplemental_xml)
+    return f"mesh-{desc.stem}-{supp.stem}", f"{desc.name}+{supp.name}"
+
+
 def load_nlm_xml(
     descriptor_xml: str | Path,
     supplemental_xml: str | Path | None = None,

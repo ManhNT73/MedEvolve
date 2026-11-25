@@ -1,5 +1,4 @@
 """Atomic shared pilot reservations. Unknown remote outcomes retain their charge."""
-import json
 import math
 from decimal import Decimal, ROUND_CEILING
 

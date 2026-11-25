@@ -5,7 +5,7 @@
 validation:
   policy_name: layered-gates-baseline
   policy_version: validation-v3
-  evaluator_version: validation-gates-v1
+  evaluator_version: validation-gates-v2
 
   supported_languages: [vi, zh]
 

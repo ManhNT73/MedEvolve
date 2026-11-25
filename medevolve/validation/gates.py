@@ -13,7 +13,10 @@ Invariants enforced here regardless of configuration:
     local ID, never an existing record (§6.3);
   * evidence spans that do not match the source text reject the proposal (§18.1);
   * official MeSH content is never a mutation target (§9.2 rule 1);
-  * MERGE_LOCAL and high-risk claims always need a human (§8.4).
+  * MERGE_LOCAL and high-risk claims always need a human (§8.4);
+  * language scope (local-layer-design.md §4): information in vi/zh reaches MeSH (VI–EN, ZH–EN) or a
+    local concept of its own language (VI–VI, ZH–ZH) only; local concepts are created from vi/zh
+    sources, and relations/merges between local concepts stay within one language.
 """
 
 from __future__ import annotations
@@ -35,8 +38,10 @@ from medevolve.domain.enums import (
     GateStatus,
     JudgeVerdict,
     Language,
+    MappingType,
     ProposalStatus,
     RefKind,
+    ReviewFlag,
     RiskLevel,
     Stance,
     TemporalStatus,
@@ -46,6 +51,7 @@ from medevolve.domain.enums import (
 from medevolve.domain.errors import OfficialMeshMutationError
 from medevolve.domain.extraction import claim_evidence, description_evidence
 from medevolve.domain.hashing import local_concept_id_from_key, proposal_id_from_key, sha256_hex
+from medevolve.domain.local_layer import concept_pair_allowed, local_pair_allowed, scope_language
 from medevolve.domain.normalization import (
     description_content_hash,
     normalize_qualifiers,
@@ -413,7 +419,73 @@ def v3_ontology(ctx: GateContext) -> GateResult:
             g.fail("ENTITY_NOT_IN_KG", D.REJECTED, ref=entity.key())
         if p.target_ref != entity:
             g.fail("TARGET_IS_NOT_ENTITY", D.REJECTED)
+    _language_scope(g, ctx)
     return g.result()
+
+
+def _language_scope(g: _Gate, ctx: GateContext) -> None:
+    """local-layer-design.md §4: only VI–EN, VI–VI, ZH–EN and ZH–ZH. Rejections are final (the
+    proposal is out of the system's scope, not a judgement a reviewer could overrule)."""
+    p, pl, kg, inp = ctx.proposal, ctx.proposal.payload, ctx.kg, ctx.inputs
+    source_language = inp.extraction.language if inp.extraction is not None else None
+
+    def local_language(ref: Ref) -> str | None:
+        lc = kg.get_local_concept(ref)
+        return lc.language.value if lc is not None else None
+
+    def check(ref: Ref | None, role: str, language: str | None) -> None:
+        if ref is None or ref.kind not in CONCEPT_REF_KINDS:
+            return
+        if ref.kind is RefKind.LOCAL_CONCEPT and kg.get_local_concept(ref) is None:
+            return  # a missing concept is reported by the existence checks above
+        target_language = local_language(ref) if ref.kind is RefKind.LOCAL_CONCEPT else None
+        if not concept_pair_allowed(language, ref, target_language):
+            g.fail("LANGUAGE_PAIR_NOT_ALLOWED", D.REJECTED, role=role, information_language=language,
+                   concept=ref.key(), concept_language=target_language)
+
+    a = p.action
+    if a in (A.LINK, A.ENRICH_LEXICAL, A.ENRICH_DESCRIPTION):
+        check(p.target_ref, "TARGET", str(pl["language"]))
+    elif a is A.ENRICH_CLAIM:
+        check(Ref.model_validate(pl["subject_ref"]), "CLAIM_SUBJECT", str(pl["language"]))
+        check(Ref.model_validate(pl["object_ref"]), "CLAIM_OBJECT", str(pl["language"]))
+        if source_language is not None and str(pl["language"]) != source_language:
+            g.fail("INFORMATION_LANGUAGE_MISMATCH", D.REJECTED, payload=pl["language"], source=source_language)
+    elif a is A.CREATE_PROVISIONAL:
+        if scope_language(pl["language"]) is None:
+            # Local concepts are created from vi or zh sources only; EN is the MeSH side.
+            g.fail("LOCAL_CONCEPT_LANGUAGE_NOT_ALLOWED", D.REJECTED, language=pl["language"])
+        elif source_language is not None and str(pl["language"]) != source_language:
+            g.fail("INFORMATION_LANGUAGE_MISMATCH", D.REJECTED, payload=pl["language"], source=source_language)
+    elif a is A.LINK_RELATION:
+        source = Ref.model_validate(pl["source_ref"])
+        source_lang = local_language(source)
+        if source_lang is not None:
+            check(source, "RELATION_SOURCE", source_language)
+            check(p.target_ref, "TARGET", source_lang)
+    elif a is A.MERGE_LOCAL:
+        survivor, merged = Ref.model_validate(pl["survivor_ref"]), Ref.model_validate(pl["merged_ref"])
+        s_lang, m_lang = local_language(survivor), local_language(merged)
+        if s_lang is not None and m_lang is not None and not local_pair_allowed(s_lang, m_lang):
+            g.fail("MERGE_ACROSS_LANGUAGES", D.REJECTED, survivor_language=s_lang, merged_language=m_lang)
+    elif a is A.ATTACH_EVIDENCE:
+        entity = Ref.model_validate(pl["entity_ref"])
+        if entity.kind is RefKind.LOCAL_CONCEPT:
+            check(entity, "ENTITY", source_language)
+            return
+        obj = kg.information_object(entity)
+        if obj is None:
+            return
+        if obj.kind in ("ALIAS", "DESCRIPTION"):
+            # Text-bearing objects are monolingual: new evidence must be in the same language.
+            if obj.language is not None and source_language is not None and obj.language.value != source_language:
+                g.fail("LANGUAGE_PAIR_NOT_ALLOWED", D.REJECTED, role="ENTITY", information_language=source_language,
+                       entity=entity.key(), entity_language=obj.language.value)
+        else:
+            # A claim about MeSH concepts may gain evidence from both languages (each via EN); a local
+            # endpoint binds the claim to that concept's language.
+            for ref in obj.concept_refs:
+                check(ref, "CLAIM_ENDPOINT", source_language)
 
 
 def _link_relation(g: _Gate, ctx: GateContext) -> None:
@@ -443,8 +515,19 @@ def _link_relation(g: _Gate, ctx: GateContext) -> None:
         g.fail("MAPPING_NOT_SUPPORTED_BY_ALIGNMENT", D.REJECTED, alignment=a.mapping_type.value)
     if m is not None and inp.extraction is not None and source.id != _provisional_id(
         m.surface, inp.extraction.language, m.entity_type
-    ):
+    ) and not _agent_identity(p, source):
         g.fail("RELATION_SOURCE_NOT_MENTION_CONCEPT", D.REJECTED)
+
+
+def _agent_identity(p: UpdateProposal, ref: Ref | None) -> bool:
+    """The Module 4 agent identified the mention with this LOCAL concept (SAME_AS). Such proposals
+    carry MODEL_ONLY_EQUIVALENCE, which V5 turns into mandatory human review."""
+    return (
+        ref is not None
+        and ref.kind is RefKind.LOCAL_CONCEPT
+        and ReviewFlag.MODEL_ONLY_EQUIVALENCE in p.review_flags
+        and p.decision_trace.features.get("agent_concept") == ref.key()
+    )
 
 
 def _alignment_supports_link(g: _Gate, ctx: GateContext) -> None:
@@ -469,6 +552,14 @@ def _alignment_supports_link(g: _Gate, ctx: GateContext) -> None:
         and p.target_ref.id == _provisional_id(m.surface, inp.extraction.language, m.entity_type)
     ):
         g.details["link_basis"] = "PROVISIONAL_LABEL_IDENTITY"
+        return
+    if _agent_identity(p, p.target_ref) and a.mapping_type not in RESOLVABLE_MAPPING_TYPES and a.mapping_type not in (
+        MappingType.AMBIGUOUS, MappingType.COMPOSITE
+    ):
+        # Module 4 agent: the mention left to the local layer (NIL / BROADER / NARROWER / RELATED) was
+        # identified with an existing or pending LOCAL concept. Not checkable from the alignment; V5
+        # always sends it to a human, who is the verification. MeSH targets never get here.
+        g.details["link_basis"] = "AGENT_EQUIVALENCE_PENDING_HUMAN"
         return
     if a.mapping_type not in RESOLVABLE_MAPPING_TYPES:
         g.fail("CANDIDATE_MATCH_UPGRADED_TO_EXACT", D.REJECTED, alignment=a.mapping_type.value)
@@ -570,6 +661,10 @@ def v5_risk(ctx: GateContext, temporal: TemporalStatus, corroboration: Corrobora
         g.warn("MANDATORY_REVIEW_MERGE_LOCAL", D.PENDING_REVIEW)
     if high_risk_claim:
         g.warn("MANDATORY_REVIEW_HIGH_RISK_CLAIM", D.PENDING_REVIEW, predicate=p.payload["predicate"])
+    if ReviewFlag.MODEL_ONLY_EQUIVALENCE in p.review_flags:
+        # Concept identity rests on the Module 4 agent's judgement alone (as Module 3's
+        # review_model_only_equivalence): a human confirms it. Not configurable away.
+        g.warn("MANDATORY_REVIEW_MODEL_ONLY_EQUIVALENCE", D.PENDING_REVIEW)
     for flag in sorted(set(p.review_flags) & set(cfg.review_flags)):
         g.warn(f"FLAG_{flag}", D.PENDING_REVIEW)
     if risk is RiskLevel.HIGH:

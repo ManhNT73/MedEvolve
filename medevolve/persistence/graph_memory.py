@@ -18,7 +18,8 @@ from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Iterable, Iterator
+from collections import OrderedDict
+from collections.abc import Callable, ItemsView, Iterable, Iterator, MutableMapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -39,7 +40,7 @@ from medevolve.domain.evolution import (
     RecordStatus,
     UpdateKind,
 )
-from medevolve.persistence.memory import InMemoryKGSnapshot
+from medevolve.persistence.memory import InMemoryKGSnapshot, OfficialIndex
 
 NodeId = tuple[str, str]
 EdgeId = tuple[str, NodeId, NodeId]
@@ -127,15 +128,133 @@ def _ref(raw: Any) -> Ref:
 # ------------------------------------------------------------------ state
 
 
+class FrozenProps(dict):  # type: ignore[type-arg]
+    """Properties of an official MeSH node/edge. The official layer is shared between graph states
+    (copies, history, snapshots), so its entries are never edited in place: a MeSH import replaces
+    the entry (`GraphState.apply`, or item assignment on `nodes`/`edges`), which copies the layer."""
+
+    __slots__ = ()
+
+    def _read_only(self, *args: Any, **kwargs: Any) -> Any:
+        raise TypeError("official MeSH properties are read-only; replace the entry (MeSH import job)")
+
+    __setitem__ = __delitem__ = _read_only
+    update = pop = popitem = clear = setdefault = __ior__ = _read_only  # type: ignore[assignment]
+
+    def __copy__(self) -> dict[str, Any]:
+        return dict(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> dict[str, Any]:
+        return copy.deepcopy(dict(self), memo)
+
+
+class _Version:
+    """Identity of one official-layer content; replaced on every official write."""
+
+    __slots__ = ("__weakref__",)
+
+
+def _official_node(key: NodeId) -> bool:
+    return key[0] in _OFFICIAL_LABEL_VALUES
+
+
+def _official_edge(key: EdgeId) -> bool:
+    return key[0] in _OFFICIAL_EDGE_VALUES
+
+
+_OFFICIAL_LABEL_VALUES = frozenset(label.value for label in OFFICIAL_LABELS)
+_OFFICIAL_EDGE_VALUES = frozenset(etype.value for etype in OFFICIAL_EDGES)
+
+
+class _LayerItems(ItemsView):  # type: ignore[type-arg]
+    def __iter__(self) -> Iterator[tuple[Any, dict[str, Any]]]:
+        layer: _Layer = self._mapping  # type: ignore[assignment]
+        yield from layer.official.items()
+        yield from layer.local.items()
+
+
+class _Layer(MutableMapping):  # type: ignore[type-arg]
+    """Nodes (or edges) of a graph state: official MeSH entries + local entries, routed by label/type.
+
+    The official dict is shared by every copy until one of them writes an official entry (copy on
+    write); local entries are deep-copied per state, as before. `version` changes with the official
+    content, so readers can cache what they derive from it (MeSH is ~1M entries with SCRs).
+    """
+
+    def __init__(self, is_official: Any, official: dict[Any, FrozenProps] | None = None,
+                 local: dict[Any, dict[str, Any]] | None = None, *, version: _Version | None = None):
+        self._is_official = is_official
+        self._owned = official is None
+        self.official: dict[Any, FrozenProps] = {} if official is None else official
+        self.local: dict[Any, dict[str, Any]] = {} if local is None else local
+        self.version = version or _Version()
+
+    def fork(self) -> _Layer:
+        self._owned = False  # both sides now share `official`: either one copies it before writing
+        return _Layer(self._is_official, self.official, copy.deepcopy(self.local), version=self.version)
+
+    def _own_official(self) -> None:
+        if not self._owned:
+            self.official = dict(self.official)
+            self._owned = True
+        self.version = _Version()
+
+    def __getitem__(self, key: Any) -> dict[str, Any]:
+        return (self.official if self._is_official(key) else self.local)[key]
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        return (self.official if self._is_official(key) else self.local).get(key, default)
+
+    def __contains__(self, key: object) -> bool:
+        return key in (self.official if self._is_official(key) else self.local)
+
+    def __setitem__(self, key: Any, value: dict[str, Any]) -> None:
+        if self._is_official(key):
+            self._own_official()
+            self.official[key] = value if isinstance(value, FrozenProps) else FrozenProps(value)
+        else:
+            self.local[key] = value
+
+    def __delitem__(self, key: Any) -> None:
+        if self._is_official(key):
+            self._own_official()
+            del self.official[key]
+        else:
+            del self.local[key]
+
+    def __iter__(self) -> Iterator[Any]:
+        yield from self.official
+        yield from self.local
+
+    def __len__(self) -> int:
+        return len(self.official) + len(self.local)
+
+    def items(self) -> _LayerItems:  # type: ignore[override]
+        return _LayerItems(self)
+
+
 @dataclass
 class GraphState:
     revision: int
     mesh_snapshot_id: str
-    nodes: dict[NodeId, dict[str, Any]] = field(default_factory=dict)
-    edges: dict[EdgeId, dict[str, Any]] = field(default_factory=dict)
+    nodes: _Layer = field(default_factory=lambda: _Layer(_official_node))
+    edges: _Layer = field(default_factory=lambda: _Layer(_official_edge))
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.nodes, _Layer):
+            raw, self.nodes = self.nodes, _Layer(_official_node)
+            self.nodes.update(raw)
+        if not isinstance(self.edges, _Layer):
+            raw, self.edges = self.edges, _Layer(_official_edge)
+            self.edges.update(raw)
 
     def copy(self) -> GraphState:
-        return GraphState(self.revision, self.mesh_snapshot_id, copy.deepcopy(self.nodes), copy.deepcopy(self.edges))
+        return GraphState(self.revision, self.mesh_snapshot_id, self.nodes.fork(), self.edges.fork())
+
+    @property
+    def official_token(self) -> tuple[_Version, _Version, str]:
+        """Same token ⇒ same official MeSH layer (entries are read-only, writes replace the version)."""
+        return self.nodes.version, self.edges.version, self.mesh_snapshot_id
 
     # -------------------------------------------------------------- reads
 
@@ -150,7 +269,8 @@ class GraphState:
         return props is not None and props.get("record_status", RecordStatus.ACTIVE.value) in VISIBLE_STATUSES
 
     def iter_nodes(self, label: NodeLabel) -> Iterator[tuple[NodeKey, dict[str, Any]]]:
-        for (lbl, nid), props in self.nodes.items():
+        layer = self.nodes.official if label in OFFICIAL_LABELS else self.nodes.local
+        for (lbl, nid), props in layer.items():
             if lbl == label.value:
                 yield NodeKey(label=label, id=nid), props
 
@@ -164,7 +284,15 @@ class GraphState:
         wanted = {t.value for t in types} if types is not None else None
         src = source.key() if source else None
         tgt = target.key() if target else None
-        for (etype, s, t), props in self.edges.items():
+        if wanted is None:
+            layer: Iterable[tuple[EdgeId, dict[str, Any]]] = self.edges.items()
+        elif wanted <= _OFFICIAL_EDGE_VALUES:
+            layer = self.edges.official.items()
+        elif not wanted & _OFFICIAL_EDGE_VALUES:
+            layer = self.edges.local.items()
+        else:
+            layer = self.edges.items()
+        for (etype, s, t), props in layer:
             if wanted is not None and etype not in wanted:
                 continue
             if src is not None and s != src:
@@ -249,7 +377,10 @@ class GraphState:
             if existing is None:
                 raise PatchPreconditionFailed(f"node {key} does not exist")
             before = {k: copy.deepcopy(existing.get(k)) for k in op.props}
-            existing.update(copy.deepcopy(op.props))
+            if isinstance(existing, FrozenProps):
+                self.nodes[key] = {**existing, **copy.deepcopy(op.props)}
+            else:
+                existing.update(copy.deepcopy(op.props))
             return op.model_copy(update={"created": False, "before": before})
 
         if op.edge is None:
@@ -267,33 +398,47 @@ class GraphState:
             raise PatchPreconditionFailed(f"edge {key} does not exist")
         assert existing is not None
         before = {k: copy.deepcopy(existing.get(k)) for k in op.props}
-        existing.update(copy.deepcopy(op.props))
+        if isinstance(existing, FrozenProps):
+            self.edges[key] = {**existing, **copy.deepcopy(op.props)}
+        else:
+            existing.update(copy.deepcopy(op.props))
         return op.model_copy(update={"created": False, "before": before})
 
     # -------------------------------------------------------------- fixture projection
 
-    def to_fixture(self, *, visible_only: bool = True) -> dict[str, Any]:
+    def mesh_records_fixture(self, *, visible_only: bool = True) -> list[dict[str, Any]]:
+        """`mesh_records` of the fixture format: every (visible) MeSH record with its active terms."""
+        active = RecordStatus.ACTIVE.value
+        record_label, has_term = NodeLabel.MESH_RECORD.value, EdgeType.HAS_TERM.value
+        terms_of: dict[str, list[dict[str, str]]] = {}
+        for (etype, src, tgt), props in self.edges.official.items():
+            if etype != has_term:
+                continue
+            term = self.nodes.get(tgt) or {}
+            if props.get("record_status") == active and term.get("record_status") == active:
+                terms_of.setdefault(src[1], []).append({"label": term["label"], "lang": term["lang"]})
+        records = sorted(
+            nid for (lbl, nid), props in self.nodes.official.items()
+            if lbl == record_label
+            and (not visible_only or (props.get("active", True) and props.get("record_status") == active))
+        )
+        return [{"mesh_uri": nid, "terms": sorted(terms_of.get(nid, []), key=lambda t: (t["lang"], t["label"]))}
+                for nid in records]
+
+    def to_fixture(self, *, visible_only: bool = True, include_mesh: bool = True) -> dict[str, Any]:
         """The KG snapshot fixture format of `InMemoryKGSnapshot` (what modules 3–5 read)."""
 
         def shown(props: dict[str, Any]) -> bool:
             return not visible_only or props.get("record_status", RecordStatus.ACTIVE.value) in VISIBLE_STATUSES
 
-        terms_of: dict[str, list[dict[str, str]]] = {}
-        for ekey, props in self.iter_edges(types=[EdgeType.HAS_TERM]):
-            term = self.node(ekey.target) or {}
-            if props.get("record_status") == RecordStatus.ACTIVE and term.get("record_status") == RecordStatus.ACTIVE:
-                terms_of.setdefault(ekey.source.id, []).append({"label": term["label"], "lang": term["lang"]})
-        mesh_records = [
-            {"mesh_uri": key.id, "terms": sorted(terms_of.get(key.id, []), key=lambda t: (t["lang"], t["label"]))}
-            for key, props in sorted(self.iter_nodes(NodeLabel.MESH_RECORD), key=lambda kv: kv[0].id)
-            if not visible_only or (props.get("active", True) and props.get("record_status") == RecordStatus.ACTIVE)
-        ]
+        mesh_records = self.mesh_records_fixture(visible_only=visible_only) if include_mesh else []
         local_concepts = [
             {
                 "local_concept_id": key.id,
                 "preferred_label": props["preferred_label"],
                 "language": props["language"],
                 "status": props.get("status", "PROVISIONAL"),
+                **({"entity_type": props["entity_type"]} if props.get("entity_type") else {}),
             }
             for key, props in sorted(self.iter_nodes(NodeLabel.LOCAL_CONCEPT), key=lambda kv: kv[0].id)
             if shown(props)
@@ -337,6 +482,7 @@ class GraphState:
                 "modality": props.get("modality", "ASSERTED"),
                 "qualifiers": props.get("qualifiers", []),
                 "evidence_ids": sorted(props.get("evidence_ids", [])),
+                **({"lang": props["language"]} if props.get("language") else {}),
             }
             for key, props in sorted(self.iter_nodes(NodeLabel.MEDICAL_CLAIM), key=lambda kv: kv[0].id)
             if shown(props)
@@ -421,14 +567,16 @@ def state_from_fixture(data: dict[str, Any]) -> GraphState:
             **seed, "surface": t["surface"], "surface_norm": normalize_surface(t["surface"]), "language": t["lang"],
             "term_type": t.get("term_type", "SYNONYM"), "evidence_ids": sorted(t.get("evidence_ids", []))})
         for uri in t.get("denotes", []):
-            put_edge(EdgeType.DENOTES, tkey, node_key_for(concept_ref_from_uri(uri)), {
-                **seed, "mapping_type": "EXACT", "mapping_status": "ACCEPTED"})
+            target = concept_ref_from_uri(uri)
+            put_edge(EdgeType.DENOTES, tkey, node_key_for(target), {
+                **seed, "mapping_type": "EXACT", "mapping_status": "ACCEPTED", "info_kind": "ALIAS",
+                "target_ref": target.model_dump(mode="json"), "language": t["lang"]})
     for d in data.get("descriptions", []):
         target = concept_ref_from_uri(d["target"])
         dkey = put_node(NodeLabel.DESCRIPTION, d["description_id"], {
             **seed, "text": d["text"], "content_hash": description_content_hash(d["text"]), "language": d["lang"],
             "description_type": d.get("description_type", "GENERAL"), "target_ref": target.model_dump(mode="json"),
-            "evidence_ids": sorted(d.get("evidence_ids", []))})
+            "evidence_ids": sorted(d.get("evidence_ids", [])), "info_kind": "DESCRIPTION"})
         put_edge(EdgeType.DESCRIBES, dkey, node_key_for(target), seed)
     for c in data.get("claims", []):
         subject, obj = concept_ref_from_uri(c["subject"]), concept_ref_from_uri(c["object"])
@@ -437,7 +585,8 @@ def state_from_fixture(data: dict[str, Any]) -> GraphState:
             **seed, "subject_ref": subject.model_dump(mode="json"), "predicate": c["predicate"],
             "object_ref": obj.model_dump(mode="json"), "polarity": c.get("polarity", "POSITIVE"),
             "modality": c.get("modality", "ASSERTED"), "qualifiers": qualifiers,
-            "qualifiers_hash": qualifiers_hash(qualifiers), "evidence_ids": sorted(c.get("evidence_ids", []))})
+            "qualifiers_hash": qualifiers_hash(qualifiers), "evidence_ids": sorted(c.get("evidence_ids", [])),
+            "info_kind": "CLAIM", **({"language": c["lang"]} if c.get("lang") else {})})
         put_edge(EdgeType.ABOUT_SUBJECT, ckey, node_key_for(subject), seed)
         put_edge(EdgeType.ABOUT_OBJECT, ckey, node_key_for(obj), seed)
     for r in data.get("concept_relations", []):
@@ -458,6 +607,27 @@ def state_from_fixture(data: dict[str, Any]) -> GraphState:
     return state
 
 
+# ------------------------------------------------------------------ official-layer cache
+
+# What readers derive from the official layer, per (official version, name). The layer is read-only
+# between MeSH imports, so a run keeps one or two versions alive; old ones are dropped.
+_OFFICIAL_CACHE: OrderedDict[tuple[Any, str], Any] = OrderedDict()
+_OFFICIAL_CACHE_SIZE = 8
+
+
+def official_cached(state: GraphState, name: str, build: Callable[[], Any]) -> Any:
+    """`build()` once per official layer content (`GraphState.official_token`) and `name`."""
+    key = (state.official_token, name)
+    if key in _OFFICIAL_CACHE:
+        _OFFICIAL_CACHE.move_to_end(key)
+        return _OFFICIAL_CACHE[key]
+    value = build()
+    _OFFICIAL_CACHE[key] = value
+    while len(_OFFICIAL_CACHE) > _OFFICIAL_CACHE_SIZE:
+        _OFFICIAL_CACHE.popitem(last=False)
+    return value
+
+
 # ------------------------------------------------------------------ snapshot reader
 
 
@@ -465,7 +635,9 @@ class GraphSnapshot(InMemoryKGSnapshot):
     """Read-only view of the projection at one revision (`KGSnapshotReader` + `AlignmentKGReader`)."""
 
     def __init__(self, state: GraphState):
-        super().__init__(state.to_fixture(visible_only=True))
+        official = official_cached(state, "kg_official_index",
+                                   lambda: OfficialIndex.from_mesh_records(state.mesh_records_fixture(visible_only=True)))
+        super().__init__(state.to_fixture(visible_only=True, include_mesh=False), official=official)
         self.state = state
 
     def node(self, ref: Ref) -> dict[str, Any] | None:

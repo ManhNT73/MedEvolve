@@ -62,6 +62,7 @@ Kiểm toán ngẫu nhiên (§8.5): proposal auto-accept được chọn tất �
 - Phải trích `evidence_span_id` có thật; SUPPORTS/REFUTES không trích dẫn, trích ID lạ hoặc JSON sai → `ERROR` → review, không bao giờ coi là hỗ trợ.
 - `JudgeRecord` lưu model, version trả về, temperature, prompt version + hash, input hash, output thô và đã chuẩn hóa. Cache theo model + prompt + input hash; chỉ cache câu trả lời hợp lệ.
 - `LexicalGroundingJudge` là baseline không gọi model: SUPPORTS khi mô tả xuất hiện nguyên văn trong quote, còn lại ABSTAIN (claim luôn ABSTAIN).
+- Policy có judge LLM: `configs/validation_policy.agent.yaml` (mặc định của `scripts/run_live.py`). Endpoint khai báo như agent Module 3/4: `base_url` / `base_url_env` / `api_key_env` (mặc định OpenRouter + `OPENROUTER_API_KEY`), client tạo bằng `medevolve.llm.chat_client_for`. Endpoint khác OpenRouter thì nằm trong identity của judge, tức trong cache key và `validation_key`. Config không khai endpoint dump/hash y như trước. Script: cache riêng (`judge_cache.json`), trần request chung với Module 3/4.
 
 ## 6. Trạng thái, review và idempotency
 
@@ -108,3 +109,14 @@ JSON Schema: `schemas/validation_result.schema.json`, `review_task.schema.json`,
 - Kiểm tra kiểu domain/range của predicate (§8.2 V6 "quan hệ sai kiểu") khi Module 3/6 cung cấp loại concept.
 - Chốt D2 (tier nguồn), D5 (tạo LocalConcept), D6 (review), D7 (độc lập nguồn), D10 (licence) và ghi vào `docs/decision-log.md`.
 - API review (`POST /v1/review-tasks/{id}/decision`, §12.2) bọc `ReviewService`.
+
+
+## Language scope in V3 (2026-11-26, docs/local-layer-design.md)
+
+`v3_ontology` ends with `_language_scope`: an alias/description/claim may attach to MeSH (VI–EN, ZH–EN) or
+to a local concept of its own language (VI–VI, ZH–ZH) — otherwise `LANGUAGE_PAIR_NOT_ALLOWED`; local
+concepts are created from vi/zh sources only (`LOCAL_CONCEPT_LANGUAGE_NOT_ALLOWED`) and in the language of
+the source (`INFORMATION_LANGUAGE_MISMATCH`); LINK_RELATION source/target and MERGE_LOCAL survivor/merged must
+share a language (`MERGE_ACROSS_LANGUAGES`); ATTACH_EVIDENCE keeps text objects monolingual and claims bound
+to the language of their local endpoints. All are REJECTED and not human-overridable (V3).
+`evaluator_version: validation-gates-v2`.

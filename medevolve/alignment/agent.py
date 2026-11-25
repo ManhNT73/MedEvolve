@@ -178,7 +178,7 @@ class LLMAlignmentAgent:
                 "step": 1,
                 "final_step": self.agent.max_steps == 1,
                 "mention": self._mention_card(request),
-                "candidates": [self._card(cid, c, index) for cid, c in shown.items()],
+                "candidates": [self._card(cid, c, index, request.language) for cid, c in shown.items()],
             })},
         ]
         steps: list[AgentStep] = []
@@ -206,7 +206,11 @@ class LLMAlignmentAgent:
                 self.cache.put(cache_key, raw)
             if isinstance(action, _Search):
                 queries = [q.text.strip() for q in action.queries]
-                found, _ = index.search([Query(text=q, origin="AGENT_SEARCH", lang=l.language) for q, l in zip(queries, action.queries, strict=True)])
+                # Scoped to the ORIGINAL mention's language, not to the (usually English) query language.
+                found, _ = index.search(
+                    [Query(text=q, origin="AGENT_SEARCH", lang=l.language) for q, l in zip(queries, action.queries, strict=True)],
+                    mention_language=request.language,
+                )
                 known = {c.target_uri for c in shown.values()}
                 new = [c for c in found if c.target_uri not in known][: self.config.retrieval.max_candidates_for_adjudication]
                 new_ids = []
@@ -224,7 +228,7 @@ class LLMAlignmentAgent:
                     {"role": "user", "content": self._dump({
                         "observation": {
                             "queries": queries,
-                            "new_candidates": [self._card(cid, shown[cid], index) for cid in new_ids],
+                            "new_candidates": [self._card(cid, shown[cid], index, request.language) for cid in new_ids],
                             "note": "No new candidates." if not new_ids else f"{len(new_ids)} new candidates.",
                         },
                         "step": step_no + 1,
@@ -362,9 +366,10 @@ class LLMAlignmentAgent:
             card["extracted_records"] = [h.model_dump(exclude_none=True) for h in request.hints[:6]]
         return card
 
-    def _card(self, cid: str, cand: Candidate, index: CandidateIndex) -> dict[str, Any]:
+    def _card(self, cid: str, cand: Candidate, index: CandidateIndex, mention_language: str) -> dict[str, Any]:
         info = cand.info
-        entries = index.entries_for(cand.target_uri)
+        # Only surfaces the mention's language may be compared with (no VI<->ZH, local-layer-design.md §4).
+        entries = index.entries_for(cand.target_uri, mention_language=mention_language)
         same = [e for e in entries if e.role is not EntryRole.SUBORDINATE_CONCEPT_TERM]
         sub = [e for e in entries if e.role is EntryRole.SUBORDINATE_CONCEPT_TERM]
         card: dict[str, Any] = {

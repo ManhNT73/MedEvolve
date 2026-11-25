@@ -34,12 +34,12 @@ _VISIBLE = {s.value for s in VISIBLE_STATUSES}
 def graph_counts(state: GraphState) -> dict[str, int]:
     def count_nodes(label: NodeLabel, *, seeded: bool) -> int:
         return sum(
-            1 for (lbl, _), p in state.nodes.items()
+            1 for (lbl, _), p in state.nodes.local.items()  # only local labels are counted
             if lbl == label.value and p.get("record_status", "ACTIVE") in _VISIBLE and bool(p.get("seeded")) is seeded
         )
 
     def count_edges(etype: EdgeType) -> int:
-        return sum(1 for (et, _, _), p in state.edges.items()
+        return sum(1 for (et, _, _), p in state.edges.local.items()
                    if et == etype.value and p.get("record_status", "ACTIVE") in _VISIBLE and not p.get("seeded"))
 
     return {

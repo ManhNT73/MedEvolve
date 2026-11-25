@@ -3,7 +3,7 @@
 # anything here changes: it is part of every decision/idempotency key.
 enrichment:
   policy_name: rule-based-baseline
-  policy_version: enrichment-policy-v3
+  policy_version: enrichment-policy-v4
 
   # Mention strategy per alignment mapping_type (§6.3).
   # Invariants enforced on load: only EXACT/SYNONYM may LINK; EXACT/SYNONYM never CREATE_PROVISIONAL.

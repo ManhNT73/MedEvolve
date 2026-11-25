@@ -18,12 +18,22 @@ from medevolve.evaluation.relation_review import (
     cohen_kappa,
     score_reviews,
 )
+from medevolve.evaluation.review_file import (
+    FileReviewer,
+    ReviewFile,
+    ReviewFileError,
+    experiment_identity,
+)
 from medevolve.evaluation.variants import Variant, lexical_aligner, validation_config_for
 
 __all__ = [
     "AlignmentPrediction",
     "ExperimentRun",
+    "FileReviewer",
     "GoldMention",
+    "ReviewFile",
+    "ReviewFileError",
+    "experiment_identity",
     "Variant",
     "accepted_relations",
     "alignment_accuracy",

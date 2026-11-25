@@ -1,6 +1,6 @@
 """Shared OpenAI-compatible chat client (OpenRouter, as Module 1) and response cache.
 
-Used by the Module 5 judge and the Module 3 alignment agent. Kept deliberately small:
+Used by the Module 3 alignment agent, the Module 4 enrichment agent and the Module 5 judge. Kept deliberately small:
 callers own prompts, output parsing, caching keys and budgets.
 """
 
@@ -41,8 +41,10 @@ class OpenRouterChatClient:
         base_url: str = "https://openrouter.ai/api/v1",
         timeout_seconds: float = 60,
         client: httpx.Client | None = None,
+        reasoning_effort: str | None = None,
     ):
         self.provider = provider
+        self.reasoning_effort = reasoning_effort
         self.api_key = api_key or os.environ.get("OPENROUTER_API_KEY")
         if not self.api_key:
             raise RuntimeError("OPENROUTER_API_KEY is required for LLM calls")
@@ -61,6 +63,8 @@ class OpenRouterChatClient:
         }
         if self.provider:
             body["provider"] = {"order": [self.provider], "allow_fallbacks": False, "require_parameters": True}
+        if self.reasoning_effort:
+            body["reasoning_effort"] = self.reasoning_effort
         response = self.client.post("/chat/completions", json=body, headers={"Authorization": "Bearer " + self.api_key})
         response.raise_for_status()
         data = _completion_json(response)
@@ -68,6 +72,26 @@ class OpenRouterChatClient:
         return ChatCompletion(
             text=data["choices"][0]["message"]["content"] or "", model_version=data.get("model"), usage=usage
         )
+
+
+def chat_client_for(endpoint: Any) -> ChatClient:
+    """Client for an agent config (Module 3 `adjudication.agent`, Module 4 `agent`, Module 5 `judge`): an
+    OpenAI-compatible endpoint, OpenRouter unless `base_url` / the env var `base_url_env` names another one
+    (e.g. a local router). The key comes from the env var `api_key_env` (default OPENROUTER_API_KEY) and
+    never enters configs or logs."""
+    key_env = getattr(endpoint, "api_key_env", None) or "OPENROUTER_API_KEY"
+    api_key = os.environ.get(key_env)
+    if not api_key:
+        raise RuntimeError(f"{key_env} is required for LLM calls")
+    base_url = getattr(endpoint, "base_url", None)
+    if getattr(endpoint, "base_url_env", None):
+        base_url = os.environ.get(endpoint.base_url_env, "").strip()
+        if not base_url:
+            raise RuntimeError(f"{endpoint.base_url_env} is required (router base URL)")
+    extra = {"base_url": base_url} if base_url else {}
+    return OpenRouterChatClient(provider=endpoint.provider, api_key=api_key,
+                                timeout_seconds=endpoint.request_timeout_seconds,
+                                reasoning_effort=getattr(endpoint, "reasoning_effort", None), **extra)
 
 
 def _completion_json(response: httpx.Response) -> dict[str, Any]:
@@ -231,12 +255,18 @@ class CappedChatClient:
 
     def __init__(self, inner: ChatClient, *, max_requests: int, ledger_path: str | Path) -> None:
         self.inner, self.max_requests, self.path = inner, max_requests, Path(ledger_path)
-        self.calls: list[dict[str, Any]] = (
-            json.loads(self.path.read_text(encoding="utf-8"))["calls"] if self.path.exists() else []
-        )
+        self.calls: list[dict[str, Any]] = []
+        self._load()
+
+    def _load(self) -> None:
+        # Re-read before every request: several clients (e.g. the Module 3 and Module 4 agents) may share
+        # one ledger and therefore one cap.
+        if self.path.exists():
+            self.calls = json.loads(self.path.read_text(encoding="utf-8"))["calls"]
 
     @property
     def used(self) -> int:
+        self._load()
         return len(self.calls)
 
     def _save(self) -> None:
@@ -248,6 +278,7 @@ class CappedChatClient:
     def complete(
         self, *, model: str, messages: list[dict[str, str]], temperature: float, max_tokens: int
     ) -> ChatCompletion:
+        self._load()
         if self.used >= self.max_requests:
             raise RequestCapExceeded(f"request cap reached ({self.used}/{self.max_requests}, ledger {self.path})")
         entry: dict[str, Any] = {"n": self.used + 1, "model": model, "status": "SENT"}

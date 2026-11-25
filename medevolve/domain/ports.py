@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Protocol
 
-from medevolve.domain.enums import Language, Polarity, ProposalStatus
+from medevolve.domain.enums import Language, Polarity, ProposalStatus, UpdateAction
 from medevolve.domain.proposal import UpdateProposal
 from medevolve.domain.refs import Ref
 
@@ -54,6 +54,8 @@ class ClaimView:
     qualifiers_hash: str
     evidence_ids: frozenset[str] = field(default_factory=frozenset)
     modality: str = "ASSERTED"
+    # Language of the source statement (None for seeded claims that do not state it).
+    language: Language | None = None
 
 
 @dataclass(frozen=True)
@@ -63,6 +65,18 @@ class LocalConceptView:
     language: Language
     status: str
     preferred_label: str | None = None
+    entity_type: str | None = None
+
+
+@dataclass(frozen=True)
+class InformationObjectView:
+    """An information object of the local layer (local-layer-design.md §2): alias (lexical term),
+    description or claim, with its language and the concepts it refers to."""
+
+    ref: Ref
+    kind: Literal["ALIAS", "DESCRIPTION", "CLAIM"]
+    language: Language | None
+    concept_refs: tuple[Ref, ...]
 
 
 @dataclass(frozen=True)
@@ -110,6 +124,15 @@ class KGSnapshotReader(Protocol):
         """Accepted typed relations (LINK_RELATION) whose source is `source_ref`."""
         ...
 
+    def get_local_concept(self, ref: Ref) -> LocalConceptView | None:
+        """The local concept `ref` stands for (through MERGE redirects); None for MeSH or unknown refs.
+        Its `language` is what the language scope (VI–VI / ZH–ZH) is checked against."""
+        ...
+
+    def information_object(self, ref: Ref) -> InformationObjectView | None:
+        """An alias (lexical term), description or claim of the local layer; None otherwise."""
+        ...
+
 
 class AlignmentKGReader(KGSnapshotReader, Protocol):
     """What Module 3 additionally needs: enumerate the accepted local layer to index it once per batch."""
@@ -149,6 +172,12 @@ class ProposalLedger(Protocol):
 
     def find_dependents(self, proposal_id: str) -> list[UpdateProposal]:
         """Proposals whose `depends_on` contains `proposal_id`."""
+        ...
+
+    def find_open_by_action(self, action: UpdateAction) -> list[UpdateProposal]:
+        """KG-changing proposals of `action` that are still open (same statuses as dedup blocking).
+        The Module 4 agent reads the pending CREATE_PROVISIONAL proposals: concepts that exist only
+        as proposals are equivalence candidates too."""
         ...
 
     def upsert(self, proposal: UpdateProposal) -> tuple[UpdateProposal, bool]:

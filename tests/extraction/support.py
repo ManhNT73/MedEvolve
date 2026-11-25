@@ -1,6 +1,10 @@
 """Synthetic result producer and read-only Module 3 stub, never runtime code."""
 import json
+import shutil
 from dataclasses import replace
+from pathlib import Path
+
+import yaml
 
 from medevolve.extraction.config import load_profile
 from medevolve.extraction.contracts import validate_completed
@@ -9,6 +13,32 @@ from medevolve.extraction.intake import verify_input
 from medevolve.extraction.models import ExtractionCompleted, ExtractionResult, QuoteHint
 from medevolve.extraction.repository import ExtractionRepository
 from medevolve.ingestion.models import canonical, digest, utcnow
+
+
+ROUTER_PROFILE = Path("configs/extraction/medical-vi-zh-9router.yaml")
+
+
+def _merge(base, changes):
+    for key, value in changes.items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            _merge(base[key], value)
+        elif value is None:
+            base.pop(key, None)
+        else:
+            base[key] = value
+    return base
+
+
+def router_profile(tmp_path, changes):
+    """The 9router profile with `changes` merged in (None removes a key), written next to copies of
+    its registries so `load_profile` resolves them like a profile in configs/extraction."""
+    data = _merge(yaml.safe_load(ROUTER_PROFILE.read_text(encoding="utf-8")), changes)
+    for name in (data.get("entity_registry", "entity_registry.v1.yaml"), data.get("relation_registry", "relation_registry.v1.yaml"),
+                 data.get("qualifier_registry", "qualifier_registry.v1.yaml")):
+        shutil.copy(ROUTER_PROFILE.parent / name, tmp_path / name)
+    path = tmp_path / "profile.yaml"
+    path.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
+    return path
 
 
 def prepared(lab, language="vi"):

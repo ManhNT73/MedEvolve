@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 from medevolve.domain.enums import RESOLVABLE_MAPPING_TYPES, MappingType, MentionStrategy, RiskLevel, UpdateAction
 from medevolve.domain.hashing import stable_hash
@@ -38,11 +39,62 @@ DEFAULT_BASE_RISK: dict[UpdateAction, RiskLevel] = {
 }
 
 
+class EnrichmentAgentConfig(BaseModel):
+    """LLM enrichment agent (spec §7.3 "rule-based policy + LLM where semantics is needed"; ablation
+    A7 = without it). It decides the concept identity of a mention the rules would turn into a new
+    concept: CREATE / SAME_AS an existing or pending local concept / REVIEW (paper §2: before a new
+    concept is proposed, local concepts and the other candidates are checked for equivalents)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    model: str = Field(min_length=1)
+    provider: str | None = None
+    # OpenAI-compatible endpoint (None = OpenRouter) or the env var holding it; key from api_key_env.
+    base_url: str | None = None
+    base_url_env: str | None = None
+    api_key_env: str = "OPENROUTER_API_KEY"
+    temperature: float = Field(default=0, ge=0, le=2)
+    max_output_tokens: int = Field(default=900, ge=100)
+    prompt_version: str = "enrichment-agent-v2"
+    request_timeout_seconds: float = Field(default=60, gt=0, le=180)
+    # Model calls per mention, including SEARCH steps and one repair of an invalid answer.
+    max_steps: int = Field(default=3, ge=1, le=6)
+    max_queries_per_search: int = Field(default=3, ge=1, le=5)
+    max_query_chars: int = Field(default=80, ge=10, le=200)
+    # Source text shown around the mention (evidence quotes + descriptions of the same document).
+    max_context_chars: int = Field(default=600, ge=50, le=4000)
+    # Local-concept search (char n-gram Dice over accent-folded labels/terms; uncalibrated).
+    max_candidates_shown: int = Field(default=8, ge=1, le=20)
+    min_similarity: float = Field(default=0.35, ge=0, le=1)
+    ngram_sizes: list[int] = Field(default_factory=lambda: [2, 3])
+    # Hard cap on model calls for one service instance (one batch). None = no cap.
+    max_model_calls_per_batch: int | None = Field(default=50, ge=1)
+    # DEGRADE = use the rule decision (reason AGENT_UNAVAILABLE); FAIL = leave the mention pending.
+    on_failure: Literal["DEGRADE", "FAIL"] = "DEGRADE"
+    # OpenAI-compatible routers: sent as `reasoning_effort` (9router -> Gemini thinking level; "low" = no
+    # reasoning tokens on gemini-3.8-flash, "none" is refused). None = not sent, and not in the dump/hash.
+    reasoning_effort: Literal["low", "medium", "high"] | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_reasoning(self, handler: Any) -> dict[str, Any]:
+        # Unset = dumps (and hashes) exactly as before the field existed.
+        data = handler(self)
+        if data.get("reasoning_effort") is None:
+            data.pop("reasoning_effort", None)
+        return data
+
+    @model_validator(mode="after")
+    def _endpoint(self) -> EnrichmentAgentConfig:
+        if self.base_url and self.base_url_env:
+            raise ValueError("enrichment agent: set base_url or base_url_env, not both")
+        return self
+
+
 class EnrichmentPolicyConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     policy_name: str = "rule-based-baseline"
-    policy_version: str = "enrichment-policy-v3"
+    policy_version: str = "enrichment-policy-v4"
     mapping_type_actions: dict[MappingType, MentionStrategy] = Field(
         default_factory=lambda: dict(DEFAULT_MAPPING_TYPE_ACTIONS)
     )
@@ -74,6 +126,17 @@ class EnrichmentPolicyConfig(BaseModel):
     honor_alignment_requires_review: bool = True
     enable_local_merge_detection: bool = True
     base_risk: dict[UpdateAction, RiskLevel] = Field(default_factory=lambda: dict(DEFAULT_BASE_RISK))
+    # None = rule-based decisions only (the baseline; ablation A7).
+    agent: EnrichmentAgentConfig | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_agent(self, handler: Any) -> dict[str, Any]:
+        # A rule-only config dumps (and hashes) exactly as before the agent existed, so its proposal
+        # IDs and the fingerprints of experiments / review files do not change.
+        data = handler(self)
+        if self.agent is None:
+            data.pop("agent", None)
+        return data
 
     @model_validator(mode="after")
     def _invariants(self) -> EnrichmentPolicyConfig:

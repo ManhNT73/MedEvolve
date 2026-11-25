@@ -238,6 +238,9 @@ class ReviewFlag(StrEnum):
     POLYSEMOUS_TERM = "POLYSEMOUS_TERM"
     MIXED_EVIDENCE_STANCE = "MIXED_EVIDENCE_STANCE"
     MERGE_REQUIRES_REVIEW = "MERGE_REQUIRES_REVIEW"
+    # The mention is identified with an existing/pending local concept on the Module 4 agent's
+    # judgement alone (no shared normalized label). Module 5 always sends it to a human.
+    MODEL_ONLY_EQUIVALENCE = "MODEL_ONLY_EQUIVALENCE"
 
 
 class ReasonCode(StrEnum):
@@ -272,6 +275,13 @@ class ReasonCode(StrEnum):
     POSSIBLE_EQUIVALENT_IN_BATCH = "POSSIBLE_EQUIVALENT_IN_BATCH"
     # The referenced concept is introduced by another proposal of the ledger (dependency order).
     REFERENCES_PROPOSED_CONCEPT = "REFERENCES_PROPOSED_CONCEPT"
+    # Module 4 agent (concept identity before CREATE_PROVISIONAL).
+    AGENT_NEW_CONCEPT = "AGENT_NEW_CONCEPT"
+    AGENT_SAME_AS_LOCAL_CONCEPT = "AGENT_SAME_AS_LOCAL_CONCEPT"
+    AGENT_REQUESTED_REVIEW = "AGENT_REQUESTED_REVIEW"
+    # The agent could not decide (provider error, invalid output, budget, replay cache miss): the
+    # rule decision is used instead.
+    AGENT_UNAVAILABLE = "AGENT_UNAVAILABLE"
 
 
 # ------------------------------------------------------------------ Module 5

@@ -15,6 +15,7 @@ from medevolve.mesh.snapshot import (
     load_mesh_json,
     load_nlm_xml,
     mesh_snapshot_from_data,
+    nlm_release_names,
 )
 
 __all__ = [
@@ -30,4 +31,5 @@ __all__ = [
     "load_mesh_json",
     "load_nlm_xml",
     "mesh_snapshot_from_data",
+    "nlm_release_names",
 ]

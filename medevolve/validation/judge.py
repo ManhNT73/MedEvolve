@@ -33,6 +33,7 @@ from medevolve.llm import (  # noqa: F401  (re-exported for existing callers)
     InMemoryResponseCache,
     OpenRouterChatClient,
     ResponseCache,
+    chat_client_for,
     strip_json_fence,
 )
 from medevolve.validation.config import JudgeConfig
@@ -148,6 +149,8 @@ class LLMSemanticJudge:
             "temperature": self.config.temperature,
             "prompt_version": self.config.prompt_version,
             "prompt_hash": self.prompt_hash,
+            # Only for a non-OpenRouter endpoint, so existing identities / cached answers stay valid.
+            **self.config.endpoint_identity(),
         }
 
     def _messages(self, request: JudgeRequest) -> list[dict[str, str]]:
@@ -222,8 +225,10 @@ class LLMSemanticJudge:
 
 
 def build_judge(config: JudgeConfig, client: ChatClient | None = None, cache: JudgeCache | None = None) -> SemanticJudge:
+    """`lexical` -> the deterministic baseline; `llm` -> the LLM judge. Without `client`, one is made for
+    the configured endpoint (OpenRouter or e.g. the local 9router; uncapped: scripts pass a capped one)."""
     if config.kind == "lexical":
         return LexicalGroundingJudge()
     if client is None:
-        client = OpenRouterChatClient(provider=config.provider, timeout_seconds=config.request_timeout_seconds)
+        client = chat_client_for(config)
     return LLMSemanticJudge(client, config, cache)

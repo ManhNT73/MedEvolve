@@ -8,10 +8,10 @@ it is part of every validation key.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 from medevolve.domain.enums import (
     MUTATING_ACTIONS,
@@ -59,21 +59,49 @@ RISK_ORDER: dict[RiskLevel, int] = {RiskLevel.LOW: 0, RiskLevel.MEDIUM: 1, RiskL
 class JudgeConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    # `lexical`: deterministic baseline (verbatim support only, abstains otherwise).
-    # `llm`: LLM-as-a-judge via an OpenAI-compatible endpoint (§8.5).
+    # `lexical`: deterministic baseline (verbatim support only, abstains otherwise; ablation).
+    # `llm`: LLM-as-a-judge via an OpenAI-compatible endpoint (§8.5) — the Module 5 agent.
     kind: Literal["lexical", "llm"] = "lexical"
     model: str | None = None
     provider: str | None = None
+    # Endpoint, as the Module 3/4 agents: OpenRouter unless `base_url` / the env var `base_url_env`
+    # names another OpenAI-compatible one (e.g. the local 9router); the key comes from the env var
+    # `api_key_env` (None = OPENROUTER_API_KEY) and never enters configs or logs.
+    base_url: str | None = None
+    base_url_env: str | None = None
+    api_key_env: str | None = None
     temperature: float = Field(default=0, ge=0, le=2)
     max_output_tokens: int = Field(default=600, ge=50)
     prompt_version: str = "validation-judge-v1"
     request_timeout_seconds: float = Field(default=60, gt=0, le=180)
+    # OpenAI-compatible routers: sent as `reasoning_effort` (9router -> Gemini thinking level; "low" = no
+    # reasoning tokens on gemini-3.8-flash, "none" is refused). None = not sent, and not in the dump/hash.
+    reasoning_effort: Literal["low", "medium", "high"] | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_endpoint(self, handler: Any) -> dict[str, Any]:
+        # A config without an explicit endpoint dumps (and hashes) exactly as before these fields
+        # existed, so validation keys and experiment / review-file fingerprints do not change.
+        data = handler(self)
+        for key in _ENDPOINT_FIELDS:
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
 
     @model_validator(mode="after")
     def _llm_needs_model(self) -> JudgeConfig:
         if self.kind == "llm" and not self.model:
             raise ValueError("judge.kind=llm requires judge.model")
+        if self.base_url and self.base_url_env:
+            raise ValueError("judge: set base_url or base_url_env, not both")
         return self
+
+    def endpoint_identity(self) -> dict[str, str]:
+        """Where the model is served (part of the judge identity / cache key when not OpenRouter)."""
+        return {k: v for k in ("base_url", "base_url_env") if (v := getattr(self, k))}
+
+
+_ENDPOINT_FIELDS = ("base_url", "base_url_env", "api_key_env", "reasoning_effort")
 
 
 class ValidationPolicyConfig(BaseModel):
@@ -82,7 +110,7 @@ class ValidationPolicyConfig(BaseModel):
     policy_name: str = "layered-gates-baseline"
     policy_version: str = "validation-v3"
     # Version of the gate code; part of the key like policy_version (§10.5 validation_runs).
-    evaluator_version: str = "validation-gates-v1"
+    evaluator_version: str = "validation-gates-v2"
 
     supported_languages: list[Language] = Field(default_factory=lambda: [Language.VI, Language.ZH])
 

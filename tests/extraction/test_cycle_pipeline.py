@@ -112,3 +112,42 @@ def test_time_cutoffs_split_like_the_chronological_replay():
     assert time_cutoffs(keys, 2) == [("t2", "b"), ("t3", "c")]
     assert time_cutoffs(keys[:1], 3) == [("t1", "a"), ("t1", "a"), ("t1", "a")]
     assert time_cutoffs([], 2) == [("", ""), ("", "")]
+
+
+def _other_profile(profile, revision):
+    from dataclasses import replace
+    backend = profile.config.backend.model_copy(update={"revision": revision})
+    return replace(profile, config=profile.config.model_copy(update={"backend": backend}))
+
+
+def test_runs_of_another_profile_do_not_take_the_cycle_slot(lab, monkeypatch):
+    # The run prose_input planned (and a reprocess of it) belong to an earlier profile; they are older than
+    # the run of the current profile, so with one slot per cycle they used to take it every cycle
+    # (NOT_RUN:EXTRACTION_PROFILE_CHANGED) and the version never ran.
+    pipeline, repository, old_profile, old_run = prose_input(lab, monkeypatch)
+    old_reprocess = repository.enqueue_version(old_run["document_version_id"], old_profile, variant="EXT-B1-DIRECT",
+                                               generation=1, parent_run_id=old_run["run_id"])
+    profile = _other_profile(old_profile, "fixture-v2")
+    current = repository.enqueue_version(old_run["document_version_id"], profile, variant="EXT-B1-DIRECT")
+    provider = ProviderDouble(profile)
+    cycles = CyclePipeline(_store(pipeline, profile), _runner(), extraction_backend=provider.backend,
+                           extraction_runs_per_cycle=1, intake_variant="EXT-B1-DIRECT")
+    report = cycles.run_cycle()
+    assert {(r["extraction_run_id"], r["status"]) for r in report.extraction} == {
+        (old_run["run_id"], "SKIPPED:EXTRACTION_PROFILE_CHANGED"),
+        (old_reprocess["run_id"], "SKIPPED:EXTRACTION_PROFILE_CHANGED"),
+        (current["run_id"], "COMPLETED")}  # generation 0 of the new profile is not blocked by generation 1 of the old
+    assert report.summary()["m2_runs"] == 1 and report.summary()["m2_calls"] == len(provider.posts) > 0
+    assert [e["extraction_run_id"] for e in report.entered] == [current["run_id"]]
+
+
+def test_only_the_newest_generation_of_a_version_runs(lab, monkeypatch):
+    pipeline, repository, profile, first = prose_input(lab, monkeypatch)
+    second = repository.enqueue_version(first["document_version_id"], profile, variant="EXT-B1-DIRECT",
+                                        generation=1, parent_run_id=first["run_id"])
+    store = _store(pipeline, profile)
+    assert [r["run_id"] for r in store.runnable()] == [second["run_id"]]
+    executed = store.execute(ProviderDouble(profile).backend, max_runs=1)
+    assert [(r["extraction_run_id"], r["status"]) for r in executed] == [
+        (first["run_id"], "SKIPPED:SUPERSEDED_BY_GENERATION_1"), (second["run_id"], "COMPLETED")]
+    assert repository.run(first["run_id"])["status"] == "PLANNED"  # skipped, never touched

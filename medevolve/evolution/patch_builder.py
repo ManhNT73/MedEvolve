@@ -5,6 +5,13 @@ IDs and its evidence; evidence is linked to its document version and source (§1
 derive from the proposal (or, for local concepts, are the deterministic `MEDE:LC:<uuid5>` Module 4
 put in the payload), so a retried apply MERGEs onto the same records.
 
+Local layer (local-layer-design.md): the patch writes either *information objects* — an alias (a
+LexicalTerm and its DENOTES edge), a description or a claim, each tagged `info_kind`, with its language
+and the concept reference it attaches to (`target_ref`, or `subject_ref`/`object_ref`) — or the *local
+concept graph*: a new concept stored in the MeSH-compatible record structure (Record -> Concepts[] ->
+Terms[]), relations and merges. The language scope is re-checked on the patch (VI–EN, VI–VI, ZH–EN,
+ZH–ZH only): a violation is `PatchInvalid`.
+
 Two kinds of failure:
 * `PatchConflict` — the graph no longer satisfies the proposal's preconditions (target gone,
   duplicate appeared). The change may still be right on the new graph: 409 + revalidation.
@@ -40,6 +47,13 @@ from medevolve.domain.evolution import (
     RecordStatus,
 )
 from medevolve.domain.hashing import evolution_id_for, local_concept_id_from_key
+from medevolve.domain.local_layer import (
+    InformationKind,
+    concept_pair_allowed,
+    initial_local_record_props,
+    local_pair_allowed,
+    scope_language,
+)
 from medevolve.domain.normalization import description_content_hash, normalize_surface, qualifiers_hash
 from medevolve.domain.policies import assert_no_official_mesh_mutation
 from medevolve.domain.ports import DocumentVersionView, SourceView, UpstreamRecords
@@ -55,6 +69,7 @@ from medevolve.persistence.graph_memory import (
     lexical_key,
     local_label_key,
     node_key_for,
+    ref_for,
     relation_key,
 )
 
@@ -254,6 +269,9 @@ class PatchBuilder:
             raise PatchInvalid(["PAYLOAD_CONTRACT_VIOLATION"], error=str(exc)) from exc
 
         evidence = resolve_evidence(proposal, self.upstream, proposal.evidence_ids)
+        extraction = self.upstream.get_extraction(proposal.extraction_run_id)
+        # Language of the source the proposal comes from (information objects are bound to it).
+        self._source_language = str(extraction.language) if extraction is not None else None
         extra: list[EvidenceRecord] = []
         merged_ids: list[str] = []
         for dup in duplicates:
@@ -370,6 +388,23 @@ class PatchBuilder:
             and p.get("record_status") in VISIBLE_STATUSES
         ]
 
+    def _concept_language(self, key: NodeKey) -> str | None:
+        if key.label is NodeLabel.LOCAL_CONCEPT:
+            return (self.state.node(key) or {}).get("language")
+        return None
+
+    def _check_scope(self, language: str | None, concept: NodeKey, role: str) -> None:
+        """local-layer-design.md §4: MeSH from vi/zh, local concepts only from their own language."""
+        ref = ref_for(concept)
+        if ref is None or not concept_pair_allowed(language, ref, self._concept_language(concept)):
+            raise PatchInvalid(["LANGUAGE_PAIR_NOT_ALLOWED"], role=role, language=language, concept=concept.id,
+                               concept_language=self._concept_language(concept))
+
+    def _alias_props(self, target: NodeKey, language: str, **props: Any) -> dict[str, Any]:
+        ref = ref_for(target)
+        return {"info_kind": InformationKind.ALIAS.value, "language": language,
+                "target_ref": ref.model_dump(mode="json") if ref else None, **props}
+
     def _denotes(self, term: NodeKey, target: NodeKey) -> bool:
         props = self.state.edge(EdgeKey(type=EdgeType.DENOTES, source=term, target=target))
         return props is not None and props.get("record_status") in VISIBLE_STATUSES
@@ -380,6 +415,7 @@ class PatchBuilder:
         pl = p.payload
         target = self._require_concept(p.target_ref, "TARGET")  # type: ignore[arg-type]
         self._check_mapping(pl["mapping_type"])
+        self._check_scope(pl["language"], target, "TARGET")
         existing = self._visible_terms(pl["surface_norm"], pl["language"])
         if any(self._denotes(k, target) for k, _ in existing):
             raise PatchConflict(["DUPLICATE_IN_GRAPH"])
@@ -392,8 +428,9 @@ class PatchBuilder:
         self._create_or_reactivate(term, self._local(
             surface=pl["surface"], surface_norm=pl["surface_norm"], language=pl["language"],
             term_type=pl["term_type"], status="ACCEPTED", evidence_ids=ev_ids), "DUPLICATE_IN_GRAPH")
-        self._edge(EdgeType.DENOTES, term, target, mapping_type=pl["mapping_type"], mapping_status="ACCEPTED",
-                   evidence_ids=ev_ids)
+        # The alias object = this term + its DENOTES edge to the concept (target_ref).
+        self._edge(EdgeType.DENOTES, term, target, **self._alias_props(
+            target, pl["language"], mapping_type=pl["mapping_type"], mapping_status="ACCEPTED", evidence_ids=ev_ids))
         self._link_evidence(term, evidence)
         return Ref(kind=RefKind.LEXICAL_TERM, id=term.id)
 
@@ -407,11 +444,12 @@ class PatchBuilder:
             raise PatchConflict(["TERM_NOT_IN_GRAPH"], term_id=term.id)
         if props.get("surface_norm") != pl["surface_norm"] or props.get("language") != pl["language"]:
             raise PatchInvalid(["TERM_SURFACE_MISMATCH"], term_id=term.id)
+        self._check_scope(pl["language"], target, "TARGET")
         if self._denotes(term, target):
             raise PatchConflict(["DUPLICATE_IN_GRAPH"])
         ev_ids = sorted({e.evidence_id for e in evidence})
-        self._edge(EdgeType.DENOTES, term, target, mapping_type=pl["mapping_type"], mapping_status="ACCEPTED",
-                   evidence_ids=ev_ids)
+        self._edge(EdgeType.DENOTES, term, target, **self._alias_props(
+            target, pl["language"], mapping_type=pl["mapping_type"], mapping_status="ACCEPTED", evidence_ids=ev_ids))
         self._add("SET_NODE_PROPS", node=term,
                   props={"evidence_ids": sorted(set(props.get("evidence_ids", [])) | set(ev_ids))})
         self._link_evidence(term, evidence)
@@ -422,6 +460,7 @@ class PatchBuilder:
         assert p.target_ref is not None
         target = self._require_concept(p.target_ref, "TARGET")
         target_ref = self._resolved_ref(p.target_ref, target)
+        self._check_scope(pl["language"], target, "TARGET")
         if pl["content_hash"] != description_content_hash(pl["text"]):
             raise PatchInvalid(["CONTENT_HASH_MISMATCH"])
         for _, d in self.state.iter_nodes(NodeLabel.DESCRIPTION):
@@ -435,6 +474,7 @@ class PatchBuilder:
                 raise PatchConflict(["DUPLICATE_IN_GRAPH"])
         desc = NodeKey(label=NodeLabel.DESCRIPTION, id=description_id_for(p.proposal_id))
         self._create_or_reactivate(desc, self._local(
+            info_kind=InformationKind.DESCRIPTION.value,
             text=pl["text"], content_hash=pl["content_hash"], language=pl["language"],
             description_type=pl["description_type"], target_ref=target_ref.model_dump(mode="json"),
             validation_status=p.status.value, evidence_ids=sorted({e.evidence_id for e in evidence})),
@@ -449,6 +489,8 @@ class PatchBuilder:
         subject = self._require_concept(subject_ref, "CLAIM_SUBJECT")
         obj = self._require_concept(object_ref, "CLAIM_OBJECT")
         subject_ref, object_ref = self._resolved_ref(subject_ref, subject), self._resolved_ref(object_ref, obj)
+        self._check_scope(pl["language"], subject, "CLAIM_SUBJECT")
+        self._check_scope(pl["language"], obj, "CLAIM_OBJECT")
         if pl["qualifiers_hash"] != qualifiers_hash(pl.get("qualifiers", [])):
             raise PatchInvalid(["QUALIFIERS_HASH_MISMATCH"])
         conflicting: set[str] = set(pl.get("conflicting_claim_ids", []))
@@ -466,6 +508,7 @@ class PatchBuilder:
         claim = NodeKey(label=NodeLabel.MEDICAL_CLAIM, id=claim_id_for(p.proposal_id))
         stances = {k: str(v) for k, v in pl.get("evidence_stances", {}).items()}
         self._create_or_reactivate(claim, self._local(
+            info_kind=InformationKind.CLAIM.value, language=pl["language"],
             subject_ref=subject_ref.model_dump(mode="json"), predicate=pl["predicate"],
             object_ref=object_ref.model_dump(mode="json"), polarity=pl["polarity"], modality=pl["modality"],
             statement_kind=pl["statement_kind"], author_stance=pl["author_stance"], attribution=pl["attribution"],
@@ -489,6 +532,9 @@ class PatchBuilder:
             raise PatchInvalid(["CREATE_PROVISIONAL_WITH_TARGET"])
         if pl["source_mapping_type"] in {t.value for t in RESOLVABLE_MAPPING_TYPES}:
             raise PatchInvalid(["EXACT_MAPPING_MUST_NOT_CREATE_CONCEPT"])
+        if scope_language(pl["language"]) is None:
+            # Local concepts are created from vi or zh sources; EN is the official MeSH side.
+            raise PatchInvalid(["LOCAL_CONCEPT_LANGUAGE_NOT_ALLOWED"], language=pl["language"])
         label_norm = normalize_surface(pl["preferred_label"])
         expected_id = local_concept_id_from_key(provisional_dedup_key(label_norm, Language(pl["language"]), pl["entity_type"]))
         if pl["proposed_local_concept_id"] != expected_id or pl["label_norm"] != label_norm:
@@ -496,12 +542,15 @@ class PatchBuilder:
             raise PatchInvalid(["PROVISIONAL_ID_NOT_DETERMINISTIC"])
         lc = NodeKey(label=NodeLabel.LOCAL_CONCEPT, id=pl["proposed_local_concept_id"])
         ev_ids = sorted({e.evidence_id for e in evidence})
+        term = NodeKey(label=NodeLabel.LEXICAL_TERM, id=local_term_id(label_norm, pl["language"]))
+        # MeSH-compatible local record (Record -> Concepts[] -> Terms[]); no NLM UI, no tree number.
         self._create_or_reactivate(lc, self._local(
             preferred_label=pl["preferred_label"], label_norm=label_norm, language=pl["language"],
             entity_type=pl["entity_type"], status="PROVISIONAL", source_mapping_type=pl["source_mapping_type"],
-            evidence_ids=ev_ids), "DUPLICATE_IN_GRAPH")
+            evidence_ids=ev_ids, **initial_local_record_props(
+                preferred_label=pl["preferred_label"], language=pl["language"], label_term_id=term.id)),
+            "DUPLICATE_IN_GRAPH")
         # The concept's own label (identity, not an alignment): EXACT by construction, still provisional.
-        term = NodeKey(label=NodeLabel.LEXICAL_TERM, id=local_term_id(label_norm, pl["language"]))
         term_props = self.state.node(term)
         if term_props is None or term_props.get("record_status") not in VISIBLE_STATUSES:
             self._create_or_reactivate(term, self._local(
@@ -514,13 +563,18 @@ class PatchBuilder:
                    basis="PROVISIONAL_LABEL_IDENTITY", evidence_ids=ev_ids)
         self._link_evidence(lc, evidence)
         self._link_evidence(term, evidence)
-        # Unconfirmed candidates stay CANDIDATE_MATCH, never DENOTES (§9.2 rule 4, §14.2).
+        # Unconfirmed candidates stay CANDIDATE_MATCH, never DENOTES (§9.2 rule 4, §14.2); only to
+        # MeSH or to local concepts of the same language.
         for cand in pl.get("candidate_mappings", []):
             try:
                 ref = concept_ref_from_uri(cand["target_uri"])
             except ValueError:
                 continue
-            if self.state.concept_visible(ref) and ref.id != lc.id:
+            if (
+                self.state.concept_visible(ref)
+                and ref.id != lc.id
+                and concept_pair_allowed(pl["language"], ref, self._concept_language(node_key_for(ref)))
+            ):
                 self._edge(EdgeType.CANDIDATE_MATCH, lc, node_key_for(ref), status="UNCONFIRMED",
                            score=cand.get("retrieval_score"), semantic_relation=cand["semantic_relation"],
                            method=cand["method"])
@@ -536,6 +590,9 @@ class PatchBuilder:
         merged = self._require_concept(merged_ref, "MERGE_MERGED", follow_redirects=False)
         if survivor == merged:
             raise PatchConflict(["MERGE_ALREADY_DONE"], ref=merged_ref.key())
+        if not local_pair_allowed(self._concept_language(survivor), self._concept_language(merged)):
+            # Dedup/merge of local concepts only within one language (local-layer-design.md §5).
+            raise PatchInvalid(["MERGE_ACROSS_LANGUAGES"], survivor=survivor.id, merged=merged.id)
         ev_ids = sorted({e.evidence_id for e in evidence})
         self._add("SET_NODE_PROPS", node=merged, props={
             "record_status": RecordStatus.MERGED.value, "merged_into": survivor.id, "merged_by_proposal_id": p.proposal_id})
@@ -547,7 +604,10 @@ class PatchBuilder:
                 continue
             self._add("SET_EDGE_PROPS", edge=ekey, props={"record_status": RecordStatus.MERGED.value,
                                                            "redirected_to": survivor.id})
-            carried = {k: v for k, v in eprops.items() if k in ("mapping_type", "mapping_status", "basis", "evidence_ids")}
+            carried = {k: v for k, v in eprops.items()
+                       if k in ("mapping_type", "mapping_status", "basis", "evidence_ids", "info_kind", "language")}
+            if eprops.get("target_ref") is not None:
+                carried["target_ref"] = survivor_ref.model_dump(mode="json")
             self._edge(ekey.type, ekey.source, survivor, redirected_from=merged.id, **carried)
             src = self.state.node(ekey.source) or {}
             merged_json = merged_ref.model_dump(mode="json")
@@ -585,6 +645,8 @@ class PatchBuilder:
         target = self._require_concept(p.target_ref, "TARGET")
         if source == target:
             raise PatchInvalid(["RELATION_BETWEEN_SAME_CONCEPT"])
+        self._check_scope(self._source_language, source, "RELATION_SOURCE")
+        self._check_scope(self._concept_language(source), target, "TARGET")
         existing = self.state.edge(EdgeKey(type=EdgeType.CONCEPT_RELATION, source=source, target=target))
         if existing is not None and existing.get("record_status") in VISIBLE_STATUSES:
             raise PatchConflict(["DUPLICATE_IN_GRAPH"])
@@ -602,6 +664,7 @@ class PatchBuilder:
         props = self.state.node(entity)
         if props is None or props.get("record_status") not in VISIBLE_STATUSES:
             raise PatchConflict(["ENTITY_NOT_IN_GRAPH"], ref=entity_ref.key())
+        self._check_attach_scope(entity, props)
         have = set(props.get("evidence_ids", []))
         new = [e for e in evidence if e.evidence_id not in have]
         if not new:
@@ -610,6 +673,21 @@ class PatchBuilder:
                   props={"evidence_ids": sorted(have | {e.evidence_id for e in new})})
         self._link_evidence(entity, new, {k: str(v) for k, v in pl.get("evidence_stances", {}).items()})
         return entity_ref
+
+    def _check_attach_scope(self, entity: NodeKey, props: dict[str, Any]) -> None:
+        """New evidence in the source language may only extend a record that language can reach."""
+        language = self._source_language
+        if entity.label is NodeLabel.LOCAL_CONCEPT:
+            self._check_scope(language, entity, "ENTITY")
+        elif entity.label in (NodeLabel.LEXICAL_TERM, NodeLabel.DESCRIPTION):
+            if props.get("language") is not None and language is not None and props["language"] != language:
+                raise PatchInvalid(["LANGUAGE_PAIR_NOT_ALLOWED"], role="ENTITY", language=language,
+                                   entity=entity.id, entity_language=props["language"])
+        elif entity.label is NodeLabel.MEDICAL_CLAIM:
+            for field_name in ("subject_ref", "object_ref"):
+                raw = props.get(field_name)
+                if isinstance(raw, dict):
+                    self._check_scope(language, node_key_for(Ref.model_validate(raw)), "CLAIM_ENDPOINT")
 
     @staticmethod
     def _check_mapping(mapping_type: str) -> None:

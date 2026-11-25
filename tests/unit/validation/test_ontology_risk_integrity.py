@@ -1,7 +1,10 @@
 """V3 ontology, V5 risk policy, V6 graph integrity (§8.2, §8.4, §13.3, §18.1 Entity linking/NIL/Risk/Revision)."""
 
+import copy
+
 import pytest
 from builders import (
+    BASE_KG,
     DENGUE,
     FEVER,
     KG_REVISION,
@@ -17,6 +20,9 @@ from builders import (
     tamper,
 )
 from pydantic import ValidationError
+
+from medevolve.domain.refs import concept_ref_from_uri
+from medevolve.persistence.memory import InMemoryKGSnapshot
 
 from medevolve.domain.enums import (
     CorroborationStatus,
@@ -94,8 +100,10 @@ def test_target_missing_from_current_snapshot_is_rejected():
     ext.mention("m1", "Sốt xuất huyết Dengue")
     ext.description("d1", "m1", "Mô tả ví dụ cho fixture.")
     p = one(pl.enrich(ext, [alignment("m1", "EXACT", DENGUE)]), UpdateAction.ENRICH_DESCRIPTION)
-    newer = kg_snapshot(revision=KG_REVISION + 1)
-    newer._concepts.discard(p.target_ref)
+    data = copy.deepcopy(BASE_KG)
+    data["revision"] = KG_REVISION + 1
+    data["mesh_records"] = [r for r in data["mesh_records"] if concept_ref_from_uri(r["mesh_uri"]) != p.target_ref]
+    newer = InMemoryKGSnapshot(data)
     out = pl.validator(kg=newer).validate(p.proposal_id)
     assert "TARGET_NOT_IN_KG" in out.result.reasons
 

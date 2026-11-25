@@ -26,6 +26,7 @@ from medevolve.domain.enums import (
     CandidateRelation,
     MappingType,
 )
+from medevolve.domain.local_layer import local_language_allowed
 from medevolve.mesh.models import MeshConceptRelation
 
 # Evidence of identity must come from the mention's own surface (or a Module 2 abbreviation /
@@ -246,6 +247,14 @@ def enforce_invariants(
 
     if selected is not None and selected not in by_uri:
         abstain("SELECTED_NOT_A_CANDIDATE", "The verdict selected a target that was not among the candidates.")
+    elif (
+        selected is not None
+        and by_uri[selected].info.record_type == "LOCAL_CONCEPT"
+        and not local_language_allowed(request.language, by_uri[selected].info.language)
+    ):
+        # local-layer-design.md §4: only VI–VI / ZH–ZH between a mention and a local concept.
+        abstain("LANGUAGE_PAIR_NOT_ALLOWED",
+                f"A {request.language} mention cannot be aligned to a {by_uri[selected].info.language} local concept.")
     if mapping in _NO_TARGET:
         selected = None
     if mapping in RESOLVABLE_MAPPING_TYPES:

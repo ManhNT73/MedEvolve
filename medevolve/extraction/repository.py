@@ -120,7 +120,8 @@ class ExtractionRepository:
         else:
             self.state.db.execute("INSERT INTO extraction_runs(run_id,run_key,document_version_id,profile_id,profile_hash,input_manifest_hash,chunk_manifest_hash,source_policy_hash,profile,input_snapshot,variant,generation,parent_run_id,status,created_at,deadline) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (run_id, key, event.document_version_id, profile.config.profile_id, effective_hash, manifest_hash, chunks_hash, policy_hash, canonical(profile.snapshot).decode(), canonical(snapshot).decode(), variant, generation, parent_run_id, status, now, deadline))
         if verified:
-            units = build_units(verified, run_id)
+            packing = profile.config.unit_packing
+            units = build_units(verified, run_id, pack_bytes=profile.config.limits.target_source_context_tokens if packing == "SECTION" else None)
             for unit in units:
                 self.state.db.execute("INSERT INTO extraction_units(unit_id,run_id,unit_key,payload) VALUES(?,?,?,?)", (unit.unit_id, run_id, unit.unit_key, canonical(unit.model_dump()).decode()))
             checkpoint = {"required_units": len(units), "unit_ledger_hash": digest([u.model_dump() for u in sorted(units, key=lambda u: u.unit_id)]), "phase": "INPUT_VERIFIED"}

@@ -130,5 +130,5 @@ def test_every_proposal_records_snapshot_and_policy_metadata():
     for p in Harness(kg).run(extraction, alignments).proposals:
         assert p.kg_revision_at_decision == 50
         assert p.mesh_snapshot_id == "mesh-test-snapshot"
-        assert p.model_metadata.policy_version == "enrichment-policy-v3"
+        assert p.model_metadata.policy_version == "enrichment-policy-v4"
         assert p.decision_trace.rule_id

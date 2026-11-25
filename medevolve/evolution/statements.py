@@ -29,15 +29,16 @@ from medevolve.domain.evolution import (
     VISIBLE_STATUSES,
     NodeLabel,
 )
-from medevolve.persistence.graph_memory import GraphState
+from medevolve.persistence.graph_memory import GraphState, official_cached
 
 Layer = Literal["M", "H"]
 _VISIBLE = {s.value for s in VISIBLE_STATUSES}
+_OFFICIAL_EDGE_TYPES = {e.value for e in OFFICIAL_EDGES}
 # Edge properties that are part of what the edge *says* (not bookkeeping).
 _QUALIFYING_PROPS = ("relation", "mapping_type")
 
 
-@dataclass(frozen=True, order=True)
+@dataclass(frozen=True, order=True, slots=True)  # ~2M official statements with SCRs
 class Statement:
     layer: Layer
     subject: str
@@ -60,16 +61,21 @@ def _provenance(evidence_ids: list[str] | None, seeded: bool) -> list[str]:
 
 
 def official_statements(state: GraphState) -> frozenset[Statement]:
+    """M: computed once per official layer (its entries are read-only; a MeSH import replaces them)."""
+    return official_cached(state, "official_statements", lambda: _official_statements(state))
+
+
+def _official_statements(state: GraphState) -> frozenset[Statement]:
     out: set[Statement] = set()
-    for (label, nid), props in state.nodes.items():
+    for (label, nid), props in state.nodes.official.items():
         if NodeLabel(label) not in OFFICIAL_LABELS:
             continue
         if props.get("record_status") != "ACTIVE" or props.get("active", True) is False:
             continue
         out.add(Statement("M", _node_id((label, nid)), "rdf:type", label,
                           f"MESH:{props.get('mesh_snapshot_id', state.mesh_snapshot_id)}"))
-    for (etype, src, tgt), props in state.edges.items():
-        if etype not in {e.value for e in OFFICIAL_EDGES} or props.get("record_status") != "ACTIVE":
+    for (etype, src, tgt), props in state.edges.official.items():
+        if etype not in _OFFICIAL_EDGE_TYPES or props.get("record_status") != "ACTIVE":
             continue
         snapshot = (state.nodes.get(src) or {}).get("mesh_snapshot_id", state.mesh_snapshot_id)
         out.add(Statement("M", _node_id(src), etype, _node_id(tgt), f"MESH:{snapshot}"))
@@ -78,7 +84,7 @@ def official_statements(state: GraphState) -> frozenset[Statement]:
 
 def local_statements(state: GraphState) -> frozenset[Statement]:
     out: set[Statement] = set()
-    for (label, nid), props in state.nodes.items():
+    for (label, nid), props in state.nodes.local.items():
         node_label = NodeLabel(label)
         if node_label in OFFICIAL_LABELS or node_label in PROVENANCE_LABELS:
             continue
@@ -86,8 +92,8 @@ def local_statements(state: GraphState) -> frozenset[Statement]:
             continue
         for prov in _provenance(props.get("evidence_ids"), bool(props.get("seeded"))):
             out.add(Statement("H", _node_id((label, nid)), "rdf:type", label, prov))
-    for (etype, src, tgt), props in state.edges.items():
-        if etype in {e.value for e in OFFICIAL_EDGES}:
+    for (etype, src, tgt), props in state.edges.local.items():
+        if etype in _OFFICIAL_EDGE_TYPES:
             continue
         if NodeLabel(src[0]) in PROVENANCE_LABELS or NodeLabel(tgt[0]) in PROVENANCE_LABELS:
             continue  # evidence links and provenance chains are the provenance, not statements

@@ -21,8 +21,13 @@ class OpenRouterController:
         self.config = pipeline.experiment.llm
         if self.config is None:
             raise AcquisitionError("MODEL_CONFIGURATION_REQUIRED")
-        self.api_key = api_key or os.environ.get("OPENROUTER_API_KEY")
-        self.client = client or httpx.Client(base_url="https://openrouter.ai/api/v1", timeout=self.config.request_timeout_seconds, trust_env=False)
+        # An OpenAI-compatible endpoint other than OpenRouter (e.g. a 9router) when the config names one.
+        self.custom_endpoint = bool(self.config.base_url or self.config.base_url_env)
+        base_url = self.config.base_url or (os.environ.get(self.config.base_url_env, "") if self.config.base_url_env else "") or "https://openrouter.ai/api/v1"
+        if self.custom_endpoint and base_url == "https://openrouter.ai/api/v1":
+            base_url = ""
+        self.api_key = api_key or os.environ.get(self.config.api_key_env or "OPENROUTER_API_KEY")
+        self.client = client or httpx.Client(base_url=base_url.rstrip("/"), timeout=self.config.request_timeout_seconds, trust_env=False)
         self.is_test_double = client is not None
         self.checked = False
 
@@ -33,11 +38,20 @@ class OpenRouterController:
         if self.checked:
             return
         if not self.api_key:
-            raise AcquisitionError("OPENROUTER_API_KEY_REQUIRED")
+            raise AcquisitionError("OPENROUTER_API_KEY_REQUIRED" if not self.config.api_key_env else "API_KEY_REQUIRED", details={"env": self.config.api_key_env})
+        if self.custom_endpoint and not self.is_test_double and not str(self.client.base_url).startswith("http"):
+            raise AcquisitionError("CONTROLLER_ENDPOINT_REQUIRED", details={"env": self.config.base_url_env})
         response = self.client.get("/models", headers={"Authorization": "Bearer " + self.api_key})
         response.raise_for_status()
         models = response.json().get("data", [])
         found = next((m for m in models if m["id"] == self.config.model), None)
+        if self.custom_endpoint:
+            # A router lists its model ids but not their parameters: tool calling is checked on the
+            # first response instead (no tool call -> INVALID_MODEL_ACTION, never executed).
+            if found is None:
+                raise AcquisitionError("MODEL_NOT_AVAILABLE", details={"model": self.config.model})
+            self.checked = True
+            return
         if found is None or "tools" not in found.get("supported_parameters", []):
             raise AcquisitionError("MODEL_TOOL_CALLING_UNSUPPORTED")
         if self.config.reasoning_enabled is not None:
@@ -165,7 +179,7 @@ class OpenRouterController:
         except httpx.HTTPError as exc:
             raise AcquisitionError("CONTROLLER_UNAVAILABLE", details={"phase": "preflight", "exception_type": type(exc).__name__}) from exc
         prompt_path = Path(__file__).parent / "prompts" / (self.config.prompt_version + ".txt")
-        if self.config.prompt_version != "monitoring-acquisition-v3":
+        if self.config.prompt_version not in {"monitoring-acquisition-v3", "monitoring-acquisition-v4", "monitoring-acquisition-v5"}:
             raise AcquisitionError("UNKNOWN_PROMPT_VERSION")
         prompt = prompt_path.read_text(encoding="utf-8")
         observation = self.pipeline.observe(run_id)
@@ -173,6 +187,9 @@ class OpenRouterController:
         observation["due_frontier_count"] = len(observation["due_frontier"])
         observation["due_frontier"] = observation["due_frontier"][:10]
         observation["variant"] = self.pipeline.run(run_id)["variant"]
+        compact = self.config.prompt_version == "monitoring-acquisition-v5"
+        if compact:
+            observation = control_view(observation)
         messages = [{"role": "system", "content": prompt}]
         previous = self.state.one("SELECT a.action_id,a.observation,c.response_uri FROM acquisition_actions a JOIN model_calls c ON c.call_id=a.decision_id WHERE a.run_id=? AND a.observation IS NOT NULL AND c.status='RESPONDED' ORDER BY a.created_at DESC LIMIT 1", (run_id,))
         if previous:
@@ -187,7 +204,10 @@ class OpenRouterController:
                 tool.pop("index", None)
                 messages.append({"role": "user", "content": "Continue acquisition using this previously executed action and its tool result. Reassess the current state below."})
                 messages.append({"role": "assistant", "content": None, "tool_calls": [tool]})
-                messages.append({"role": "tool", "tool_call_id": tool["id"], "content": previous["observation"]})
+                content = previous["observation"]
+                if compact:
+                    content = canonical(shorten(json.loads(content))).decode()
+                messages.append({"role": "tool", "tool_call_id": tool["id"], "content": content})
         messages.append({"role": "user", "content": canonical(observation).decode()})
         if rejected:
             messages.append({"role": "user", "content": canonical({"response_validation_feedback": rejected[0], "instruction": "The previous response was NOT executed. Correct the format and call take_action exactly once with all required fields. Even at completion, call STOP_RUN through take_action; never answer in plain text. Preserve source policy and verify remaining work."}).decode()})
@@ -205,6 +225,18 @@ class OpenRouterController:
             body["parallel_tool_calls"] = False
         if self.config.reasoning_enabled is not None:
             body["reasoning"] = {"enabled": self.config.reasoning_enabled, "exclude": True}
+        if self.custom_endpoint:
+            # OpenRouter-only routing/accounting fields; a router may forward them to an upstream that rejects them.
+            body.pop("provider", None)
+            body.pop("usage", None)
+            body["stream"] = False  # a router may default to SSE, which is not a JSON body
+            # Gemini behind a router accepts only an OpenAPI subset: `discriminator` is refused (400), `const`
+            # is dropped silently (the model then omits the action name). Same constraints, other spelling:
+            # refs inlined, const -> one-value enum, oneOf -> anyOf. The reply is still validated against
+            # ControllerDraft, so nothing that is enforced changes.
+            body["tools"][0]["function"]["parameters"] = router_tool_schema(body["tools"][0]["function"]["parameters"])
+            if self.config.reasoning_effort is not None:
+                body["reasoning_effort"] = self.config.reasoning_effort
         # UTF-8 bytes + overhead is a conservative upper bound, not a shared VI/ZH
         # character-to-token heuristic. Actual provider usage reconciles it later.
         input_bound = len(canonical(body)) + 1024
@@ -230,6 +262,71 @@ class OpenRouterController:
         metadata["request_hash"] = digest(body)
         self.record_received(run_id, call_id, metadata, reserved_tokens, reserved_cost)
         return self.decide(run_id)
+
+
+LIST_LIMIT, TEXT_LIMIT = 15, 1500
+
+
+def shorten(value):
+    """Control summary of an observation for the model: long lists keep their first LIST_LIMIT entries plus
+    a count, long strings are cut. Exact evidence stays in the immutable artifacts (prompt v5)."""
+    if isinstance(value, list):
+        items = [shorten(v) for v in value[:LIST_LIMIT]]
+        return items + ([f"... {len(value) - LIST_LIMIT} more (not shown)"] if len(value) > LIST_LIMIT else [])
+    if isinstance(value, dict):
+        return {k: shorten(v) for k, v in value.items()}
+    if isinstance(value, str) and len(value) > TEXT_LIMIT:
+        return value[:TEXT_LIMIT] + f"... [{len(value) - TEXT_LIMIT} chars cut]"
+    return value
+
+
+def control_view(observation):
+    """Prompt v5 observation: shortened lists (observed_urls alone held hundreds of links, ~50k tokens per
+    call) and `next_step_options`, the actions that make progress on the persisted state: one DISCOVER_URLS
+    per open obligation, RUN_BATCH while due_frontier is not empty, STOP_RUN when nothing is left. They
+    are options computed from the state, not decisions: the model still chooses and every action is
+    validated as before."""
+    view = shorten({k: v for k, v in observation.items() if k != "observed_urls"})
+    view["observed_urls_count"] = len(observation.get("observed_urls", []))
+    view["observed_urls"] = shorten(observation.get("observed_urls", []))
+    options = []
+    for obligation in observation.get("obligations", []):
+        channel, _, endpoint = obligation.partition(":")
+        options.append({"action": {"action": "DISCOVER_URLS", "channel": channel, "endpoint": endpoint},
+                        "why": "clears obligation " + obligation})
+    if observation.get("due_frontier_count"):
+        options.append({"action": {"action": "RUN_BATCH", "max_documents": min(10, observation["due_frontier_count"])},
+                        "why": f"{observation['due_frontier_count']} due URL(s) in scope"})
+    if not observation.get("obligations") and not observation.get("due_frontier_count") and not observation.get("reviews"):
+        options.append({"action": {"action": "STOP_RUN", "status": "COMPLETED_SCOPE"}, "why": "no obligation, due URL or open review left"})
+    view["next_step_options"] = options
+    return view
+
+
+def router_tool_schema(schema):
+    """JSON schema -> the subset Gemini function declarations accept (see the call site)."""
+    defs = schema.get("$defs", {})
+
+    def walk(value):
+        if isinstance(value, list):
+            return [walk(v) for v in value]
+        if not isinstance(value, dict):
+            return value
+        if "$ref" in value:
+            return walk(defs[value["$ref"].rsplit("/", 1)[-1]])
+        out = {}
+        for key, item in value.items():
+            if key in {"$defs", "discriminator", "title"}:
+                continue
+            if key == "const":
+                out["enum"] = [item]
+            elif key == "oneOf":
+                out["anyOf"] = walk(item)
+            else:
+                out[key] = walk(item)
+        return out
+
+    return walk(schema)
 
 
 def run_agent(pipeline, run_id, *, controller=None):

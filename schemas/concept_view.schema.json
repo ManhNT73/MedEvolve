@@ -1,0 +1,487 @@
+{
+  "$defs": {
+    "AliasObject": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "ALIAS",
+          "default": "ALIAS",
+          "title": "Kind",
+          "type": "string"
+        },
+        "object_id": {
+          "title": "Object Id",
+          "type": "string"
+        },
+        "target_ref": {
+          "$ref": "#/$defs/Ref"
+        },
+        "surface": {
+          "title": "Surface",
+          "type": "string"
+        },
+        "language": {
+          "title": "Language",
+          "type": "string"
+        },
+        "term_type": {
+          "title": "Term Type",
+          "type": "string"
+        },
+        "mapping_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Mapping Type"
+        },
+        "review_status": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Review Status"
+        },
+        "record_status": {
+          "title": "Record Status",
+          "type": "string"
+        },
+        "proposal_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Proposal Id"
+        },
+        "evidence": {
+          "items": {
+            "$ref": "#/$defs/EvidenceRef"
+          },
+          "title": "Evidence",
+          "type": "array"
+        }
+      },
+      "required": [
+        "object_id",
+        "target_ref",
+        "surface",
+        "language",
+        "term_type",
+        "record_status"
+      ],
+      "title": "AliasObject",
+      "type": "object"
+    },
+    "ClaimObject": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "CLAIM",
+          "default": "CLAIM",
+          "title": "Kind",
+          "type": "string"
+        },
+        "object_id": {
+          "title": "Object Id",
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "SUBJECT",
+            "OBJECT"
+          ],
+          "title": "Role",
+          "type": "string"
+        },
+        "subject_ref": {
+          "$ref": "#/$defs/Ref"
+        },
+        "predicate": {
+          "title": "Predicate",
+          "type": "string"
+        },
+        "object_ref": {
+          "$ref": "#/$defs/Ref"
+        },
+        "polarity": {
+          "title": "Polarity",
+          "type": "string"
+        },
+        "modality": {
+          "title": "Modality",
+          "type": "string"
+        },
+        "qualifiers": {
+          "anyOf": [
+            {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "type": "array"
+            },
+            {
+              "additionalProperties": true,
+              "type": "object"
+            }
+          ],
+          "title": "Qualifiers"
+        },
+        "language": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Language"
+        },
+        "review_status": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Review Status"
+        },
+        "record_status": {
+          "title": "Record Status",
+          "type": "string"
+        },
+        "proposal_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Proposal Id"
+        },
+        "evidence": {
+          "items": {
+            "$ref": "#/$defs/EvidenceRef"
+          },
+          "title": "Evidence",
+          "type": "array"
+        }
+      },
+      "required": [
+        "object_id",
+        "role",
+        "subject_ref",
+        "predicate",
+        "object_ref",
+        "polarity",
+        "modality",
+        "record_status"
+      ],
+      "title": "ClaimObject",
+      "type": "object"
+    },
+    "ConceptLink": {
+      "additionalProperties": false,
+      "description": "An allowed link of the concept graph, seen from the concept being read.",
+      "properties": {
+        "link_type": {
+          "enum": [
+            "CONCEPT_RELATION",
+            "CANDIDATE_MATCH",
+            "SUPERSEDED_BY"
+          ],
+          "title": "Link Type",
+          "type": "string"
+        },
+        "direction": {
+          "enum": [
+            "OUT",
+            "IN"
+          ],
+          "title": "Direction",
+          "type": "string"
+        },
+        "other_ref": {
+          "$ref": "#/$defs/Ref"
+        },
+        "relation": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Relation"
+        },
+        "status": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Status"
+        },
+        "record_status": {
+          "title": "Record Status",
+          "type": "string"
+        },
+        "evidence_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Evidence Ids",
+          "type": "array"
+        }
+      },
+      "required": [
+        "link_type",
+        "direction",
+        "other_ref",
+        "record_status"
+      ],
+      "title": "ConceptLink",
+      "type": "object"
+    },
+    "DescriptionObject": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "DESCRIPTION",
+          "default": "DESCRIPTION",
+          "title": "Kind",
+          "type": "string"
+        },
+        "object_id": {
+          "title": "Object Id",
+          "type": "string"
+        },
+        "target_ref": {
+          "$ref": "#/$defs/Ref"
+        },
+        "text": {
+          "title": "Text",
+          "type": "string"
+        },
+        "language": {
+          "title": "Language",
+          "type": "string"
+        },
+        "description_type": {
+          "title": "Description Type",
+          "type": "string"
+        },
+        "review_status": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Review Status"
+        },
+        "record_status": {
+          "title": "Record Status",
+          "type": "string"
+        },
+        "proposal_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Proposal Id"
+        },
+        "evidence": {
+          "items": {
+            "$ref": "#/$defs/EvidenceRef"
+          },
+          "title": "Evidence",
+          "type": "array"
+        }
+      },
+      "required": [
+        "object_id",
+        "target_ref",
+        "text",
+        "language",
+        "description_type",
+        "record_status"
+      ],
+      "title": "DescriptionObject",
+      "type": "object"
+    },
+    "EvidenceRef": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence_id": {
+          "title": "Evidence Id",
+          "type": "string"
+        },
+        "stance": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Stance"
+        }
+      },
+      "required": [
+        "evidence_id"
+      ],
+      "title": "EvidenceRef",
+      "type": "object"
+    },
+    "LocalInformation": {
+      "additionalProperties": false,
+      "properties": {
+        "aliases": {
+          "items": {
+            "$ref": "#/$defs/AliasObject"
+          },
+          "title": "Aliases",
+          "type": "array"
+        },
+        "descriptions": {
+          "items": {
+            "$ref": "#/$defs/DescriptionObject"
+          },
+          "title": "Descriptions",
+          "type": "array"
+        },
+        "claims": {
+          "items": {
+            "$ref": "#/$defs/ClaimObject"
+          },
+          "title": "Claims",
+          "type": "array"
+        }
+      },
+      "title": "LocalInformation",
+      "type": "object"
+    },
+    "Ref": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/RefKind"
+        },
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "id"
+      ],
+      "title": "Ref",
+      "type": "object"
+    },
+    "RefKind": {
+      "enum": [
+        "MENTION",
+        "DESCRIPTION_CANDIDATE",
+        "CLAIM_CANDIDATE",
+        "MESH_RECORD",
+        "LOCAL_CONCEPT",
+        "LEXICAL_TERM",
+        "DESCRIPTION",
+        "MEDICAL_CLAIM",
+        "PROPOSAL"
+      ],
+      "title": "RefKind",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "description": "A concept (official or local) with the local information attached to it and its allowed links.",
+  "properties": {
+    "ref": {
+      "$ref": "#/$defs/Ref"
+    },
+    "layer": {
+      "enum": [
+        "MESH",
+        "LOCAL"
+      ],
+      "title": "Layer",
+      "type": "string"
+    },
+    "revision": {
+      "title": "Revision",
+      "type": "integer"
+    },
+    "mesh_snapshot_id": {
+      "title": "Mesh Snapshot Id",
+      "type": "string"
+    },
+    "concept": {
+      "additionalProperties": true,
+      "title": "Concept",
+      "type": "object"
+    },
+    "local_information": {
+      "$ref": "#/$defs/LocalInformation"
+    },
+    "links": {
+      "items": {
+        "$ref": "#/$defs/ConceptLink"
+      },
+      "title": "Links",
+      "type": "array"
+    }
+  },
+  "required": [
+    "ref",
+    "layer",
+    "revision",
+    "mesh_snapshot_id",
+    "concept",
+    "local_information"
+  ],
+  "title": "ConceptView",
+  "type": "object"
+}

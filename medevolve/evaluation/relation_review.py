@@ -22,7 +22,7 @@ from typing import Any
 from medevolve.domain.evolution import VISIBLE_STATUSES, NodeKey, NodeLabel
 from medevolve.domain.hashing import stable_hash
 from medevolve.domain.ports import UpstreamRecords
-from medevolve.persistence.graph_memory import GraphState
+from medevolve.persistence.graph_memory import GraphState, official_cached
 
 _VISIBLE = {s.value for s in VISIBLE_STATUSES}
 
@@ -31,12 +31,18 @@ def concept_label(state: GraphState, ref: dict[str, str]) -> str:
     if ref.get("kind") == "LOCAL_CONCEPT":
         props = state.node(NodeKey(label=NodeLabel.LOCAL_CONCEPT, id=ref["id"])) or {}
         return str(props.get("preferred_label", ref["id"]))
-    labels = sorted(
-        (state.nodes.get(tgt) or {}).get("label", "")
-        for (etype, src, tgt), _ in state.edges.items()
-        if etype == "HAS_TERM" and src == (NodeLabel.MESH_RECORD.value, ref["id"])
-    )
-    return labels[0] if labels else ref["id"]
+    # Terms are projected in record order (preferred concept first, its preferred term first), so the
+    # first HAS_TERM edge is the preferred label; alphabetical order would pick any entry term.
+    return official_cached(state, "first_term_label", lambda: _first_term_labels(state)).get(ref["id"], ref["id"])
+
+
+def _first_term_labels(state: GraphState) -> dict[str, str]:
+    """MeSH record id -> label of its first HAS_TERM edge (one pass over the official layer)."""
+    out: dict[str, str] = {}
+    for (etype, src, tgt), _ in state.edges.official.items():
+        if etype == "HAS_TERM" and src[0] == NodeLabel.MESH_RECORD.value and src[1] not in out:
+            out[src[1]] = (state.nodes.get(tgt) or {}).get("label", "")
+    return out
 
 
 def accepted_relations(state: GraphState, upstream: UpstreamRecords) -> list[dict[str, Any]]:

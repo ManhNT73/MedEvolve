@@ -11,12 +11,13 @@ sources:
   policy:
     allowed_hosts:
     - youmed.vn
+    # 2026-11-26 (user decision, <=30 min all-agents run): one short new article. A scan of 75 articles of
+    # the discovery listing found none under 27 paragraphs; this one is 35 paragraphs = 7 units with
+    # unit_packing SECTION. The ACQ-Full agent still discovers it from the listing and fetches it;
+    # frontier URLs found under the earlier scopes (Addison, Bach hau, ..., all of /tin-tuc/ on
+    # 2026-11-25) are outside this scope and no longer due (Pipeline.due_frontier).
     allowed_paths:
-    - /tin-tuc/benh-bach-hau-nhan-biet-som-va-phong-tranh/
-    - /tin-tuc/tac-ruot-nguyen-nhan-va-dieu-tri/
-    - /tin-tuc/chung-kho-doc-nguyen-nhan-chan-doan-va-can-thiep/
-    - /tin-tuc/hac-lao-co-the-chua-khoi-tan-goc-hay-khong/
-    - /tin-tuc/benh-addison-nguyen-nhan-trieu-chung-va-dieu-tri/
+    - /tin-tuc/phong-tranh-benh-cum-mua/
     discovery_urls:
     - https://youmed.vn/tin-tuc/trieu-chung-benh/
     approved: true
@@ -32,5 +33,42 @@ sources:
       max_requests: 30
       max_rendered_pages: 2
       max_cost_usd: 1.0
+      max_new_versions: 1
+      max_tokens: 1000000    # LLM controller reservations (bio, 8192 output tokens/call)
+      deadline_seconds: 3600
     respect_robots: true
     min_delay_seconds: 2
+- source_id: msdmanuals_zh
+  name: MSD Manual Consumer Version (Chinese)
+  base_url: https://www.msdmanuals.cn/home/infections/bacterial-infections-gram-positive-bacteria
+  language: zh
+  content_types:
+  - disease_entry
+  policy:
+    allowed_hosts:
+    - www.msdmanuals.cn
+    # 2026-11-26 (user decision, <=30 min all-agents run): one short new topic page of the gram-positive
+    # section (697 characters = 4 units with unit_packing SECTION); the listing stays the discovery
+    # endpoint. Was: the whole section /home/infections/bacterial-infections-gram-positive-bacteria/.
+    allowed_paths:
+    - /home/infections/bacterial-infections-gram-positive-bacteria/erysipeloid
+    discovery_urls:
+    - https://www.msdmanuals.cn/home/infections/bacterial-infections-gram-positive-bacteria
+    approved: true
+    license_policy: 'USER_OVERRIDE_UNVERIFIED: User approved (2026-11-25) adding this
+      source for the all-agents end-to-end check without rights confirmation (Merck
+      copyright). External use, storage and provider permissions have not been verified.'
+    allow_store: true
+    allow_provider: true
+    enabled: true
+    timeout_seconds: 25.0
+    max_attempts: 1
+    limits:
+      max_requests: 15
+      max_rendered_pages: 0
+      max_cost_usd: 1.0
+      max_new_versions: 1
+      max_tokens: 1000000    # LLM controller reservations (bio, 8192 output tokens/call)
+      deadline_seconds: 3600
+    respect_robots: true
+    min_delay_seconds: 3

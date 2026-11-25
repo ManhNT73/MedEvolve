@@ -158,7 +158,11 @@ def test_revision_supersedes_the_old_version_and_flags_what_rests_on_it():
 def test_an_invariant_violation_stops_the_run():
     lab = Lab()
     # Simulate an implementation bug that edits an official MeSH record outside the MeSH import job.
-    lab.runner.graph.state.nodes[("MeSHRecord", DENGUE)]["active"] = False
+    # Official properties are read-only (an in-place edit fails at once); a bug can only replace the entry.
+    nodes = lab.runner.graph.state.nodes
+    with pytest.raises(TypeError):
+        nodes[("MeSHRecord", DENGUE)]["active"] = False
+    nodes[("MeSHRecord", DENGUE)] = {**nodes[("MeSHRecord", DENGUE)], "active": False}
     with pytest.raises(GraphInvariantError) as err:
         lab.runner.run_cycle([lab.doc("dv_1", "2026-01-01T00:00:00Z", lambda b, rid: (
             b.mention(f"m_{rid}", "sốt", "SYMPTOM_OR_SIGN"), [alignment(f"m_{rid}", "EXACT", FEVER, run_id="a1")])[1])])

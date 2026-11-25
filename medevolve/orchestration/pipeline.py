@@ -43,7 +43,8 @@ class PipelineCycleReport:
     cutoff: Cutoff
     acquisition: list[dict[str, Any]] = field(default_factory=list)  # Module 1 runs
     intake: dict[str, Any] = field(default_factory=dict)  # Module 2 inbox
-    extraction: list[dict[str, Any]] = field(default_factory=list)  # Module 2 runs executed
+    # Module 2 runs executed, plus runs skipped (`SKIPPED:*`, other profile / superseded) or refused (`NOT_RUN:*`)
+    extraction: list[dict[str, Any]] = field(default_factory=list)
     entered: list[dict[str, Any]] = field(default_factory=list)  # versions handed to modules 3–6
     waiting: list[WaitingVersion] = field(default_factory=list)  # due, not complete: NOT handed over
     obsolete: list[dict[str, Any]] = field(default_factory=list)
@@ -53,7 +54,7 @@ class PipelineCycleReport:
         return {
             "cycle": self.cycle,
             "m1_runs": len(self.acquisition),
-            "m2_runs": len(self.extraction),
+            "m2_runs": sum(not r["status"].startswith(("SKIPPED:", "NOT_RUN:")) for r in self.extraction),
             "m2_calls": sum(r.get("calls", 0) for r in self.extraction),
             "m2_reused_calls": sum(r.get("reused_calls", 0) for r in self.extraction),
             "entered": len(self.entered),

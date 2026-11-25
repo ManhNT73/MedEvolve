@@ -12,8 +12,8 @@ from medevolve.extraction.config import ExtractionProfile, load_profile
 from medevolve.extraction.contracts import validate_completed
 from medevolve.extraction.errors import ExtractionError
 from medevolve.extraction.grounding import document_span, evidence_for, resolve_quote
-from medevolve.extraction.models import ExtractionDecision, ExtractionResult, ExtractionUnit, QuoteHint, UnitSegment
-from medevolve.extraction.repository import CONSUMER, ExtractionRepository
+from medevolve.extraction.models import ExtractionDecision, ExtractionUnit, QuoteHint
+from medevolve.extraction.repository import CONSUMER
 from medevolve.extraction.schemas import export_schemas, schema_documents
 from medevolve.extraction.units import build_units
 from medevolve.ingestion.models import canonical, digest

@@ -41,6 +41,9 @@ class Limits(Contract):
     no_progress_steps: int = Field(default=3, ge=1)
     deadline_seconds: int = Field(default=1800, ge=1)
     max_cost_usd: float = Field(default=0, ge=0)
+    # Cap on document versions a run may create (None = no cap). Reaching it ends the run as
+    # BUDGET_EXHAUSTED (DOCUMENT_QUOTA_REACHED); due URLs stay in the frontier for later runs.
+    max_new_versions: int | None = Field(default=None, ge=1)
 
 
 class SourcePolicy(Contract):
@@ -362,11 +365,23 @@ class LLMConfig(Contract):
     reasoning_enabled: bool | None = None
     max_response_repairs: int = Field(default=2, ge=0, le=3)
     request_timeout_seconds: float = Field(default=60, gt=0, le=180)
+    # OpenAI-compatible endpoint other than OpenRouter (e.g. a 9router). None = OpenRouter.
+    # The URL may be kept out of the repo through base_url_env; the key is read from api_key_env.
+    base_url: str | None = None
+    base_url_env: str | None = None
+    api_key_env: str | None = None
+    # OpenAI-compatible endpoint only: sent as `reasoning_effort` (9router -> Gemini thinking level; "low"
+    # = no reasoning tokens on gemini-3.8-flash, "none" is refused upstream).
+    reasoning_effort: Literal["low", "medium", "high"] | None = None
 
     @model_validator(mode="after")
     def pricing_is_explicit(self):
         if "REPLACE_" in self.model or "REPLACE_" in self.provider:
             raise ValueError("Replace model/provider placeholders before running")
+        if self.base_url and self.base_url_env:
+            raise ValueError("Set base_url or base_url_env, not both")
+        if self.reasoning_effort is not None and not (self.base_url or self.base_url_env):
+            raise ValueError("reasoning_effort needs an OpenAI-compatible endpoint (base_url / base_url_env)")
         if self.input_price_per_million == 0 and self.output_price_per_million == 0 and not self.model.endswith(":free"):
             raise ValueError("Specify conservative token prices for paid models")
         return self

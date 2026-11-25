@@ -151,3 +151,11 @@ def test_nlm_xml_import(tmp_path):
     assert load_nlm_xml(desc, supp, mesh_snapshot_id="x").manifest.source_digest == mesh.manifest.source_digest
     supp.write_text(SUPP_XML.replace("fixture compound", "fixture compound 2"), encoding="utf-8")
     assert load_nlm_xml(desc, supp, mesh_snapshot_id="x").manifest.source_digest != mesh.manifest.source_digest
+
+
+def test_default_names_tell_descriptor_only_and_scr_snapshots_apart():
+    from medevolve.mesh import nlm_release_names
+
+    assert nlm_release_names("data/mesh/desc2026.xml") == ("mesh-desc2026", "desc2026.xml")
+    assert nlm_release_names("data/mesh/desc2026.xml", "data/mesh/supp2026.xml") == (
+        "mesh-desc2026-supp2026", "desc2026.xml+supp2026.xml")

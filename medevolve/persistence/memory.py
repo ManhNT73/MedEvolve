@@ -14,7 +14,7 @@ KG snapshot fixture format (JSON):
   "descriptions": [{"description_id": "d_1", "target": "mesh:X", "text": "...", "lang": "vi",
                     "description_type": "GENERAL", "evidence_ids": ["ev_1"]}],
   "claims": [{"claim_id": "c_1", "subject": "mesh:X", "predicate": "HAS_SYMPTOM", "object": "mesh:Y",
-              "polarity": "POSITIVE", "qualifiers": {}, "evidence_ids": ["ev_1"]}],
+              "polarity": "POSITIVE", "qualifiers": {}, "evidence_ids": ["ev_1"], "lang": "vi"}],
   # optional:
   "concept_relations": [{"source": "MEDE:LC:<uuid>", "relation": "NARROWER", "target": "mesh:X",
                          "evidence_ids": ["ev_1"]}],
@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -36,6 +37,7 @@ from medevolve.domain.enums import (
     ProposalStatus,
     RefKind,
     ReviewTaskStatus,
+    UpdateAction,
 )
 from medevolve.domain.errors import ConcurrentStatusChange
 from medevolve.domain.evolution import UpdateEvent, UpdateKind
@@ -47,6 +49,7 @@ from medevolve.domain.ports import (
     DescriptionView,
     DocumentTextView,
     DocumentVersionView,
+    InformationObjectView,
     LexicalTermView,
     LocalConceptView,
     SourceView,
@@ -61,20 +64,40 @@ if TYPE_CHECKING:
     from medevolve.alignment.records import AlignmentRunRecord
 
 
+@dataclass(frozen=True)
+class OfficialIndex:
+    """What a KG reader derives from the official MeSH layer: the records and their (normalized) terms.
+
+    Built once per official layer and shared between snapshots of different revisions: with SCRs it
+    is ~350k records and ~860k terms, too many to rebuild after every accepted action.
+    """
+
+    concepts: frozenset[Ref]
+    terms: frozenset[tuple[Ref, str, Language]]
+
+    @classmethod
+    def from_mesh_records(cls, mesh_records: list[dict[str, Any]]) -> OfficialIndex:
+        concepts: set[Ref] = set()
+        terms: set[tuple[Ref, str, Language]] = set()
+        for rec in mesh_records:
+            ref = concept_ref_from_uri(rec["mesh_uri"])
+            concepts.add(ref)
+            for term in rec.get("terms", []):
+                terms.add((ref, normalize_surface(term["label"]), Language(term["lang"])))
+        return cls(frozenset(concepts), frozenset(terms))
+
+
 class InMemoryKGSnapshot:
-    def __init__(self, data: dict[str, Any]):
+    def __init__(self, data: dict[str, Any], *, official: OfficialIndex | None = None):
+        """`official` replaces `data["mesh_records"]` (a prebuilt index of the same official layer)."""
         self._revision = int(data["revision"])
         self._mesh_snapshot_id = str(data["mesh_snapshot_id"])
 
-        self._concepts: set[Ref] = set()
-        self._official_terms: set[tuple[Ref, str, Language]] = set()
-        for rec in data.get("mesh_records", []):
-            ref = concept_ref_from_uri(rec["mesh_uri"])
-            self._concepts.add(ref)
-            for term in rec.get("terms", []):
-                self._official_terms.add((ref, normalize_surface(term["label"]), Language(term["lang"])))
+        self._official = official or OfficialIndex.from_mesh_records(data.get("mesh_records", []))
+        self._concepts: set[Ref] = set()  # local concepts; MeSH records are in `_official`
 
         self._local_by_label: dict[tuple[str, Language], list[LocalConceptView]] = defaultdict(list)
+        self._local_by_id: dict[str, LocalConceptView] = {}
         for lc in data.get("local_concepts", []):
             view = LocalConceptView(
                 local_concept_id=lc["local_concept_id"],
@@ -82,9 +105,11 @@ class InMemoryKGSnapshot:
                 language=Language(lc["language"]),
                 status=lc.get("status", "PROVISIONAL"),
                 preferred_label=lc["preferred_label"],
+                entity_type=lc.get("entity_type"),
             )
             self._concepts.add(concept_ref_from_uri(view.local_concept_id))
             self._local_by_label[(view.label_norm, view.language)].append(view)
+            self._local_by_id[view.local_concept_id] = view
 
         self._terms: dict[tuple[str, Language], list[LexicalTermView]] = defaultdict(list)
         for t in data.get("lexical_terms", []):
@@ -111,11 +136,17 @@ class InMemoryKGSnapshot:
             )
             self._descriptions[(target, view.language)].append(view)
 
-        self._entities: set[Ref] = set()
-        for t in data.get("lexical_terms", []):
-            self._entities.add(Ref(kind=RefKind.LEXICAL_TERM, id=t["term_id"]))
-        for d in data.get("descriptions", []):
-            self._entities.add(Ref(kind=RefKind.DESCRIPTION, id=d["description_id"]))
+        # Information objects (local-layer-design.md §2): alias, description, claim.
+        self._info: dict[Ref, InformationObjectView] = {}
+        for terms in self._terms.values():
+            for tv in terms:
+                ref = Ref(kind=RefKind.LEXICAL_TERM, id=tv.term_id)
+                self._info[ref] = InformationObjectView(ref, "ALIAS", tv.language, tv.denotes)
+        for descriptions in self._descriptions.values():
+            for dv in descriptions:
+                ref = Ref(kind=RefKind.DESCRIPTION, id=dv.description_id)
+                self._info[ref] = InformationObjectView(ref, "DESCRIPTION", dv.language, (dv.target_ref,))
+        self._entities: set[Ref] = set(self._info)
         for c in data.get("claims", []):
             self._entities.add(Ref(kind=RefKind.MEDICAL_CLAIM, id=c["claim_id"]))
 
@@ -130,8 +161,11 @@ class InMemoryKGSnapshot:
                 qualifiers_hash=qualifiers_hash(c.get("qualifiers", {})),
                 evidence_ids=frozenset(c.get("evidence_ids", [])),
                 modality=c.get("modality", "ASSERTED"),
+                language=Language(c["lang"]) if c.get("lang") else None,
             )
             self._claims[(view.subject_ref, view.predicate, view.object_ref)].append(view)
+            ref = Ref(kind=RefKind.MEDICAL_CLAIM, id=view.claim_id)
+            self._info[ref] = InformationObjectView(ref, "CLAIM", view.language, (view.subject_ref, view.object_ref))
 
         self._relations: dict[Ref, list[ConceptRelationView]] = defaultdict(list)
         for r in data.get("concept_relations", []):
@@ -161,10 +195,10 @@ class InMemoryKGSnapshot:
         return self._mesh_snapshot_id
 
     def concept_exists(self, ref: Ref) -> bool:
-        return ref in self._concepts
+        return ref in self._concepts or ref in self._official.concepts
 
     def official_term_exists(self, mesh_ref: Ref, surface_norm: str, language: Language) -> bool:
-        return (mesh_ref, surface_norm, language) in self._official_terms
+        return (mesh_ref, surface_norm, language) in self._official.terms
 
     def find_lexical_terms(self, surface_norm: str, language: Language) -> list[LexicalTermView]:
         return list(self._terms.get((surface_norm, language), []))
@@ -179,12 +213,12 @@ class InMemoryKGSnapshot:
         return list(self._local_by_label.get((label_norm, language), []))
 
     def entity_exists(self, ref: Ref) -> bool:
-        return ref in self._concepts or ref in self._entities
+        return self.concept_exists(ref) or ref in self._entities
 
     def resolve_concept(self, ref: Ref) -> Ref | None:
         seen: set[Ref] = set()
         current = ref
-        while current not in self._concepts:
+        while not self.concept_exists(current):
             if current in seen or current not in self._redirects:
                 return None
             seen.add(current)
@@ -193,6 +227,15 @@ class InMemoryKGSnapshot:
 
     def find_concept_relations(self, source_ref: Ref) -> list[ConceptRelationView]:
         return list(self._relations.get(source_ref, []))
+
+    def get_local_concept(self, ref: Ref) -> LocalConceptView | None:
+        if ref.kind is not RefKind.LOCAL_CONCEPT:
+            return None
+        resolved = self.resolve_concept(ref)
+        return self._local_by_id.get(resolved.id) if resolved is not None else None
+
+    def information_object(self, ref: Ref) -> InformationObjectView | None:
+        return self._info.get(ref)
 
     def redirects(self) -> dict[Ref, Ref]:
         return dict(self._redirects)
@@ -236,6 +279,10 @@ class InMemoryProposalLedger:
 
     def find_dependents(self, proposal_id: str) -> list[UpdateProposal]:
         return [p for p in self._by_idem.values() if proposal_id in p.depends_on]
+
+    def find_open_by_action(self, action: UpdateAction) -> list[UpdateProposal]:
+        return [p for p in self._by_idem.values()
+                if p.action is action and p.mutates_kg and p.status in DEDUP_BLOCKING_STATUSES]
 
     def upsert(self, proposal: UpdateProposal) -> tuple[UpdateProposal, bool]:
         existing = self._by_idem.get(proposal.idempotency_key)

@@ -2,6 +2,169 @@
 
 Settled decisions (spec §20 D1–D12 and implementation choices that change results). Newest first.
 
+## 2026-11-26 — Local layer design adopted (`docs/local-layer-design.md`)
+
+- **Decision (user, 2026-11-26).** `local-layer-design.md` is the final pipeline design for the local layer;
+  the code follows it. Two output groups: *information objects* (alias, description, claim — each with its own
+  content, language, provenance and review status, attached to a MeSH or local concept by a concept reference)
+  and the *local concept graph* (new concepts in a MeSH-compatible record + allowed relations/merges).
+- **Language scope.** Only VI–EN, VI–VI, ZH–EN, ZH–ZH (`medevolve/domain/local_layer.py`). Module 3 scopes
+  every search to the *original mention's* language, also the English queries of the agent
+  (`CandidateIndex.search(..., mention_language=)`; MeSH terms in EN or the mention's language, local
+  aliases/concepts only in the mention's language; `mixed` reaches MeSH EN only); `enforce_invariants` abstains
+  on a cross-language local target (`LANGUAGE_PAIR_NOT_ALLOWED`). Module 4: the agent's local-concept index is
+  scoped to the mention language (prompt `enrichment-agent-v2`, no VI↔ZH translation), MERGE_LOCAL and
+  LINK_RELATION only within one language, claims carry `language`. Module 5 V3 rejects cross-language
+  attachments/relations/merges and local concepts from a non-vi/zh source (final, not overridable). Module 6
+  re-checks on the patch (`PatchInvalid`), plus the graph invariant `LANGUAGE_SCOPE_VIOLATED`.
+- **Local concept record.** CREATE_PROVISIONAL stores `record_type: LOCAL`, `concepts: [{preferred, terms[],
+  scope_note}]`, `tree_numbers: []` on the node (`initial_local_record_props`); the read side
+  (`GraphQueries.concept_view`, `export_local_layer`) returns `LocalConceptRecord` with accepted same-language
+  aliases as further terms and an accepted DEFINITION description as scope note, plus `local_information`
+  (aliases[], descriptions[], claims[]) and allowed links. Physical storage stays LexicalTerm+DENOTES /
+  Description / MedicalClaim nodes, now tagged `info_kind`, `language`, `target_ref`.
+- **Versions bumped** (stored decisions are not replayed under the new semantics): enrichment
+  `enrichment-policy-v4` / `-v4-agent2`, prompt `enrichment-agent-v2`; validation `evaluator_version:
+  validation-gates-v2`; alignment index identity `language_scope: local-layer-v1`. Cached LLM answers stay
+  valid where the prompt content is unchanged.
+- **Old run configs removed** (user request): `*_policy.bio*.yaml`, `experiment.bio*.yaml`,
+  `extraction/medical-vi-zh-bio*.yaml` (bio, bio-agents, bio-cap20, bio-fast). The entries below still name
+  them as history; tests that used them build equivalent configs in place (`tests/extraction/support.py
+  router_profile`). Kept: default/agent policies, `alignment_policy.{9router,subagent,live}.yaml`,
+  `extraction/medical-vi-zh-{v1,9router,subagent}.yaml`.
+
+## 2026-11-26 — bio-fast: one vi + one zh document through all 5 agents in ≤ 30 min
+
+- **Goal (user, 2026-11-26).** All five agents (M1 ACQ-Full, M2 EXT-FULL, M3, M4, M5) on model `bio` via the
+  remote 9router, one new vi and one new zh document, ≤ 30 min wall time, ~70 requests.
+- **Why the 2026-11-25 run was too slow.** (1) The M1 agent called only INSPECT_SOURCE (7–9 min and 14–15
+  calls per source, ~50k tokens per call, no document); (2) Module 2 made one unit per M1 chunk (= paragraph):
+  the Alzheimer article was 71 units ≈ 142 calls, refused up front (`BUDGET_ADMISSION_DENIED`); (3) the router
+  backend never declared tool calling, so every EXT-FULL unit that needed the adaptive controller stopped
+  with `MODEL_TOOL_CALLING_UNSUPPORTED`; (4) `reasoning_enabled: false` was dropped for routers, so `bio` kept
+  thinking 400–15 700 tokens per call.
+- **Changes.** Module 2 profile `unit_packing: SECTION` (consecutive chunks of one section up to
+  `limits.target_source_context_tokens` UTF-8 bytes per unit; tables and split tables alone; hashed only when
+  set). `reasoning_effort` (low/medium/high) for router endpoints in Module 1 (`llm`), Module 2 (`backend`),
+  Module 3/4 agents and the Module 5 judge (hashed only when set; probe: `none` is refused upstream as
+  "thinking level MINIMAL", `low` = 0 reasoning tokens, ~2× faster). The router backend of Module 2 declares
+  tool calling (checked on each response) and sends a Gemini-safe tool schema without the JSON-output
+  contract. Module 1 prompt v5: shortened observation + `next_step_options` computed from the persisted
+  state (the model still chooses; every action is validated as before). `Pipeline.due_frontier` skips URLs
+  outside the run's locked scope (found under an earlier, wider policy).
+- **Documents (user: "find a vi article with few units").** Scope narrowed in `source_registry.yaml` to
+  YouMed `phong-tranh-benh-cum-mua` (35 paragraphs → 7 units; shortest of 75 scanned) and MSD CN
+  `erysipeloid` (697 characters → 4 units). MeSH descriptors only (`--no-mesh-supp`) for load time.
+- **Configs.** `experiment.bio-fast.yaml`, `extraction/medical-vi-zh-bio-fast.yaml`, `*_policy.bio-fast.yaml`.
+  Results are not like-for-like with the `.bio` runs (unit size, reasoning, MeSH snapshot).
+- **Outcome (2026-11-26, `out/fast_e2e_20261126`).** M1 agent: YouMed DISCOVER → RUN_BATCH → STOP in 4 calls /
+  26 s (VERSION_CREATED); MSD VERSION_CREATED in 3 calls, then one more INSPECT → `BUDGET_EXHAUSTED` (5/5).
+  M2 first pass: every router controller call failed `ACTION_ARGUMENTS_MISMATCH` (Gemini filled the first
+  anyOf variant `{unit_id}` for every action) → fixed with one merged `arguments` object
+  (`controller_arguments_schema`, `select_controller_arguments`). Reprocess with response reuse: controller
+  calls valid, but only 1/7 vi and 2/4 zh units pass; the rest end REVIEW_REQUIRED after repairs
+  (EVIDENCE_FIELD_INVALID ×4, CONTEXT_UNRESOLVED, CHECKER_OCCURRENCE_MISMATCH, ASSERTION_EVIDENCE_MISSING; vi run
+  hit its 30-call cap). The gate reports carry empty `details`, so a repair cannot see which field is wrong.
+  One packed unit produced 8 188 output tokens (OUTPUT_TRUNCATED at max_output_tokens 8192). ~80 requests
+  used; modules 3–6 not reached. Open: smaller packing vs per-chunk units, gate report details for repair.
+
+## 2026-11-25 — MeSH snapshot includes the Supplementary Concept Records
+
+- **Decision (user, 2026-11-25).** Load the SCRs. Paper §2: the alignment agent compares terms with "MeSH
+  descriptors, entry terms, supplementary concept records, and hierarchical relations". `run_live.py` now
+  loads `data/mesh/desc2026.xml` + `data/mesh/supp2026.xml` by default (31,110 descriptors + 324,046 SCRs,
+  ~864k English terms), snapshot id `mesh-desc2026-supp2026` (`nlm_release_names`); `--no-mesh-supp` keeps
+  the descriptor-only snapshot `mesh-desc2026` of earlier runs. The two snapshots never mix (KG pin check,
+  alignment keys carry the source digest), so Module 3 answers cached on `mesh-desc2026` are not reused.
+- **Scale (implementation).** The in-memory stand-ins did not scale to 10× the official layer (per accepted
+  action: deep copy + snapshot rebuild + official statements ≈ 45 s, Module 3 index ≈ 6 GB). Now: the
+  official layer of `GraphState` is shared between copies and read-only (`FrozenProps`; copy on write by
+  the MeSH import), what readers derive from it is cached per official version (`official_cached`), the
+  invariants scan only the local layer plus a cached official check, and the Module 3 index has a MeSH
+  part built once per snapshot with array postings. Retrieval results are byte-identical to before on the
+  descriptor-only snapshot. Cost with SCRs: load ~1 min, index ~50 s once, ~0.7 s per query, peak ~5 GB.
+- **Observed (replay, rule adjudicator, 117 YouMed mentions).** SCRs add 1 correct EXACT
+  (`fludrocortisone acetate` → `C034635`) and turn 5 NIL into AMBIGUOUS: character n-grams of Vietnamese
+  surfaces match chemical / population SCR names (`khuỷu tay` → "Tay people", `huyết áp của bạn giảm` →
+  "Vespa mandarinia"). **Open:** restrict fuzzy (lexical) retrieval to descriptors and reach SCRs by exact
+  term / agent search only, or filter SCR classes — a policy change (bump `policy_version`), to be decided
+  on the dev set with the agent, not on this sample.
+
+## 2026-11-25 — Module 5 runs the LLM judge in the pipeline
+
+- **Decision (user, 2026-11-25).** In the pipeline Module 5 uses the LLM judge (V4), not the lexical
+  baseline. `configs/validation_policy.agent.yaml` = `validation_policy.yaml` + `judge.kind: llm`
+  (`IR-benchmark` via 9router, the Module 3/4 endpoint; `policy_version: validation-v3-llmjudge1`).
+  It is the default of `scripts/run_live.py`. `run_cycles.py` keeps the lexical default, because its
+  fixtures and tests depend on it; experiments pass `--policy configs/validation_policy.agent.yaml`.
+  The lexical judge stays as the deterministic baseline / ablation.
+- **Wiring.** `JudgeConfig` gains `base_url` / `base_url_env` / `api_key_env` (as the agents);
+  `build_judge` creates the client through `chat_client_for`, which previously meant OpenRouter only.
+  The scripts give the judge its own answer cache and the shared request cap. A cache miss without
+  allowed calls, a provider error or a reached cap gives verdict `ERROR` → `PENDING_REVIEW`, never support.
+  A config without endpoint fields dumps and hashes as before (same validation keys / review files).
+- **Open.** §8.5 asks for a judge model separate from the extractor; it currently shares the router combo
+  with Module 2–4 until D8 picks one. The judge is still a single call per item (no SEARCH loop).
+
+## 2026-11-25 — Module 4 gets an LLM agent: concept identity before CREATE_PROVISIONAL
+
+- **Decision (user, 2026-11-25).** Modules 4 and 5 become real agents (the paper and the figure call them
+  agents; until now Module 4 was rule-only and Module 5 had a single-call judge). Module 4 first.
+- **Scope (implementation choice, open for review).** The agent decides the one question the rules cannot:
+  a mention the rules would turn into a new concept (NIL / BROADER / NARROWER / RELATED) — `CREATE`,
+  `SAME_AS` an existing or pending *local* concept (its surface becomes a term of it, possibly across
+  vi/zh), or `REVIEW`. Paper §2: "before proposing a new concept, the system checks local concepts and
+  other candidates in the current batch for equivalents". Bounded SEARCH/DECIDE loop over a local-concept
+  index (KG local concepts + their terms + open CREATE proposals), candidates as `l1…`, cached, budgeted —
+  same pattern as the Module 3 agent. Everything else (dedup keys, predicates, risk, claims) stays rule-based.
+  Config `configs/enrichment_policy.agent.yaml`; the rule-only `enrichment_policy.yaml` is ablation A7.
+- **Guards.** MeSH is never a SAME_AS target (only Module 3 makes identity links to MeSH). SAME_AS across
+  entity types becomes REVIEW. SAME_AS proposals carry `MODEL_ONLY_EQUIVALENCE`: Module 5 V3 accepts this
+  basis only for a local target named in the decision trace and a non-identity alignment, and V5 always
+  sends it to a human (not configurable; the `wo_validation` ablation skips V5 by design). Agent failure:
+  `DEGRADE` (default) = rule decision with `AGENT_UNAVAILABLE`, stored and replayed like any decision;
+  `FAIL` = mention pending, decided again next run.
+- **Compatibility.** A config without `agent` dumps and hashes exactly as before (same proposal IDs, same
+  experiment fingerprints / review files). With the agent, its identity (model, prompt hash, ...) is part
+  of every decision/idempotency key. Module 3 and Module 4 share one answer cache and one request cap in
+  `run_cycles.py` / `run_live.py`.
+
+## 2026-11-25 — Experiment reviewers: JSON decision file through the CLI, replay from G_0
+
+- **Decision (user, 2026-11-25).** Reviewers of update proposals in the experiments work through a JSON
+  file and `scripts/run_cycles.py --review-file F` (no web UI). Modules 3–6 keep no state between runs
+  (persistent stores are not needed for the paper's replay setup): every run replays the stream from
+  G_0 with the decisions recorded so far.
+- **Protocol.** Decisions apply between cycles only (after cycles 1..T-1). The run stops after the first
+  cycle with an undecided pre-apply task and writes it to F (`decision: null` + action, payload, quoted
+  evidence with context, validation gates); exit code 3. `APPROVE` / `REJECT` go through
+  `ReviewService.decide` (role CLINICAL_REVIEWER, reviewer ID and reason from the file); `DEFER` leaves the
+  proposal pending and is not asked again. Tasks still open after the last cycle count as not accepted
+  (paper-alignment item 11). `metrics.review_tasks` reports raised / approved / rejected / open.
+- **Guards.** F is bound to the experiment (variant, stream/KG/MeSH file hashes, cycles, the three policy
+  configs): another configuration is refused (`EXPERIMENT_MISMATCH`). After each cycle F records a state
+  digest (graph commits, proposal statuses, review tasks) with the decisions applied before it; the same
+  inputs must reproduce it (`REPLAY_DIVERGED` otherwise, e.g. code or a model cache changed). Changing an
+  earlier decision recomputes later cycles; their decisions that no longer match a task move to
+  `orphaned` (kept).
+- **Determinism.** `run_experiment` uses a `LogicalClock` pinned to the stream (latest acquisition time
+  of the cycle's records, +1 µs per read) instead of the wall clock; IDs were already deterministic. Two
+  processes with different `PYTHONHASHSEED` give byte-identical review files and outputs
+  (`tests/e2e/test_review_file_cli.py`).
+- **Module 3 in the loop (user, same day).** With `--review-file`, `run_cycles.py` runs Module 3 on G_{t-1}
+  in every cycle (`--align live`, needs the MeSH release) instead of replaying the stream's alignments,
+  which were computed on the graph of another run (and would favour `wo_alignment`, which always ran
+  live). Decisions, DEGRADED ones included, go to `<F>.alignments.jsonl`, namespaced by the content of the
+  local layer read (`persistence/alignment_records.py`): `alignment_key` holds only the KG revision
+  number, which identifies a graph within one history but not across replays with other decisions. A
+  replayed cycle gets its decisions back without a model call; agent misses call the model only with
+  `--max-requests`; `--retry-degraded` re-decides DEGRADED mentions. The cycle digest includes Module 3
+  verdicts. A cycle whose state differs is recomputed silently only while no reviewer decision rests on
+  it (cycle >= t); otherwise `REPLAY_DIVERGED`.
+- **Timing (existing semantics, made explicit).** Proposals approved after cycle t are applied inside cycle
+  t+1, after Module 3 aligned that batch on G_t, so a newly approved alias first affects alignment in
+  cycle t+2.
+
 ## 2026-11-25 — A reviewer's correction is final for its unit (no model re-check)
 
 - **Decision (user, 2026-11-25).** Flow: the model checker cannot confirm a unit → review task →

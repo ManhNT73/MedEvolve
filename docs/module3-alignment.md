@@ -132,3 +132,15 @@ MeSH thật: `--mesh-desc-xml descYYYY.xml [--mesh-supp-xml suppYYYY.xml] --mesh
 - Mọi ngưỡng (`min_similarity`, `min_cosine`, `top_k`, số ứng viên) chưa hiệu chỉnh.
 - Repository PostgreSQL (`alignment_runs`, `mapping_candidates`) và worker đọc outbox SQLite của Module 2 chưa có; hiện là bản in-memory như Module 4/5.
 - Index lexical/embedding dựng trong bộ nhớ mỗi batch; với MeSH đầy đủ nên chuyển embedding sang pgvector (§10.1).
+
+
+## Language scope (2026-11-26, docs/local-layer-design.md)
+
+Every search is scoped to the language of the original mention, including the English queries the agent
+writes (`CandidateIndex.search(queries, mention_language=)`). A vi mention may reach official MeSH terms in
+English (or in Vietnamese if the snapshot carries a licensed translation), local aliases in Vietnamese and
+local concepts in Vietnamese; zh likewise; `mixed` reaches the English MeSH side only. Candidate cards shown
+to the agent list only the allowed terms (`entries_for(..., mention_language=)`). `enforce_invariants`
+abstains (`LANGUAGE_PAIR_NOT_ALLOWED`) if a verdict selects a local concept of another language. Query text
+is retrieval only: it never becomes an alias and never replaces the source evidence. The index identity has
+`language_scope: local-layer-v1`, so alignments stored before the scope existed are not replayed.

@@ -22,6 +22,7 @@ from medevolve.domain.evolution import (  # noqa: E402
     UpdateApplied,
     UpdateEvent,
 )
+from medevolve.domain.local_layer import ConceptView, LocalConceptRecord  # noqa: E402
 from medevolve.domain.proposal import UpdateProposal  # noqa: E402
 from medevolve.domain.schemas import AlignmentResult  # noqa: E402
 from medevolve.domain.validation import (  # noqa: E402
@@ -43,6 +44,9 @@ MODELS = {
     "update_applied": UpdateApplied,
     "apply_conflict": ApplyConflict,
     "mesh_snapshot_updated": MeshSnapshotUpdated,
+    # Local layer read side (local-layer-design.md): concept + local information + allowed links.
+    "local_concept_record": LocalConceptRecord,
+    "concept_view": ConceptView,
 }
 
 

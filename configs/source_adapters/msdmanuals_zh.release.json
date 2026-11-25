@@ -1,0 +1,64 @@
+{
+  "candidate_hash": "c0a82a05e47ea276b92b5e4982a94a1bfa5cc47f24ceb210ea041d0a4daf2d48",
+  "fixture_hash": "7df9899f39d57f414b0d4c7808225a8f0dea7630390fa7a73e1d61a9d70399be",
+  "passed": true,
+  "outcomes": [
+    {
+      "fixture_id": "diphtheria",
+      "checks": {
+        "gate": true,
+        "text": true,
+        "title": true,
+        "tables": true,
+        "critical": true,
+        "block_types": true,
+        "metadata": true
+      },
+      "passed": true
+    },
+    {
+      "fixture_id": "listeriosis-table",
+      "checks": {
+        "gate": true,
+        "text": true,
+        "title": true,
+        "tables": true,
+        "critical": true,
+        "block_types": true,
+        "metadata": true
+      },
+      "passed": true
+    },
+    {
+      "fixture_id": "anthrax-table",
+      "checks": {
+        "gate": true,
+        "text": true,
+        "title": true,
+        "tables": true,
+        "critical": true,
+        "block_types": true,
+        "metadata": true
+      },
+      "passed": true
+    },
+    {
+      "fixture_id": "negative-section-listing",
+      "checks": {
+        "gate": true,
+        "text": true,
+        "title": true,
+        "tables": true,
+        "critical": true,
+        "block_types": true,
+        "metadata": true
+      },
+      "passed": true
+    }
+  ],
+  "annotator": "claude-draft (user waived gold review on 2026-11-25: pipeline check only, not a benchmark)",
+  "source_id": "msdmanuals_zh",
+  "template_id": "disease-article",
+  "reviewed_on": "2026-11-25",
+  "scope": "1 PASS topic page, 2 table pages (REVIEW), 1 negative listing; gold drafted by Claude, user waived review (pipeline check)"
+}

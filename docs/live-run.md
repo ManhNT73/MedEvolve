@@ -15,12 +15,17 @@ Lệnh viết cho PowerShell, chạy từ thư mục gốc repo. `$py = '.\.venv
 & $py -m pip install -r requirements.lock.txt; & $py -m pip install --no-deps -e .
 New-Item -ItemType Directory -Force data/mesh
 curl.exe -o data/mesh/desc2026.gz https://nlmpubs.nlm.nih.gov/projects/mesh/MESH_FILES/xmlmesh/desc2026.gz
-& $py -c "import gzip,shutil; shutil.copyfileobj(gzip.open('data/mesh/desc2026.gz'), open('data/mesh/desc2026.xml','wb'))"
+curl.exe -o data/mesh/supp2026.gz https://nlmpubs.nlm.nih.gov/projects/mesh/MESH_FILES/xmlmesh/supp2026.gz
+& $py -c "import gzip,shutil; [shutil.copyfileobj(gzip.open(f'data/mesh/{n}.gz'), open(f'data/mesh/{n}.xml','wb')) for n in ('desc2026','supp2026')]"
 ```
 
-`desc2026.xml` ≈ 300 MB, 31.110 descriptor, ~135k term — **chỉ có tiếng Anh**. Snapshot id mặc định
-`mesh-desc2026`, digest SHA-256 của file được ghim trong manifest. SCR (`supp2026.xml`, rất lớn) là tùy chọn:
-`--mesh-supp-xml`.
+`desc2026.xml` ≈ 300 MB, 31.110 descriptor, ~135k term. `supp2026.xml` ≈ 790 MB, 324.046 Supplementary Concept
+Record (SCR: ~249k hóa chất, ~65k sinh vật, ~6,5k bệnh hiếm, ~1,2k phác đồ, ...), ~729k term. Cả hai **chỉ có tiếng
+Anh**. `run_live.py` nạp cả hai theo mặc định (paper: alignment so với descriptor, entry term, SCR và quan hệ phân
+cấp): snapshot id `mesh-desc2026-supp2026`, digest SHA-256 của cả hai file được ghim trong manifest. Chi phí: nạp
+~1 phút, RAM đỉnh ~5 GB (chỉ descriptor: ~1 GB); index Module 3 phần MeSH dựng một lần (~50 s), mỗi truy vấn
+~0,7 s. `--no-mesh-supp` = chỉ descriptor (snapshot `mesh-desc2026` của các lần chạy trước khi có SCR; KG/cache
+của hai snapshot không lẫn nhau: `--kg` gắn snapshot khác bị từ chối, alignment key chứa digest).
 
 ## 1. Module 1 — thu thập
 
@@ -111,14 +116,14 @@ Hai chế độ:
 |---|---|---|
 | Store Module 1/2 | mở **chỉ đọc** | ghi được |
 | Module 1 | không chạy | `--acquire SOURCE` (mỗi chu kỳ một run; `ACQ-B0` không gọi LLM) |
-| Module 2 | chỉ đọc run đã COMPLETED | inbox → run mới; `--extraction-runs-per-cycle N` chạy tối đa N run/chu kỳ. Câu trả lời VALIDATED đã có trong store cho request giống hệt được **phát lại** (0 cost, `REUSED`), chỉ request mới mới gọi model; trần theo profile (`max_model_calls_per_run`…) |
-| Module 3 agent / judge LLM | **chỉ cache** (`llm_cache.json`, `judge_cache.json`); miss → phán quyết luật + review, có đếm | cache trước, miss thì gọi model; trần `--max-requests` / `--max-judge-requests` |
+| Module 2 | chỉ đọc run đã COMPLETED | inbox → run mới; `--extraction-runs-per-cycle N` chạy tối đa N run/chu kỳ. Chỉ run của **đúng profile `--profile`** và **thế hệ mới nhất** của phiên bản đó (trong profile ấy) mới được chạy; run của profile khác báo `SKIPPED:EXTRACTION_PROFILE_CHANGED`, thế hệ cũ báo `SKIPPED:SUPERSEDED_BY_GENERATION_n`, cả hai và `NOT_RUN:*` đều không chiếm suất. Câu trả lời VALIDATED đã có trong store cho request giống hệt được **phát lại** (0 cost, `REUSED`; các phần tử chỉ khác nhau ở ID, ví dụ hai link COREFERS_TO cùng trỏ về một mention, được ghép qua ID của mention), chỉ request mới mới gọi model; trần theo profile (`max_model_calls_per_run`…) |
+| Agent Module 3/4 / judge LLM Module 5 | **chỉ cache** (`llm_cache.json`, `judge_cache.json`); miss → phán quyết luật + review (judge: `ERROR` → `PENDING_REVIEW`), có đếm | cache trước, miss thì gọi model; trần chung `--max-requests` (judge có trần riêng nếu có `--max-judge-requests`) |
 | Mạng / tiền | không | có, theo các cờ trên |
 
 ```powershell
 # Lặp lại bao nhiêu lần cũng được, không tốn gì: dùng store + cache của các lần trước
 & $py scripts/run_live.py --cycles 2 --review approve-all --out out/live_rule
-& $py scripts/run_live.py --alignment-policy configs/alignment_policy.live.yaml --llm-cache out/live/llm_cache.json --cycles 2 --review approve-all
+& $py scripts/run_live.py --alignment-policy configs/alignment_policy.9router.yaml --llm-cache out/live/llm_cache.json --cycles 2 --review approve-all
 
 # Live: Module 2 chạy tối đa 1 run/chu kỳ qua 9router, Module 3 agent tối đa 10 request
 & $py scripts/run_live.py --mode live --profile configs/extraction/medical-vi-zh-9router.yaml --extraction-runs-per-cycle 1 --alignment-policy configs/alignment_policy.9router.yaml --max-requests 10 --cycles 2 --review approve-all
@@ -154,7 +159,7 @@ sàng, và **không** review extraction của Module 2.
 | `local_layer.json` | Chỉ phần MedEvolve thêm vào (local concepts, lexical terms, descriptions, claims) |
 | `reports.json` / `metrics.json` | Báo cáo từng chu kỳ/bước, metrics của paper |
 | `relations.json` | Quan hệ được chấp nhận kèm evidence trích dẫn (đầu vào blinded review) |
-| `kg_initial.json` / `kg_after.json` | G_0 và đồ thị sau cùng (kèm MeSH, ~15 MB) |
+| `kg_initial.json` / `kg_after.json` | G_0 và đồ thị sau cùng (kèm MeSH: ~110 MB mỗi file với SCR, ~15 MB chỉ descriptor) |
 | `pipeline.json` | Mỗi chu kỳ: run Module 1/2, tài liệu vào (kèm độ trễ), tài liệu đang chờ và lý do |
 | `stream.json` | Chỉ bản ghi + extraction hoàn chỉnh đã vào Module 3–6 (theo đúng chu kỳ) + alignment đã tính |
 | `llm_cache.json` | Cache câu trả lời của alignment agent (key gồm model + prompt hash + input) |
@@ -168,6 +173,62 @@ So sánh biến thể trên **cùng** dữ liệu, không gọi model:
 ```
 
 (`wo_alignment` lấy MeSH từ `--kg` khi không có `--mesh`; đủ dùng vì `kg_initial.json` chứa mọi term.)
+
+### Thực nghiệm có reviewer người (file quyết định JSON)
+
+`--review approve-all` chỉ là giả lập. Khi chạy thực nghiệm thật, mỗi cấu hình dùng **một file quyết định riêng**:
+
+```powershell
+& $py scripts/run_cycles.py --stream out/live/stream.json --kg out/live/kg_initial.json --variant full `
+    --mesh-desc-xml data/mesh/desc2026.xml --mesh-supp-xml data/mesh/supp2026.xml --alignment-policy configs/alignment_policy.9router.yaml `
+    --llm-cache out/live/llm_cache.json --review-file review/full.json [--max-requests 20] --out out/exp_full
+```
+
+Khi có `--review-file`, **Module 3 chạy trực tiếp trên G_{t-1}** ở mỗi chu kỳ (`--align live`, mặc định), nên alias
+và local concept do reviewer duyệt sẽ ảnh hưởng đến alignment sau đó. Cách này cần bản MeSH đầy đủ (`--mesh-desc-xml`
+hoặc `--mesh`), vì phần chiếu MeSH trong `kg_initial.json` không có cấu trúc concept. Phải dùng đúng bộ file
+đã tạo `kg_initial.json`: có SCR thì thêm `--mesh-supp-xml data/mesh/supp2026.xml` (snapshot id phải khớp).
+
+- Câu trả lời của agent lấy từ `--llm-cache` (dùng chung cache với `run_live.py`). Khi cache miss, script chỉ gọi
+  model nếu có `--max-requests N` (trần tính qua mọi lần chạy, ledger `review/full.llm_requests.json`). Nếu không,
+  mention đó **DEGRADED**: lấy phán quyết luật và cần review.
+- Mọi quyết định của Module 3, kể cả DEGRADED, được ghi vào `review/full.alignments.jsonl`, với khóa là nội dung
+  đồ thị đã đọc. Chạy lại một chu kỳ đã ghi thì phát lại đúng quyết định cũ mà không gọi model; một đồ thị khác
+  (do quyết định review khác) không bao giờ dùng lại chúng. File này là một phần của bản ghi thực nghiệm: giữ nó
+  cùng với file review.
+- `--retry-degraded`: quyết định lại các mention DEGRADED (ví dụ sau khi tăng `--max-requests`). Việc này chỉ được
+  phép khi chưa có quyết định review nào dựa trên chu kỳ đó; nếu đã có thì bị từ chối (`REPLAY_DIVERGED`).
+- `--align stream`: dùng kết quả Module 3 lưu trong stream (tính một lần, trên đồ thị của lần chạy tạo stream).
+  Chỉ dùng cho demo.
+- Thời điểm có hiệu lực: đề xuất được duyệt sau chu kỳ t được **áp trong** chu kỳ t+1, sau khi Module 3 đã align
+  batch của chu kỳ t+1 trên G_t. Vì vậy alias mới duyệt bắt đầu ảnh hưởng alignment từ chu kỳ t+2.
+
+1. Lần chạy đầu tiên chạy chu kỳ 1, ghi các review task còn mở vào `review/full.json` (`"decision": null`), rồi
+   dừng với **mã thoát 3**. Mỗi task có: `summary`, `statement` (với claim), `payload`, `evidence` (quote kèm
+   ngữ cảnh, phần được trích nằm trong `⟦…⟧`), `document` (nguồn, ngôn ngữ, trust tier), `validation` (gate,
+   mã lý do, kết quả judge) và `depends_on`.
+2. Reviewer điền vào từng task `decision` (`APPROVE` | `REJECT` | `DEFER`), `reviewer` (ID của mình) và
+   `reason`. Không sửa các trường khác.
+3. Chạy lại **đúng lệnh cũ**. Script phát lại từ G_0, áp các quyết định đã có, chạy chu kỳ tiếp theo và dừng
+   ở các task mới. Lặp lại cho đến khi script trả **mã 0**; chỉ khi đó mới có `metrics.json` và các file kết quả.
+
+Quy tắc:
+
+- Review chỉ diễn ra **giữa** các chu kỳ. Task của chu kỳ cuối không được xuất ra; đề xuất còn chờ sau chu kỳ
+  cuối tính là không được chấp nhận. `metrics.review_tasks` = số task đã tạo / approve / reject / còn mở.
+- `DEFER`: đề xuất vẫn ở trạng thái chờ (chỉ chặn các đề xuất phụ thuộc vào nó) và không bị hỏi lại.
+- File gắn với đúng một thực nghiệm: biến thể, hash của stream/KG/MeSH, số chu kỳ và ba policy. Dùng file của
+  cấu hình khác thì bị từ chối (`EXPERIMENT_MISMATCH`, **mã 2**).
+- Sau mỗi chu kỳ, file lưu digest trạng thái. Lần chạy lại với cùng các quyết định trước đó phải ra đúng digest
+  đó (`replay VERIFIED`). Nếu không (code, cache model hoặc dữ liệu đã đổi) thì bị từ chối (`REPLAY_DIVERGED`,
+  mã 2).
+- Đổi một quyết định cũ là được phép: các chu kỳ sau được tính lại (`RECOMPUTED`). Quyết định của những task
+  không còn được tạo ra chuyển vào `orphaned`; chúng được giữ lại, không bị xóa.
+- Mọi timestamp lấy từ đồng hồ logic gắn với stream, nên cùng đầu vào và cùng quyết định cho ra file giống hệt
+  từng byte. Digest của mỗi chu kỳ bao gồm cả phán quyết của Module 3.
+- Thử trên bài Addison (2026-11-25, chỉ dùng cache, policy `bio`): 117 mention, 109 DEGRADED (cache chỉ có câu
+  trả lời cho một số ít mention), 112 review task cho một bài. Muốn giảm số task thì cần gọi model
+  (`--max-requests`) và/hoặc nguồn có trust tier được auto-accept.
 
 ## Probe xuyên ngôn ngữ (9router, hoặc sub-agent Claude Code)
 
@@ -208,11 +269,16 @@ Ba lớp, đều không sửa MeSH chính thức và giữ evidence bằng ngôn
 
 - **MeSH chỉ có term tiếng Anh.** Với mention vi/zh, baseline luật không có term khớp chính xác: ứng viên chỉ
   đến từ n-gram ký tự (ví dụ "sốt" → "Soot") nên kết quả là AMBIGUOUS/NIL + review. Policy
-  `alignment_policy.live.yaml` dùng LLM agent (model rẻ `tencent/hy4-flash`, cùng model với M1/M2 — chưa phải
+  `alignment_policy.9router.yaml` dùng LLM agent (`IR-benchmark` qua 9router; `alignment_policy.live.yaml` dùng OpenRouter `tencent/hy4-flash` đã bị xóa 2026-11-26 — chưa phải
   quyết định D8): agent tự viết truy vấn tiếng Anh vào cùng index; EXACT/SYNONYM chỉ dựa vào model vẫn bị đánh
   dấu review (`review_model_only_equivalence`). Lỗi provider → `DEGRADE` (phán quyết luật + review).
-- Judge của Module 5 mặc định là `lexical` (không gọi model). Bật judge LLM bằng một bản copy của
-  `configs/validation_policy.yaml` (`judge.kind: llm`, `judge.model`, tăng `policy_version`) và `--policy`.
+- Judge của Module 5 trong `run_live.py` mặc định là **LLM** (`configs/validation_policy.agent.yaml`:
+  `IR-benchmark` qua 9router, key `NINEROUTER_KEY`, cùng endpoint với agent Module 3/4). Judge kiểm tra V4 cho
+  từng ENRICH_DESCRIPTION / ENRICH_CLAIM: evidence có ủng hộ không, phải trích span ID, báo qualifier bị thiếu.
+  Replay: chỉ dùng `judge_cache.json`, miss → `ERROR` → `PENDING_REVIEW` (không bao giờ tính là ủng hộ). Baseline
+  `lexical` (không gọi model): `--policy configs/validation_policy.yaml`. `run_cycles.py` giữ mặc định lexical
+  (fixture demo/test); bật judge LLM bằng `--policy configs/validation_policy.agent.yaml` (cache
+  `<review file>.judge_cache.json` hoặc `--judge-cache`, trần chung `--max-requests`).
 - Không có gold: `A_align` = null. Không dùng các con số này làm kết quả nghiên cứu.
 - Mọi thứ của Module 3–6 vẫn chạy trên store in-memory (chưa có PostgreSQL/Neo4j); trạng thái giữa các lần chạy
   chỉ được giữ qua `--kg kg_after.json` và các cache. Module 1/2 thì bền (SQLite): chạy lại ở replay luôn thấy
@@ -221,7 +287,8 @@ Ba lớp, đều không sửa MeSH chính thức và giữ evidence bằng ngôn
 ## Lần chạy với model `bio` (9router từ xa, 2026-11-24)
 
 Profile `configs/extraction/medical-vi-zh-bio.yaml` (key `API_KEY_1`, prompt CHECK v2 qua `prompt_files`),
-policy `configs/alignment_policy.bio.yaml`. Địa chỉ router không nằm trong repo: cả hai dùng `base_url_env:
+policy `configs/alignment_policy.bio.yaml` — **đã xóa 2026-11-26** cùng các config `bio*` khác (xem
+`docs/decision-log.md`); đoạn này chỉ còn là lịch sử. Địa chỉ router không nằm trong repo: cả hai dùng `base_url_env:
 BIO_ROUTER_BASE_URL`, đặt `BIO_ROUTER_BASE_URL=http://<host>:20128/v1` trong `.env` (`run_live.py` tự đọc `.env`;
 CLI Module 2 thì phải export: `source <(grep -E '^(API_KEY_1|BIO_ROUTER_BASE_URL)=' .env)` trong `set -a`). Gate đã đổi: `empty_supported` bị bỏ qua khi có record
 (`docs/decision-log.md`). Module 2 (run `ext_e807fc86…`): 83 call → 32/37 unit (29 PASSED, 3 EMPTY_VALID),

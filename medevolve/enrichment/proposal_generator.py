@@ -65,6 +65,7 @@ from medevolve.domain.extraction import (
     mention_term_types,
 )
 from medevolve.domain.hashing import local_concept_id_from_key, proposal_id_from_key, stable_hash
+from medevolve.domain.local_layer import concept_pair_allowed, local_pair_allowed
 from medevolve.domain.normalization import description_content_hash, normalize_surface, qualifiers_hash
 from medevolve.domain.ports import KGSnapshotReader, ProposalLedger
 from medevolve.domain.proposal import (
@@ -92,9 +93,27 @@ from medevolve.domain.schemas import (
     Mention,
 )
 from medevolve.enrichment import deduplicator as dd
+from medevolve.enrichment.agent import (
+    AgentFailed,
+    ConceptRequest,
+    LLMEnrichmentAgent,
+    enforce_concept_invariants,
+    open_creates,
+)
 from medevolve.enrichment.decision_policy import DecisionPolicy
 
 ItemKind = Literal["MENTION", "DESCRIPTION", "CLAIM"]
+
+
+_DEAD = frozenset({ProposalStatus.REJECTED, ProposalStatus.REJECTED_BY_HUMAN, ProposalStatus.MANUAL_RECOVERY})
+
+
+class _MentionDeferred(Exception):
+    """The mention cannot be decided now (agent failed with on_failure=FAIL): leave it pending."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
 
 
 # ------------------------------------------------------------------ results
@@ -366,10 +385,16 @@ def _alignment_features(alignment: AlignmentResult) -> dict[str, Any]:
 
 
 class ProposalGenerator:
-    def __init__(self, policy: DecisionPolicy):
+    def __init__(self, policy: DecisionPolicy, *, agent: LLMEnrichmentAgent | None = None):
         self.policy = policy
         self.config = policy.config
-        self._config_hash = self.config.config_hash()
+        self.agent = agent
+        # The agent's identity (model, prompt hash, ...) is part of every decision/idempotency key, so a
+        # rule-based and an agentic run never replay each other's decisions.
+        self._config_hash = (
+            self.config.config_hash() if agent is None
+            else stable_hash({"config": self.config.config_hash(), "agent": agent.identity()})
+        )
 
     # ------------------------------------------------------------ entry
 
@@ -495,6 +520,8 @@ class ProposalGenerator:
                 policy_name=self.policy.name,
                 policy_version=self.config.policy_version,
                 config_hash=self._config_hash,
+                model_id=(spec.features.get("agent") or {}).get("model_id"),
+                prompt_version=(spec.features.get("agent") or {}).get("prompt_version"),
             ),
         )
         run.register(proposal)
@@ -597,12 +624,30 @@ class ProposalGenerator:
         )
         proposals = run.replay(key)
         if proposals is None:
-            proposals = self._decide_mention(run, mention, alignment, key)
+            try:
+                proposals = self._decide_mention(run, mention, alignment, key)
+            except _MentionDeferred as deferred:
+                # Nothing stored under the decision key: the next run decides again. Its descriptions
+                # and claims stay pending too (no resolution).
+                run.add_pending("MENTION", mention.mention_id, deferred.reason)
+                return
         run.resolutions[mention.mention_id] = self._resolve_mention(run, mention, alignment, proposals)
 
     def _resolve_mention(
         self, run: _Run, mention: Mention, alignment: AlignmentResult, proposals: list[UpdateProposal]
     ) -> MentionResolution:
+        chosen = next((p for p in proposals if p.decision_trace.features.get("agent_concept")), None)
+        if chosen is not None:
+            # The agent identified the mention with an existing or pending local concept (SAME_AS).
+            features = chosen.decision_trace.features
+            ref = concept_ref_from_key(features["agent_concept"])
+            if run.kg.concept_exists(ref):
+                return MentionResolution(ref)
+            introduced_by = features.get("agent_concept_introduced_by")
+            create = run.lookup(introduced_by) if introduced_by else None
+            if create is not None and create.status not in _DEAD:
+                return MentionResolution(ref, (create.proposal_id,))
+            return MentionResolution(None, tuple(sorted({p.proposal_id for p in proposals})))
         if alignment.mesh_snapshot_id == run.kg.mesh_snapshot_id:
             strategy = self.policy.mention_strategy(alignment).strategy
             target = alignment.target_ref
@@ -623,7 +668,7 @@ class ProposalGenerator:
     @staticmethod
     def _pending_create(run: _Run, proposals: list[UpdateProposal], lc_ref: Ref) -> UpdateProposal | None:
         """The live CREATE_PROVISIONAL that introduces `lc_ref` (directly or via a NO_OP duplicate)."""
-        dead = {ProposalStatus.REJECTED, ProposalStatus.REJECTED_BY_HUMAN, ProposalStatus.MANUAL_RECOVERY}
+        dead = _DEAD
         for p in proposals:
             candidate: UpdateProposal | None = p
             if p.action is UpdateAction.NO_OP and p.payload.get("duplicate_of_proposal_id"):
@@ -717,8 +762,10 @@ class ProposalGenerator:
         return proposals
 
     def _lexical(
-        self, run: _Run, ctx: _ItemCtx, mention: Mention, target: Ref, mapping_type: MappingType
+        self, run: _Run, ctx: _ItemCtx, mention: Mention, target: Ref, mapping_type: MappingType,
+        *, depends_on: tuple[str, ...] = (),
     ) -> list[UpdateProposal]:
+        """Surface as a term of `target`. `depends_on`: `target` is introduced by a pending CREATE."""
         language = run.language
         surface_norm = normalize_surface(mention.surface)
         term_type = run.term_types.get(mention.mention_id, self.config.default_term_type)
@@ -776,6 +823,7 @@ class ProposalGenerator:
                         dedup_key=dd.link_dedup_key(term.term_id, target),
                         review_flags=[ReviewFlag.POLYSEMOUS_TERM] if term.denotes else [],
                         features={"kg_match": "TERM_EXISTS_FOR_OTHER_CONCEPT"},
+                        depends_on=depends_on,
                     ),
                     check_pending=True,
                 )
@@ -795,9 +843,11 @@ class ProposalGenerator:
                     UpdateAction.ENRICH_LEXICAL,
                     payload,
                     target_ref=target,
-                    reason_codes=[ReasonCode.NEW_LEXICAL_TERM],
+                    reason_codes=[ReasonCode.NEW_LEXICAL_TERM,
+                                  *([ReasonCode.REFERENCES_PROPOSED_CONCEPT] if depends_on else [])],
                     dedup_key=dd.lexical_dedup_key(target, surface_norm, language, term_type),
                     features={"kg_match": "NONE"},
+                    depends_on=depends_on,
                 ),
                 check_pending=True,
             )
@@ -806,9 +856,12 @@ class ProposalGenerator:
     def _merge_candidates(
         self, run: _Run, ctx: _ItemCtx, alignment: AlignmentResult, target: Ref
     ) -> list[UpdateProposal]:
-        """Two existing local concepts both judged EXACT/SYNONYM for one mention -> MERGE_LOCAL (always reviewed)."""
+        """Two existing local concepts both judged EXACT/SYNONYM for one mention -> MERGE_LOCAL (always
+        reviewed). Only within one language: local VI and ZH concepts are never merged
+        (local-layer-design.md §4–5)."""
         if not self.config.enable_local_merge_detection or target.kind is not RefKind.LOCAL_CONCEPT:
             return []
+        target_lc = run.kg.get_local_concept(target)
         out: list[UpdateProposal] = []
         for cand in sorted(alignment.candidates, key=lambda c: c.target_uri):
             other = cand.target_ref
@@ -818,6 +871,9 @@ class ProposalGenerator:
                 or cand.semantic_relation not in (CandidateRelation.EXACT, CandidateRelation.SYNONYM)
                 or not run.kg.concept_exists(other)
             ):
+                continue
+            other_lc = run.kg.get_local_concept(other)
+            if target_lc is None or other_lc is None or not local_pair_allowed(target_lc.language, other_lc.language):
                 continue
             payload = MergeLocalPayload(
                 survivor_ref=target,
@@ -854,6 +910,10 @@ class ProposalGenerator:
             or target == lc_ref
             or not run.kg.concept_exists(target)
         ):
+            return []
+        target_lc = run.kg.get_local_concept(target)
+        if not concept_pair_allowed(run.language, target, target_lc.language if target_lc else None):
+            # A relation between local concepts stays within one language (VI–VI / ZH–ZH).
             return []
         relation = alignment.mapping_type.value
         if any(r.relation == relation and r.target_ref == target for r in run.kg.find_concept_relations(lc_ref)):
@@ -910,6 +970,19 @@ class ProposalGenerator:
             candidate_mappings=_candidate_mappings(alignment),
         )
         batch = run.batch.for_label(label_norm, run.language.value, mention.entity_type)
+        lookalikes = [
+            c for c in dd.lookup_local_concepts(run.kg, label_norm, run.language) if c.local_concept_id != lc_ref.id
+        ]
+        # Same label/lang/type already pending: identity is structural (one CREATE + NO_OP duplicates),
+        # the agent has nothing to decide.
+        if self.agent is not None and run.pending_duplicate(dedup_key) is None:
+            try:
+                return self._agent_concept(run, ctx, mention, alignment, dedup_key, lc_ref, payload, batch, lookalikes)
+            except AgentFailed as exc:
+                if self.agent.config.on_failure == "FAIL":
+                    raise _MentionDeferred(f"AGENT_FAILED:{exc.code}") from exc
+                ctx = replace(ctx, reason_codes=(*ctx.reason_codes, ReasonCode.AGENT_UNAVAILABLE),
+                              features={**ctx.features, "agent_error": exc.code})
         if batch["equivalent_concepts"] or batch["other_entity_types"]:
             # Paper §2: NIL alone does not justify a new concept; another candidate of this batch
             # suggests an equivalent (same surface linked elsewhere, or same label with another type).
@@ -930,9 +1003,6 @@ class ProposalGenerator:
                              features={"batch": batch}),
                 )
             ]
-        lookalikes = [
-            c for c in dd.lookup_local_concepts(run.kg, label_norm, run.language) if c.local_concept_id != lc_ref.id
-        ]
         if lookalikes:
             review = NonMutatingPayload(
                 item_kind="MENTION",
@@ -949,18 +1019,114 @@ class ProposalGenerator:
                     ),
                 )
             ]
+        return self._create(run, ctx, payload, dedup_key, lc_ref, alignment)
+
+    def _create(
+        self, run: _Run, ctx: _ItemCtx, payload: CreateProvisionalPayload, dedup_key: str, lc_ref: Ref,
+        alignment: AlignmentResult, *, reason_codes: tuple[str, ...] = (),
+    ) -> list[UpdateProposal]:
         create = self._emit(
             run,
             ctx.spec(
                 UpdateAction.CREATE_PROVISIONAL,
                 payload,
-                reason_codes=[ReasonCode.NO_RELIABLE_EXACT_MAPPING],
+                reason_codes=[ReasonCode.NO_RELIABLE_EXACT_MAPPING, *reason_codes],
                 dedup_key=dedup_key,
             ),
             check_pending=True,
         )
         introduced_by = create.payload.get("duplicate_of_proposal_id") or create.proposal_id
         return [create, *self._typed_relation(run, ctx, lc_ref, alignment, (introduced_by,))]
+
+    # ------------------------------------------------------------ agent
+
+    def _agent_concept(
+        self, run: _Run, ctx: _ItemCtx, mention: Mention, alignment: AlignmentResult, dedup_key: str,
+        lc_ref: Ref, payload: CreateProvisionalPayload, batch: dict[str, list[str]], lookalikes: list[Any],
+    ) -> list[UpdateProposal]:
+        """Concept identity decided by the agent (CREATE / SAME_AS a local concept / REVIEW). Raises
+        `AgentFailed` when it cannot decide; the caller then falls back to the rules or defers."""
+        assert self.agent is not None
+        signals: dict[str, Any] = {}
+        if batch["equivalent_concepts"]:
+            signals["same_surface_linked_elsewhere_in_batch_to"] = [k.split(":", 1)[1] for k in batch["equivalent_concepts"]]
+        if batch["other_entity_types"]:
+            signals["same_label_proposed_with_entity_types"] = batch["other_entity_types"]
+        if lookalikes:
+            signals["local_concepts_with_same_label"] = [c.local_concept_id for c in lookalikes]
+        request = ConceptRequest(
+            surface=mention.surface,
+            entity_type=mention.entity_type,
+            language=run.language.value,
+            context=self._mention_context(run, mention),
+            mapping_type=alignment.mapping_type.value,
+            aligned_target=alignment.selected_target_uri if alignment.mapping_type in TYPED_RELATION_MAPPING_TYPES else None,
+            alignment_note=alignment.explanation,
+            rule_signals=signals,
+            linked_surfaces=self._linked_surfaces(run, mention),
+        )
+        index = self.agent.index_for(run.kg, open_creates(run.ledger, run.result.new_proposals))
+        decision = enforce_concept_invariants(self.agent.decide_concept(request, index, exclude={lc_ref.key()}), request)
+        ctx = replace(
+            ctx,
+            reason_codes=(*ctx.reason_codes, *decision.reason_codes),
+            features={
+                **ctx.features,
+                "batch": batch,
+                "agent": decision.trace,
+                "agent_decision": decision.decision,
+                "agent_reason": decision.reason,
+                **({"agent_uncertainties": list(decision.uncertainties)} if decision.uncertainties else {}),
+            },
+        )
+        cand = decision.candidate
+        if decision.decision == "CREATE":
+            return self._create(run, ctx, payload, dedup_key, lc_ref, alignment, reason_codes=(ReasonCode.AGENT_NEW_CONCEPT,))
+        if decision.decision == "REVIEW":
+            suspected = cand.ref if cand is not None else (
+                concept_ref_from_key(batch["equivalent_concepts"][0]) if batch["equivalent_concepts"]
+                else Ref(kind=RefKind.LOCAL_CONCEPT, id=lookalikes[0].local_concept_id) if lookalikes
+                else None
+            )
+            review = NonMutatingPayload(
+                item_kind="MENTION",
+                reason_detail="Enrichment agent: " + (decision.reason or "concept identity is uncertain."),
+                candidate_change={"action": UpdateAction.CREATE_PROVISIONAL.value, "payload": payload.model_dump(mode="json")},
+                candidate_mappings=payload.candidate_mappings,
+                existing_entity_ref=suspected,
+            )
+            return [self._emit(run, ctx.spec(UpdateAction.HUMAN_REVIEW, review,
+                                             reason_codes=[ReasonCode.AGENT_REQUESTED_REVIEW]))]
+        assert cand is not None  # SAME_AS always names a candidate (checked when parsing)
+        depends = (cand.introduced_by,) if cand.introduced_by else ()
+        ctx = replace(
+            ctx,
+            reason_codes=(*ctx.reason_codes, ReasonCode.AGENT_SAME_AS_LOCAL_CONCEPT),
+            review_flags=(*ctx.review_flags, ReviewFlag.MODEL_ONLY_EQUIVALENCE),
+            features={**ctx.features, "agent_concept": cand.ref.key(), "agent_concept_introduced_by": cand.introduced_by},
+        )
+        return [
+            *self._lexical(run, ctx, mention, cand.ref, MappingType.SYNONYM, depends_on=depends),
+            *self._typed_relation(run, ctx, cand.ref, alignment, depends),
+        ]
+
+    @staticmethod
+    def _mention_context(run: _Run, mention: Mention) -> list[str]:
+        """Source text shown to the agent: the mention's evidence quotes, then descriptions of it."""
+        quotes = [run.spans[e].quote for e in mention.evidence_ids if e in run.spans]
+        descriptions = [d.text for d in run.extraction.descriptions if d.subject_mention_id == mention.mention_id]
+        return list(dict.fromkeys([*quotes, *descriptions]))
+
+    @staticmethod
+    def _linked_surfaces(run: _Run, mention: Mention) -> list[dict[str, str]]:
+        surfaces = {m.mention_id: m.surface for m in run.extraction.mentions}
+        out = []
+        for link in run.extraction.mention_links:
+            if link.from_mention_id == mention.mention_id and link.to_mention_id in surfaces:
+                out.append({"surface": surfaces[link.to_mention_id], "link": link.link_type})
+            elif link.to_mention_id == mention.mention_id and link.from_mention_id in surfaces:
+                out.append({"surface": surfaces[link.from_mention_id], "link": f"{link.link_type}_INVERSE"})
+        return out
 
     # ----------------------------------------------------- descriptions
 
@@ -1193,6 +1359,7 @@ class ProposalGenerator:
             evidence_stances=stances,
             related_claim_ids=[c.claim_id for c in lookup.related],
             conflicting_claim_ids=[c.claim_id for c in lookup.conflicting],
+            language=run.language,
         )
         self._emit(
             run,

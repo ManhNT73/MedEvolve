@@ -134,7 +134,9 @@ def test_agent_base_url_from_env_stays_out_of_identity(monkeypatch):
     from medevolve.alignment.agent import LLMAlignmentAgent
     from medevolve.alignment.service import build_chat_client
 
-    config = load_alignment_config("configs/alignment_policy.bio.yaml")
+    data = load_alignment_config("configs/alignment_policy.9router.yaml").model_dump(mode="json")
+    data["adjudication"]["agent"].update(base_url=None, base_url_env="BIO_ROUTER_BASE_URL", api_key_env="API_KEY_1")
+    config = AlignmentPolicyConfig.model_validate(data)
     agent = config.adjudication.agent
     assert agent.base_url is None and agent.base_url_env == "BIO_ROUTER_BASE_URL"
     monkeypatch.setenv("API_KEY_1", "k")

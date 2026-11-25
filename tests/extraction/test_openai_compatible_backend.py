@@ -92,10 +92,13 @@ def test_worker_lease_outlives_the_longest_single_call():
     assert BaselineRuntime(Repo(), profile, None).execution.lease_seconds >= profile.config.backend.request_timeout_seconds + 60
 
 
-def test_prompt_files_select_a_versioned_prompt_and_change_only_that_profile():
+def test_prompt_files_select_a_versioned_prompt_and_change_only_that_profile(tmp_path):
     from medevolve.extraction.config import ExtractionProfile
 
-    default, bio = load_profile(), load_profile("configs/extraction/medical-vi-zh-bio.yaml")
+    from .support import router_profile
+
+    path = router_profile(tmp_path, {"prompt_files": {"local_support_check.v1.txt": "local_support_check.v2.txt"}})
+    default, bio = load_profile(), load_profile(path)
     assert "prompt_files" not in default.snapshot["config"]
     assert "MUST be false" in bio.prompts["local_support_check.v1.txt"] and "MUST be false" not in default.prompts["local_support_check.v1.txt"]
     assert bio.snapshot["prompt_hashes"]["local_support_check.v1.txt"] != default.snapshot["prompt_hashes"]["local_support_check.v1.txt"]
@@ -103,17 +106,20 @@ def test_prompt_files_select_a_versioned_prompt_and_change_only_that_profile():
         ExtractionProfile.model_validate({**bio.config.model_dump(), "prompt_files": {"direct.v1.txt": "../secrets.txt"}})
 
 
-def test_base_url_from_env_keeps_the_address_out_of_profile_and_hash(monkeypatch):
+def test_base_url_from_env_keeps_the_address_out_of_profile_and_hash(monkeypatch, tmp_path):
     from medevolve.extraction.config import OpenAICompatibleEndpoint
 
-    bio = load_profile("configs/extraction/medical-vi-zh-bio.yaml")
+    from .support import router_profile
+
+    path = router_profile(tmp_path, {'backend': {'endpoint': {'base_url': None, 'base_url_env': 'BIO_ROUTER_BASE_URL', 'api_key_env': 'API_KEY_1'}}})
+    bio = load_profile(path)
     endpoint = bio.config.backend.endpoint
     assert endpoint.base_url is None and endpoint.base_url_env == "BIO_ROUTER_BASE_URL"
     hashed = bio.snapshot["config"]["backend"]["endpoint"]
     assert hashed == {"base_url_env": "BIO_ROUTER_BASE_URL", "api_key_env": "API_KEY_1", "context_length": 128000}
     monkeypatch.setenv("BIO_ROUTER_BASE_URL", "http://10.0.0.1:20128/v1")
     assert endpoint.resolve_base_url() == "http://10.0.0.1:20128/v1"
-    assert bio.profile_hash == load_profile("configs/extraction/medical-vi-zh-bio.yaml").profile_hash
+    assert bio.profile_hash == load_profile(path).profile_hash
     monkeypatch.delenv("BIO_ROUTER_BASE_URL")
     with pytest.raises(ValueError, match="BIO_ROUTER_BASE_URL"):
         endpoint.resolve_base_url()

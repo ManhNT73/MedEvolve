@@ -53,6 +53,21 @@ class PolicyGuard:
         self.test_hosts = set(test_hosts)
         self.survey_urls = set()
 
+    def in_scope(self, url, *, discovery=False):
+        """Host/path scope of the current policy only (no DNS, no onboarding check): `check` without the
+        network part. Used to skip frontier URLs discovered under an earlier, wider policy."""
+        try:
+            url = normalize_url(url)
+        except AcquisitionError:
+            return False
+        p = urlsplit(url)
+        policy = self.source.policy
+        if p.hostname not in policy.allowed_hosts:
+            return False
+        endpoints = {normalize_url(u) for u in policy.discovery_urls}
+        allowed_path = any(p.path == prefix.rstrip("/") or p.path.startswith(prefix if prefix.endswith("/") else prefix + "/") for prefix in policy.allowed_paths)
+        return allowed_path or (discovery and (url in endpoints or url == normalize_url(self.source.base_url)))
+
     def check(self, url, *, discovery=False, resource=False, survey=False):
         url = normalize_url(url)
         p = urlsplit(url)

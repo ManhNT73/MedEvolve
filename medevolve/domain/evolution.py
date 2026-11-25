@@ -64,6 +64,12 @@ OFFICIAL_EDGES: frozenset[EdgeType] = frozenset({EdgeType.HAS_TERM, EdgeType.OFF
 PROVENANCE_LABELS: frozenset[NodeLabel] = frozenset(
     {NodeLabel.EVIDENCE, NodeLabel.DOCUMENT_VERSION, NodeLabel.SOURCE}
 )
+# local-layer-design.md: concept nodes (official MeSH records, local concepts) vs. the information
+# objects attached to them (alias = LexicalTerm + its DENOTES edge, description, claim).
+CONCEPT_LABELS: frozenset[NodeLabel] = frozenset({NodeLabel.MESH_RECORD, NodeLabel.LOCAL_CONCEPT})
+INFORMATION_LABELS: frozenset[NodeLabel] = frozenset(
+    {NodeLabel.LEXICAL_TERM, NodeLabel.DESCRIPTION, NodeLabel.MEDICAL_CLAIM}
+)
 
 
 class RecordStatus(StrEnum):

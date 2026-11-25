@@ -45,6 +45,7 @@ from medevolve.domain.schemas import AlignmentResult, ExtractionResult
 from medevolve.domain.state_machine import APPLICABLE
 from medevolve.domain.validation import ReviewTask
 from medevolve.enrichment import EnrichmentPolicyConfig, EnrichmentService
+from medevolve.llm import ChatClient, ResponseCache
 from medevolve.evolution.config import EvolutionPolicyConfig
 from medevolve.evolution.invariants import GraphInvariantError, check_graph_invariants
 from medevolve.evolution.service import KGEvolutionService
@@ -98,24 +99,44 @@ class PrecomputedAligner:
 
 
 class ServiceAligner:
-    """Module 3 run live against G_{t-1} (one `AlignmentService` per KG revision)."""
+    """Module 3 run live against G_{t-1} (one `AlignmentService` per KG revision).
 
-    def __init__(self, mesh: Any, *, config: Any = None, adjudicator: Any = None):
+    `records` (an `AlignmentRecordStore`) keeps decisions between experiment replays, namespaced by
+    the content of the graph read: a replayed cycle gets its recorded decisions back without a model
+    call, and a graph reached through other reviewer decisions never reuses them. `stats` counts
+    mentions answered from records (`replayed`) and decided now (`computed`).
+    """
+
+    def __init__(self, mesh: Any, *, config: Any = None, adjudicator: Any = None, records: Any = None):
         from medevolve.persistence.memory import InMemoryAlignmentRepository
 
-        self.mesh, self.config, self.adjudicator = mesh, config, adjudicator
+        self.mesh, self.config, self.adjudicator, self.records = mesh, config, adjudicator, records
         self.repository, self.outbox = InMemoryAlignmentRepository(), InMemoryOutbox()
         self._service: Any = None
-        self._revision: int | None = None
+        self._graph: Any = None
+        self.stats = {"replayed": 0, "computed": 0}
 
     def __call__(self, extraction: ExtractionResult, record: AcquiredRecord, kg: KGSnapshotReader) -> list[AlignmentResult]:
         from medevolve.alignment import AlignmentService
 
-        if self._service is None or self._revision != kg.revision:
-            self._service = AlignmentService(self.mesh, kg, self.repository, self.outbox, config=self.config,
+        if self.records is not None:
+            from medevolve.persistence.alignment_records import graph_content_digest
+
+            graph = graph_content_digest(kg)
+        else:
+            graph = kg.revision
+        if self._service is None or self._graph != graph:
+            repository = self.records.view(graph) if self.records is not None else self.repository
+            self._service = AlignmentService(self.mesh, kg, repository, self.outbox, config=self.config,
                                              adjudicator=self.adjudicator)
-            self._revision = kg.revision
-        return list(self._service.align_document_extraction(extraction, document_text=record.text).results)
+            self._graph = graph
+        repository = self._service.repository
+        before = (getattr(repository, "replayed", 0), getattr(repository, "created", 0))
+        results = list(self._service.align_document_extraction(extraction, document_text=record.text).results)
+        if self.records is not None:
+            self.stats["replayed"] += repository.replayed - before[0]
+            self.stats["computed"] += repository.created - before[1]
+        return results
 
 
 def approve_all(task: ReviewTask, proposal: UpdateProposal) -> tuple[ReviewDecision, str]:
@@ -236,6 +257,8 @@ class CycleRunner:
         validation_config: ValidationPolicyConfig | None = None,
         evolution_config: EvolutionPolicyConfig | None = None,
         judge: SemanticJudge | None = None,
+        enrichment_chat_client: ChatClient | None = None,
+        enrichment_cache: ResponseCache | None = None,
         index: ContentKeyIndex | None = None,
         check_invariants: bool = True,
         track_statements: bool = True,
@@ -244,6 +267,9 @@ class CycleRunner:
         self.graph, self.upstream = graph, upstream
         self.extractor, self.aligner = extractor, aligner
         self.enrichment_config = enrichment_config
+        # Module 4 agent (when `enrichment_config.agent` is set): model client + answer cache shared by
+        # every cycle; the call budget is per batch (one EnrichmentService per cycle).
+        self.enrichment_chat_client, self.enrichment_cache = enrichment_chat_client, enrichment_cache
         self.validation_config = validation_config or ValidationPolicyConfig()
         self.judge = judge
         self.index = index or ContentKeyIndex()
@@ -333,7 +359,8 @@ class CycleRunner:
 
         # 4. proposals for the whole batch on G_{t-1}.
         known = {p.proposal_id for p in self.ledger.all()}
-        EnrichmentService(kg, self.ledger, self.outbox, config=self.enrichment_config).propose_batch(items)
+        EnrichmentService(kg, self.ledger, self.outbox, config=self.enrichment_config,
+                          chat_client=self.enrichment_chat_client, cache=self.enrichment_cache).propose_batch(items)
         new = [p for p in self.ledger.all() if p.proposal_id not in known]
         report.new_proposals = len(new)
 

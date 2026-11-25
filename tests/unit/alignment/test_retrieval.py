@@ -16,8 +16,10 @@ def index(*, kg=None, embedder=None, **retrieval):
     return CandidateIndex(mesh, kg or alignment_kg(mesh), config, embedder=embedder)
 
 
-def search(idx, *texts, origin="MENTION"):
-    found, trace = idx.search([Query(t, origin) for t in texts])
+def search(idx, *texts, origin="MENTION", lang=None):
+    # Searches are scoped to the mention's language (local-layer-design.md); CJK text = a zh mention.
+    lang = lang or ("zh" if any("一" <= ch <= "鿿" for t in texts for ch in t) else "vi")
+    found, trace = idx.search([Query(t, origin) for t in texts], mention_language=lang)
     return {c.target_uri: c for c in found}, found, trace
 
 
@@ -139,3 +141,19 @@ def test_enabled_embedding_requires_an_embedder():
     )
     with pytest.raises(ValueError, match="no embedder"):
         index(embedding=embedding)
+
+
+def test_mesh_part_is_built_once_per_snapshot_and_the_local_layer_per_revision():
+    config = AlignmentPolicyConfig().retrieval
+    mesh = alignment_mesh()
+    before = CandidateIndex(mesh, alignment_kg(mesh), config)
+    after = CandidateIndex(mesh, alignment_kg(mesh, revision=2, lexical_terms=[VI_DENGUE_ALIAS]), config)
+    assert after._mesh is before._mesh  # shared: MeSH does not change between revisions
+    assert "mesh:PLACEHOLDER_DENGUE" not in search(before, "sốt xuất huyết")[0]
+    alias = search(after, "sốt xuất huyết")[0]["mesh:PLACEHOLDER_DENGUE"]
+    assert alias.exact_matches[0].entry.role is EntryRole.LOCAL_ALIAS
+    assert {e.role for e in after.entries_for("mesh:PLACEHOLDER_DENGUE")} >= {EntryRole.LOCAL_ALIAS,
+                                                                              EntryRole.RECORD_PREFERRED}
+    # A different retrieval config is a different MeSH part.
+    other = CandidateIndex(mesh, alignment_kg(mesh), config.model_copy(update={"candidate_record_types": ["DESCRIPTOR"]}))
+    assert other._mesh is not before._mesh

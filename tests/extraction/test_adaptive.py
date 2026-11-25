@@ -1,6 +1,5 @@
 import json
 from dataclasses import replace
-from pathlib import Path
 
 import httpx
 import pytest
@@ -8,7 +7,6 @@ import pytest
 from medevolve.extraction.adaptive import AdaptiveRuntime
 from medevolve.extraction.context import prepare_table, range_id
 from medevolve.extraction.errors import ExtractionError
-from medevolve.extraction.intake import verify_input
 from medevolve.extraction.models import ExtractionUnit
 from medevolve.extraction.reporting import replay, verify_result
 from .provider_double import ProviderDouble, prose_input

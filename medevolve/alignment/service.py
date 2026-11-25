@@ -83,21 +83,9 @@ def build_adjudicator(
 def build_chat_client(agent: AgentConfig) -> ChatClient:
     """Client for `adjudication.agent`: an OpenAI-compatible endpoint (OpenRouter by default, or
     `base_url`, e.g. a local router). The key comes from the env var `api_key_env`."""
-    import os
+    from medevolve.llm import chat_client_for
 
-    from medevolve.llm import OpenRouterChatClient
-
-    api_key = os.environ.get(agent.api_key_env)
-    if not api_key:
-        raise RuntimeError(f"{agent.api_key_env} is required for LLM calls")
-    base_url = agent.base_url
-    if agent.base_url_env:
-        base_url = os.environ.get(agent.base_url_env, "").strip()
-        if not base_url:
-            raise RuntimeError(f"{agent.base_url_env} is required (router base URL)")
-    endpoint = {"base_url": base_url} if base_url else {}
-    return OpenRouterChatClient(provider=agent.provider, api_key=api_key,
-                                timeout_seconds=agent.request_timeout_seconds, **endpoint)
+    return chat_client_for(agent)
 
 
 class AlignmentService:
@@ -214,7 +202,7 @@ class AlignmentService:
 
         queries = [Query(text=request.surface, origin="MENTION", lang=request.language)]
         queries += [Query(text=e.surface, origin="EXPANSION", lang=request.language) for e in request.expansions]
-        found, trace = self.index.search(queries)
+        found, trace = self.index.search(queries, mention_language=request.language)
         shortlist = self.index.shortlist(found)
         cross_lingual = self.index.embedder is not None
 

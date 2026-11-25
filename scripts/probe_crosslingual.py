@@ -33,7 +33,7 @@ from medevolve.alignment.config import AlignmentPolicyConfig  # noqa: E402
 from medevolve.alignment.inputs import AlignmentRequest, context_window  # noqa: E402
 from medevolve.alignment.service import build_adjudicator, build_chat_client  # noqa: E402
 from medevolve.llm import CappedChatClient, ExchangeChatClient, FileResponseCache  # noqa: E402
-from medevolve.mesh import kg_mesh_records, load_nlm_xml  # noqa: E402
+from medevolve.mesh import kg_mesh_records, load_nlm_xml, nlm_release_names  # noqa: E402
 from medevolve.persistence.memory import InMemoryAlignmentRepository, InMemoryKGSnapshot, InMemoryOutbox  # noqa: E402
 
 DEFAULT_MENTIONS = [  # all occur in the YouMed pilot pages
@@ -112,6 +112,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", type=Path, default=Path("configs/experiment.yaml"))
     parser.add_argument("--mesh-desc-xml", type=Path, default=Path("data/mesh/desc2026.xml"))
+    parser.add_argument("--mesh-supp-xml", type=Path, help="add Supplementary Concept Records (e.g. data/mesh/supp2026.xml)")
     parser.add_argument("--policy", type=Path, default=ROOT / "configs" / "alignment_policy.9router.yaml")
     parser.add_argument("--exchange", action="store_true",
                         help="the model answers through files (e.g. a Claude Code sub-agent) instead of an API")
@@ -124,8 +125,8 @@ def main() -> int:
     load_dotenv(ROOT / ".env")
     args.out = args.out or Path("out/probe_crosslingual") / args.policy.stem.removeprefix("alignment_policy.")
 
-    mesh = load_nlm_xml(args.mesh_desc_xml, mesh_snapshot_id=f"mesh-{args.mesh_desc_xml.stem}",
-                        release_identifier=args.mesh_desc_xml.name)
+    mesh_id, release = nlm_release_names(args.mesh_desc_xml, args.mesh_supp_xml)
+    mesh = load_nlm_xml(args.mesh_desc_xml, args.mesh_supp_xml, mesh_snapshot_id=mesh_id, release_identifier=release)
     kg = InMemoryKGSnapshot({"revision": 1, "mesh_snapshot_id": mesh.snapshot_id, "mesh_records": kg_mesh_records(mesh)})
     policy = load_alignment_config(args.policy)
     requests = build_requests(args.mention or DEFAULT_MENTIONS, real_texts(args.config),

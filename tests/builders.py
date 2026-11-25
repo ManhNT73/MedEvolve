@@ -274,14 +274,16 @@ def alignment(
 class Harness:
     """Service + in-memory ledger/outbox; `kg` can be swapped to simulate new revisions."""
 
-    def __init__(self, kg: InMemoryKGSnapshot | None = None, config: EnrichmentPolicyConfig | None = None):
+    def __init__(self, kg: InMemoryKGSnapshot | None = None, config: EnrichmentPolicyConfig | None = None,
+                 *, chat: Any = None):
         self.ledger = InMemoryProposalLedger()
         self.outbox = InMemoryOutbox()
         self.config = config
         self.kg = kg or kg_snapshot()
+        self.chat = chat  # Module 4 agent model (ScriptedChat) when `config.agent` is set
 
     def service(self) -> EnrichmentService:
-        return EnrichmentService(self.kg, self.ledger, self.outbox, config=self.config)
+        return EnrichmentService(self.kg, self.ledger, self.outbox, config=self.config, chat_client=self.chat)
 
     def run(self, extraction: ExtractionResult, alignments: list[AlignmentResult]):
         return self.service().propose(extraction, alignments)
@@ -368,7 +370,8 @@ class Pipeline:
     def enrich(self, builder: ExtractionBuilder, alignments: list[AlignmentResult], **kw: Any):
         extraction = builder.build()
         self.register(builder, extraction, alignments, **kw)
-        service = EnrichmentService(self.kg, self.ledger, self.outbox, config=self.enrichment_config)
+        service = EnrichmentService(self.kg, self.ledger, self.outbox, config=self.enrichment_config,
+                                    chat_client=getattr(self, "enrichment_chat", None))
         return service.propose(extraction, alignments)
 
     def validator(self, kg: InMemoryKGSnapshot | None = None, **kw: Any) -> ValidationService:
@@ -565,6 +568,40 @@ def candidate_id(messages: list[dict], target_label: str) -> str:
             if card["preferred_label"] == target_label:
                 return card["candidate_id"]
     raise AssertionError(f"no candidate labelled {target_label!r} was shown")
+
+
+def enrichment_agent_config(**agent_overrides: Any) -> EnrichmentPolicyConfig:
+    """Enrichment policy with the Module 4 LLM agent (scripted client in tests)."""
+    from medevolve.enrichment.config import EnrichmentAgentConfig
+
+    return EnrichmentPolicyConfig(policy_name="agentic-enrichment-test",
+                                  agent=EnrichmentAgentConfig(**{"model": "test/enrichment-agent", **agent_overrides}))
+
+
+def local_candidate_id(messages: list[dict], label: str) -> str:
+    """The local id (`lN`) the enrichment agent was shown for the local concept with this preferred label."""
+    import json as _json
+
+    for message in messages:
+        if message["role"] != "user":
+            continue
+        payload = _json.loads(message["content"])
+        cards = payload.get("local_candidates") or payload.get("observation", {}).get("new_candidates", [])
+        for card in cards:
+            if card["preferred_label"] == label:
+                return card["candidate_id"]
+    raise AssertionError(f"no local candidate labelled {label!r} was shown")
+
+
+def decide(decision: str, label: str | None = None, reason: str = "fixture reason", **extra: Any):
+    """Scripted DECIDE reply of the enrichment agent; `label` picks the candidate shown with that label."""
+
+    def reply(messages):
+        return {"action": "DECIDE", "decision": decision,
+                "candidate_id": local_candidate_id(messages, label) if label else None,
+                "reason": reason, **extra}
+
+    return reply
 
 
 # ------------------------------------------------------------------ Module 6
