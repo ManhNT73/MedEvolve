@@ -122,12 +122,14 @@ class CyclePipeline:
         return time_cutoffs(self.store.view().order_keys(), n_cycles)
 
     def run(self, n_cycles: int, *, review: ReviewPolicy | None = None, reviewer_id: str = "reviewer",
-            extra_review_cycle: bool = False,
+            extra_review_cycle: bool | int = False,
             on_cycle: Callable[[PipelineCycleReport, list], None] | None = None) -> list[PipelineCycleReport]:
-        """`review` = reviewers between cycles; `extra_review_cycle` adds a last cycle without Module 1/2
-        work, so proposals approved after the final batch are applied."""
+        """`review` = reviewers between cycles; `extra_review_cycle` adds last cycles without Module 1/2
+        work (True = 1, an int = that many), so proposals approved after the final batch are applied; more
+        than one is needed when an applied CREATE unblocks proposals that are then reviewed (LINK_RELATION)."""
         cutoffs = self.plan(n_cycles)
-        steps = [(c, True) for c in cutoffs] + ([(cutoffs[-1] if cutoffs else None, False)] if extra_review_cycle else [])
+        tail = cutoffs[-1] if cutoffs else None
+        steps = [(c, True) for c in cutoffs] + [(tail, False)] * int(extra_review_cycle)
         for cutoff, upstream_work in steps:
             report = self.run_cycle(cutoff, upstream_work=upstream_work)
             decided = self.runner.review(review, reviewer_id=reviewer_id) if review is not None else []

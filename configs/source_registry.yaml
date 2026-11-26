@@ -50,8 +50,10 @@ sources:
     # 2026-11-26 (user decision, <=30 min all-agents run): one short new topic page of the gram-positive
     # section (697 characters = 4 units with unit_packing SECTION); the listing stays the discovery
     # endpoint. Was: the whole section /home/infections/bacterial-infections-gram-positive-bacteria/.
+    # 2026-11-26 (user, e2e bio run): the shortest zh page in the store instead, the section overview
+    # (490 characters). Was: /home/infections/bacterial-infections-gram-positive-bacteria/erysipeloid
     allowed_paths:
-    - /home/infections/bacterial-infections-gram-positive-bacteria/erysipeloid
+    - /home/infections/bacterial-infections-gram-positive-bacteria/overview-of-gram-positive-bacteria
     discovery_urls:
     - https://www.msdmanuals.cn/home/infections/bacterial-infections-gram-positive-bacteria
     approved: true

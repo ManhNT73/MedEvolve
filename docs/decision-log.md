@@ -2,6 +2,35 @@
 
 Settled decisions (spec §20 D1–D12 and implementation choices that change results). Newest first.
 
+## 2026-11-26 — Module 2: a split child in review keeps its own task (runtime `extraction-agent-v7`)
+
+- **Bug (live run, zh `dv_19f5cd13…`, model `bio`, run `ext_c70ec852…`).** EXT-FULL processes the children of
+  a SPLIT_UNIT inside the parent's action (`adaptive._split`). A child that ended in review by rule
+  (`_rule_stop` raises its gate error, here MODALITY_DROPPED) or with a provider error propagated that error
+  into the parent's SPLIT action. The parent's controller then went on (extra CONTROL calls) and finally
+  requested review on its own pre-split draft. The task sat on a split parent: CORRECT_EXTRACTION is refused
+  there (`REVIEW_CORRECTION_SPLIT_UNIT_UNSUPPORTED`), there was no context option, and REJECT fails the
+  whole run. The remaining siblings stayed PENDING. The run could not complete.
+- **Fix.**
+  - `_split` handles each child like a top-level unit (`BaselineRuntime._unit_problem`): the review task (or
+    FAILED) goes on the child, and the other children go on. A run-stopping code (`RUN_STOP_CODES`,
+    `MODEL_*`) stops the run, as at top level.
+  - Unresolved children → `SPLIT_CHILDREN_IN_REVIEW`. This is not an error of the parent: `_execute`
+    re-raises it before any bookkeeping, so the SPLIT action stays PREPARED (pending_action kept), no
+    further controller call is made, and the parent stays PENDING. `run()` creates no parent task for it
+    (`stop_run` in the details breaks the loop).
+  - Once the children are resolved, the parent settles without a model call: the commit-only path
+    (`review._commit_if_resolved`, `run()` without backend) ignores split parents and requires every leaf
+    PASSED/EMPTY_VALID. Admission no longer counts split parents.
+  - A pass that ends with open review tasks but raised no new problem sets the run REVIEW_REQUIRED
+    (`ExecutionStore.await_review`) instead of leaving it RUNNING.
+- **Tests.** `tests/extraction/test_adaptive.py::test_split_child_in_review_keeps_the_task_on_the_child`
+  covers both paths (child controller REQUEST_REVIEW, child rule stop after a repeated failure). Both fail
+  on v6.
+- **Consequences.** The profile hash changes (runtime version). Runs started before this cannot be resumed;
+  `ext_c70ec852…` stays REVIEW_REQUIRED (its task is on the split parent). Reprocess with `--reuse-responses`
+  replays EXTRACT/CHECK/REPAIR answers for identical requests, but not CONTROL.
+
 ## 2026-11-26 — One version per prompt and config (cleanup before commit)
 
 - **Prompts.** Only the latest version of each prompt is kept, and every profile/policy uses it:

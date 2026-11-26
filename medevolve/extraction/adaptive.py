@@ -8,7 +8,7 @@ from .context import assemble, check_table_rows, context_options, expand_context
 from .errors import ExtractionError
 from .gates import UnitRecords, canonicalize, check_semantics, checked_empty_reason, error_record_ids, merge_checks, verdict_coverage
 from .models import ControllerDraft, ExtractionDecision, ExtractionDraft, ExtractionUnit, SupportCheck
-from .runtime import BaselineRuntime
+from .runtime import SPLIT_CHILDREN_IN_REVIEW, BaselineRuntime
 
 # Actions after which the runtime itself resolves and checks the new draft (no controller step for it).
 PRODUCING_ACTIONS = {"EXTRACT_RECORDS", "REPAIR_RECORDS"}
@@ -376,6 +376,10 @@ class AdaptiveRuntime(BaselineRuntime):
             else:
                 raise ExtractionError("FINISH_UNIT_REQUIRED")
         except ExtractionError as exc:
+            if exc.code == SPLIT_CHILDREN_IN_REVIEW:
+                # Not an error of this unit, and no controller step may follow: the SPLIT action stays open
+                # (PREPARED, pending_action kept) and is resumed once the children are resolved.
+                raise
             self._error(state, exc.code, exc.details)
             code = exc.code
         if action in PRODUCING_ACTIONS and previous_failure and not state.get("ready") and state.get("failure_key") == previous_failure:
@@ -518,12 +522,30 @@ class AdaptiveRuntime(BaselineRuntime):
                 for child in children:
                     self.state.db.execute("INSERT INTO extraction_units(unit_id,run_id,unit_key,parent_unit_id,payload) VALUES(?,?,?,?,?)", (child.unit_id, lease.run_id, child.unit_key, parent.unit_id, canonical(child.model_dump()).decode()))
             existing = self.state.rows("SELECT * FROM extraction_units WHERE run_id=? AND parent_unit_id=? ORDER BY unit_id", (lease.run_id, parent.unit_id))
+        # Each child is a unit of its own: a child that ends in review (or fails) gets the task itself, as a
+        # top-level unit does, and the other children go on. Before v7 its error propagated into the parent's
+        # SPLIT action, the parent's controller went on (more calls) and could request review on its own
+        # pre-split draft: a task on a split parent no reviewer can resolve, siblings left PENDING.
+        stop = None
         for row in existing:
-            if row["disposition"] == "PENDING":
+            if row["disposition"] != "PENDING":
+                continue
+            try:
                 self._process_unit(lease, verified, ExtractionUnit.model_validate_json(row["payload"]))
+            except ExtractionError as exc:
+                if exc.code == "WORKER_LEASE_STALE":
+                    raise
+                if exc.code == SPLIT_CHILDREN_IN_REVIEW:  # a nested split parent waits for its own children
+                    if exc.details.get("stop_run"):
+                        stop = exc.details.get("code")
+                        break
+                    continue
+                if self._unit_problem(lease, row["unit_id"], exc):
+                    stop = exc.code
+                    break
         remaining = self.state.one("SELECT COUNT(*) AS n FROM extraction_units WHERE parent_unit_id=? AND disposition NOT IN ('PASSED','EMPTY_VALID')", (parent.unit_id,))["n"]
         if remaining:
-            raise ExtractionError("CHILD_COVERAGE_INCOMPLETE")
+            raise ExtractionError(SPLIT_CHILDREN_IN_REVIEW, details={"remaining": remaining, "stop_run": stop is not None, **({"code": stop} if stop else {})})
         state["split_done"] = True
         self.fault("split_children_finished")
 

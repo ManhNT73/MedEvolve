@@ -128,6 +128,9 @@ def parse_args():
     parser.add_argument("--evolution-policy", type=Path, default=ROOT / "configs" / "evolution_policy.yaml")
     parser.add_argument("--cycles", type=int, default=1)
     parser.add_argument("--review", choices=["none", "approve-all"], default="none")
+    parser.add_argument("--review-cycles", type=int, default=1,
+                        help="with --review: cycles without Module 1/2 work after the last one, so approved proposals "
+                             "(and those an applied CREATE unblocks) are applied")
     parser.add_argument("--auto-accept-tier", action="append", default=[])
     # outputs, caches, caps
     parser.add_argument("--out", type=Path, default=Path("out/live"))
@@ -331,7 +334,7 @@ def _run(args, store: ModuleStore, live: bool) -> int:
 
     t0 = time.time()
     pipeline.run(args.cycles, review=approve_all if args.review == "approve-all" else None, reviewer_id="demo_reviewer",
-                 extra_review_cycle=args.review != "none", on_cycle=show)
+                 extra_review_cycle=args.review_cycles if args.review != "none" else 0, on_cycle=show)
     print(f"cycles done in {time.time() - t0:.0f}s")
     metrics = experiment_metrics(runner, Variant.FULL)
     print("metrics:", json.dumps({k: v for k, v in metrics.items() if k != "cycles"}, ensure_ascii=False))

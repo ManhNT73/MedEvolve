@@ -123,7 +123,7 @@ class ExtractionProfile(Contract):
 
 
 # Part of every profile hash; what each runtime version changed is in docs/decision-log.md.
-RUNTIME_VERSION = "extraction-agent-v6"
+RUNTIME_VERSION = "extraction-agent-v7"
 # Admission estimate of model calls per pending unit: B1 = EXTRACT + CHECK; B2 adds the staged MENTIONS call;
 # EXT-FULL = 2 for a unit that passes at once, ~3 more per controller-driven repair.
 ADMISSION_CALLS_PER_UNIT = {"EXT-B1-DIRECT": 2, "EXT-B2-FIXED": 4, "EXT-FULL": 3}

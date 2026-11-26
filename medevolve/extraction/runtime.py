@@ -21,6 +21,13 @@ from .intake import verify_input
 from .models import Coverage, ExtractionCompleted, ExtractionDraft, ExtractionResult, ExtractionUnit, GateReport, ModelMetadata, SupportCheck
 from .repository import profile_hash
 
+# Unit failures that fail the run instead of asking a reviewer (provider/account state).
+FAILING_CODES = {"MODEL_REQUEST_INVALID", "MODEL_AUTH_FAILED", "MODEL_CREDITS_EXHAUSTED", "MODEL_ACCESS_DENIED", "MODEL_RATE_LIMIT", "MODEL_5XX", "MODEL_PROVIDER_ERROR"}
+# After these (and any MODEL_* code) no further unit of the run is attempted.
+RUN_STOP_CODES = {"BUDGET_EXHAUSTED", "DEADLINE_EXCEEDED", "MODEL_OUTCOME_UNKNOWN", "INPUT_POLICY_CHANGED", "EXTRACTION_PROFILE_CHANGED", "PROVIDER_USAGE_EXCEEDS_RESERVATION"}
+# Raised by a split parent whose children are not all resolved (adaptive runtimes): not a failure of the parent.
+SPLIT_CHILDREN_IN_REVIEW = "SPLIT_CHILDREN_IN_REVIEW"
+
 
 class BaselineRuntime:
     supported_variants = ("EXT-B1-DIRECT",)
@@ -155,6 +162,11 @@ class BaselineRuntime:
             self.state.db.execute("UPDATE extraction_attempts SET status='RECEIVED',response_uri=?,usage=? WHERE attempt_id=?", (uri, canonical({"reused_from_attempt_id": source_attempt}).decode(), attempt_id))
             self.budget._update_snapshot(lease.run_id)
         return attempt
+
+    def _unit_problem(self, lease, unit_id, exc):
+        """Record a unit's failure as its review task (or FAILED); True when no further unit may be tried."""
+        self.execution.problem(lease, exc.code, unit_id=unit_id, failed=exc.code in FAILING_CODES)
+        return exc.code in RUN_STOP_CODES or exc.code.startswith("MODEL_")
 
     def _source_view(self, verified, unit):
         from .context import range_id
@@ -311,8 +323,9 @@ class BaselineRuntime:
         if run["profile_hash"] != profile_hash(self.profile, run["variant"]):
             raise ExtractionError("EXTRACTION_PROFILE_CHANGED")
         if self.backend is None:
-            # Commit-only (e.g. after a reviewer corrected the last open unit): no model may be called.
-            if any(r["disposition"] == "PENDING" for r in self.repository.units(run_id)):
+            # Commit-only (e.g. after a reviewer corrected the last open unit): no model may be called. A
+            # pending split parent needs none: it only settles once its children are resolved.
+            if any(r["disposition"] == "PENDING" and not r["is_split_parent"] for r in self.repository.units(run_id)):
                 raise ExtractionError("MODEL_BACKEND_REQUIRED")
         else:
             self.preflight_uri = self.artifacts.json(self.backend.preflight())
@@ -342,7 +355,7 @@ class BaselineRuntime:
             # at the variant's expected calls per unit (EXT-FULL spends more than EXTRACT + CHECK on hard units).
             limits = self.profile.config.limits
             per_unit = limits.admission_calls_per_unit or ADMISSION_CALLS_PER_UNIT[run["variant"]]
-            if sum(r["disposition"] == "PENDING" for r in rows) * per_unit - (len(self.lineage_responses[1].index) if self.lineage_responses[1] else 0) > limits.max_model_calls_per_run:
+            if sum(r["disposition"] == "PENDING" and not r["is_split_parent"] for r in rows) * per_unit - (len(self.lineage_responses[1].index) if self.lineage_responses[1] else 0) > limits.max_model_calls_per_run:
                 raise ExtractionError("BUDGET_ADMISSION_DENIED")
             for row in rows:
                 if row["disposition"] in {"PASSED", "EMPTY_VALID"}:
@@ -357,13 +370,21 @@ class BaselineRuntime:
                 except ExtractionError as exc:
                     if exc.code == "WORKER_LEASE_STALE":
                         raise
-                    failed = exc.code in {"MODEL_REQUEST_INVALID", "MODEL_AUTH_FAILED", "MODEL_CREDITS_EXHAUSTED", "MODEL_ACCESS_DENIED", "MODEL_RATE_LIMIT", "MODEL_5XX", "MODEL_PROVIDER_ERROR"}
-                    self.execution.problem(lease, exc.code, unit_id=unit.unit_id, failed=failed)
-                    if exc.code in {"BUDGET_EXHAUSTED", "DEADLINE_EXCEEDED", "MODEL_OUTCOME_UNKNOWN", "INPUT_POLICY_CHANGED", "EXTRACTION_PROFILE_CHANGED", "PROVIDER_USAGE_EXCEEDS_RESERVATION"} or exc.code.startswith("MODEL_"):
+                    if exc.code == SPLIT_CHILDREN_IN_REVIEW:
+                        # The children carry the review tasks; the parent stays PENDING and settles, without a
+                        # model call, once they are resolved.
+                        if exc.details.get("stop_run"):
+                            break
+                        continue
+                    if self._unit_problem(lease, unit.unit_id, exc):
                         break
             current_rows = self.repository.units(run_id)
             if all(r["disposition"] in {"PASSED", "EMPTY_VALID"} for r in current_rows):
                 self._commit(lease, verified)
+            elif self.state.one("SELECT 1 FROM extraction_review_tasks WHERE run_id=? AND status='OPEN'", (run_id,)):
+                # Units still wait for a reviewer although this pass raised no new problem (e.g. a split parent
+                # waiting for its children): the run waits for review, it is not left RUNNING.
+                self.execution.await_review(lease)
             return self.report(run_id)
         except ExtractionError as exc:
             if exc.code == "WORKER_LEASE_STALE":

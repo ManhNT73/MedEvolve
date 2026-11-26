@@ -29,8 +29,10 @@ class AdaptiveDouble(ProviderDouble):
                     action, args = "GET_CONTEXT", {"unit_id": "different_document", "context_kind": "PREVIOUS_PARAGRAPH", "block_ids": ["outside"]}
                 elif self.mode == "early_finish":
                     action, args = "FINISH_UNIT", {"unit_id": unit, "report_id": "invented", "disposition": "PASSED"}
-                elif self.mode == "split" and error == "CONTEXT_LIMIT_EXCEEDED":
+                elif self.mode in {"split", "split_child_review", "split_child_rule_stop"} and error == "CONTEXT_LIMIT_EXCEEDED":
                     action, args = "SPLIT_UNIT", {"unit_id": unit}
+                elif self.mode == "split_child_review" and error:
+                    action, args = "REQUEST_REVIEW", {"reason_code": error, "unresolved_ids": [unit], "artifact_refs": []}
                 elif observation["ready"]:
                     action, args = "FINISH_UNIT", {"unit_id": unit, "report_id": observation["ready_report_id"], "disposition": "PASSED"}
                 elif error:
@@ -47,8 +49,8 @@ class AdaptiveDouble(ProviderDouble):
         repair = "Repair ONLY" in getattr(self, "current_prompt", "")
         if mention_pass:
             value["claims"] = []
-        elif self.mode in {"omit_population", "outside", "early_finish"} and not repair:
-            for claim in value["claims"]:
+        elif (self.mode in {"omit_population", "outside", "early_finish", "split_child_review"} and not repair) or self.mode == "split_child_rule_stop":
+            for claim in value["claims"]:  # split_child_rule_stop: the repair fails the same way (REPEATED_FAILURE)
                 claim["qualifiers"] = []
         return value
 
@@ -165,6 +167,46 @@ def test_split_inventory_covers_primary_without_duplicate_ownership(lab, monkeyp
     assert replay(repository, run["run_id"], profile)["gates_replayed"] == sum(not r["is_split_parent"] for r in rows)
     if crash_before_parent_commit:
         assert split_calls() == calls
+
+
+@pytest.mark.parametrize("mode", ["split_child_review", "split_child_rule_stop"])
+def test_split_child_in_review_keeps_the_task_on_the_child(lab, monkeypatch, mode):
+    """v7 (decision-log 2026-11-26): a child that ends in review gets the task itself; the parent waits
+    (PENDING, no further controller call) and settles without a model call once the child is corrected.
+    Before, the child's error reached the parent's SPLIT action and the parent's controller requested review
+    on its own pre-split draft: a task on a split parent that no reviewer could resolve."""
+    from medevolve.extraction.review import ReviewDecision, decide, task_view
+
+    _, repository, profile, base = prose_input(lab, monkeypatch)
+    limits = profile.config.limits.model_copy(update={"target_source_context_tokens": 160, "max_source_context_tokens": 160})
+    profile = replace(profile, config=profile.config.model_copy(update={"limits": limits}))
+    run = repository.enqueue_version(base["document_version_id"], profile, variant="EXT-FULL")
+    # split_child_review: the child's controller requests review; split_child_rule_stop: the child's repair
+    # fails as its first draft did and the runtime sends it to review by rule (an exception, as on the zh run).
+    provider = AdaptiveDouble(profile, mode=mode)
+    result = AdaptiveRuntime(repository, profile, provider.backend).run(run["run_id"])
+    assert result["status"] == "REVIEW_REQUIRED", result
+
+    rows = {r["unit_id"]: r for r in repository.units(run["run_id"])}
+    parents = [r for r in rows.values() if r["is_split_parent"]]
+    assert parents and all(r["disposition"] == "PENDING" for r in parents)
+    tasks = repository.state.rows("SELECT task_id FROM extraction_review_tasks WHERE run_id=? AND status='OPEN'", (run["run_id"],))
+    assert tasks
+    views = [task_view(repository, t["task_id"], profile) for t in tasks]
+    assert all(not rows[v["unit_id"]]["is_split_parent"] and rows[v["unit_id"]]["parent_unit_id"] for v in views)
+    # The parent's controller decided the split and nothing after it.
+    parent_controls = repository.state.rows("SELECT attempt_id FROM extraction_attempts WHERE run_id=? AND kind='CONTROL' AND unit_id IN (%s)" % ",".join("?" * len(parents)), (run["run_id"], *[p["unit_id"] for p in parents]))
+    assert len(parent_controls) == len(parents)
+
+    calls = len(provider.posts)
+    for view in views:
+        decision = ReviewDecision(expected_revision=int(view["revision"]), reviewed_artifact_hash=view["reviewed_artifact_hash"],
+                                  actor="fixture-reviewer", decision="CORRECT_EXTRACTION", draft=view["draft"], reason="draft accepted")
+        status = decide(repository, view["task_id"], decision, profile)["run_status"]
+    assert status == "COMPLETED"
+    assert len(provider.posts) == calls  # settling the parent and committing called no model
+    assert all(r["disposition"] in {"PASSED", "EMPTY_VALID"} for r in repository.units(run["run_id"]))
+    verify_result(repository, run["run_id"], profile)
 
 
 def test_simple_table_has_exact_cell_locators_and_no_joined_cell_quote(lab):

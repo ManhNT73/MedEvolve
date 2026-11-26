@@ -1,0 +1,78 @@
+# THROWAWAY run config (2026-11-26 e2e bio run, 1 vi + 1 zh doc). Not for commit.
+# Alignment policy for the local 9router endpoint (OpenAI-compatible), model IR-benchmark.
+# LLM adjudication (B4): the agent writes English SEARCH queries for vi/zh mentions against the same
+# MeSH index (retrieval only). The key is read from the env var named in agent.api_key_env (.env:
+# NINEROUTER_KEY); scripts cap the total number of requests separately (--max-requests).
+# Module 3 — Alignment policy (two-stage: candidate retrieval + semantic adjudication, spec §6, §16.3).
+# Starting values for the MVP; NOT calibrated (§16.3: top_k 20 is a starting point; thresholds are
+# calibrated on a dev set and frozen before test). Bump policy_version whenever anything here changes:
+# it is part of every alignment key, so stored results are not silently replayed under a new policy.
+alignment:
+  policy_name: hybrid-retrieval-ontology-rules
+  policy_version: alignment-v1-bio-e2e2   # 2026-11-26 rerun: per-batch cap 20 -> 250
+  supported_languages: [vi, zh]
+
+  retrieval:
+    # exact_alias is mandatory (MeSH Terms/entry terms, SCR terms, accepted local aliases and
+    # local concept labels). `embedding` only runs when retrieval.embedding.enabled is true.
+    methods: [exact_alias, lexical, embedding]
+    top_k_candidates: 20
+    max_candidates_for_adjudication: 10
+    rrf_k: 60
+    candidate_record_types: [DESCRIPTOR, SCR]
+    local_concept_statuses: [PROVISIONAL, ACCEPTED]
+    lexical:
+      ngram_sizes: [2, 3]
+      min_similarity: 0.35      # uncalibrated
+      accent_folding: true      # folded VI matches are candidates only, never exact evidence
+    embedding:
+      # §6.2 step 4 (e.g. BGE-M3 served behind an OpenAI-compatible /embeddings endpoint).
+      # Off until decision D8 picks a model and it is evaluated against the dev set.
+      enabled: false
+      model: null
+      base_url: null
+      api_key_env: null
+      min_cosine: 0.5           # uncalibrated
+      batch_size: 64
+      request_timeout_seconds: 60
+
+  # Coarse type guard: Module 2 entity type -> MeSH tree prefixes it may denote. Only a *known*
+  # mismatch blocks EXACT/SYNONYM; records without tree numbers are "unknown" and not blocked.
+  entity_type_tree_prefixes:
+    DISEASE_OR_SYNDROME: [C, F03]
+    SYMPTOM_OR_SIGN: [C, F01, F03, G]
+    SIGN_OR_SYMPTOM: [C, F01, F03, G]
+    DRUG_OR_CHEMICAL: [D]
+    INTERVENTION: [E, N]
+    TEST_OR_MEASUREMENT: [E, G]
+    ANATOMICAL_STRUCTURE: [A]
+    PATHOGEN: [B]
+    POPULATION: [M, N]
+
+  adjudication:
+    # rule = deterministic ontology-aware baseline (B3, no model call).
+    # llm_agent = semantic adjudication by an LLM with a bounded SEARCH/DECIDE loop (B4); needs
+    # OPENROUTER_API_KEY and a model (decision D8).
+    kind: llm_agent
+    # Candidates without exact ontology evidence: the rules cannot separate equivalence from
+    # relatedness, so they abstain (loader refuses EXACT/SYNONYM here).
+    unverified_candidates_mapping: AMBIGUOUS
+    review_model_only_equivalence: true
+    review_nil_without_cross_lingual_retrieval: true
+    on_failure: DEGRADE            # FAIL = retry later; DEGRADE = rule verdict + review
+    agent:
+      model: bio
+      provider: null
+      base_url_env: BIO_ROUTER_BASE_URL
+      reasoning_effort: low
+      api_key_env: API_KEY_1
+      temperature: 0
+      max_output_tokens: 8192        # reasoning model (thinking cannot be disabled): room for thinking + JSON
+      prompt_version: alignment-agent-v1
+      request_timeout_seconds: 180
+      max_steps: 3
+      max_queries_per_search: 3
+      max_query_chars: 80
+      max_context_chars: 600
+      max_scope_note_chars: 300
+      max_model_calls_per_batch: 250   # user-approved worst case 3 calls x ~83 mentions

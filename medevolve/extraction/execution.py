@@ -50,6 +50,14 @@ class ExecutionStore:
         with self.state.transaction():
             self.state.db.execute("UPDATE extraction_runs SET lease_owner=NULL,lease_until=NULL WHERE run_id=? AND lease_owner=? AND fencing_token=?", (lease.run_id, lease.owner, lease.token))
 
+    def await_review(self, lease):
+        """The run waits for open review tasks raised earlier (no new problem in this pass)."""
+        with self.state.transaction():
+            if self.repository.run(lease.run_id)["status"] != "RUNNING":
+                return  # this pass already set REVIEW_REQUIRED / FAILED
+            self.assert_current(lease)
+            self.state.db.execute("UPDATE extraction_runs SET status='REVIEW_REQUIRED',checkpoint=json_set(checkpoint,'$.phase','REVIEW_REQUIRED') WHERE run_id=?", (lease.run_id,))
+
     def problem(self, lease, code, *, unit_id=None, failed=False):
         checkpoint = {}
         if unit_id:

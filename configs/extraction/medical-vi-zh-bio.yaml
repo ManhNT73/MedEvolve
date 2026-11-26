@@ -1,0 +1,36 @@
+# THROWAWAY run config (2026-11-26 e2e bio run, 1 vi + 1 zh doc). Not for commit.
+schema_version: '1.0'
+profile_id: medical-vi-zh-bio
+# Module 2 through the local 9router (OpenAI-compatible). The router decides which upstream model
+# serves the IR-benchmark combo; the upstream name is stored with every response. Same registries
+# and prompts as medical-vi-zh-v1. Key: env var NINEROUTER_KEY (in .env, never printed).
+backend:
+  model_id: bio
+  provider: 9router
+  revision: bio@2026-11-26
+  temperature: 0
+  max_output_tokens: 16384   # 8192 ran out on reasoning for one dense unit
+  tool_choice: auto
+  # Nominal accounting ceilings for the run budget (9router does not report a price); the binding
+  # limit for this profile is the call count below.
+  input_price_per_million: 0.07
+  output_price_per_million: 0.281
+  request_timeout_seconds: 300   # fallback upstreams took > 120 s
+  max_transport_attempts: 2
+  reasoning_effort: low
+  endpoint:
+    base_url_env: BIO_ROUTER_BASE_URL
+    api_key_env: API_KEY_1
+    context_length: 128000
+limits:
+  # User budget for the whole-pipeline trial: <= 120 requests in all (63 used before this run, <= 10 kept
+  # for Module 3). Responses reused from the reprocess lineage do not count (reuse.py).
+  max_model_calls_per_run: 40   # 2026-11-26 rerun (zh reprocess), user-approved worst case
+  max_total_model_tokens_per_run: 2000000
+  run_deadline_seconds: 14400
+  max_cost_usd_per_run: 1
+  pilot_cost_cap_usd: 1
+  pilot_id: module2-bio-e2e-20261126
+  # EXT-FULL: initial EXTRACT + CHECK (2) + two repair rounds of CONTROL + REPAIR + CHECK (3 each); then review.
+  max_model_calls_per_unit: 8
+unit_packing: SECTION

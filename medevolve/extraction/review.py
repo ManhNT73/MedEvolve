@@ -173,7 +173,8 @@ def _commit_if_resolved(repository, run_id, profile):
     run = repository.run(run_id)
     if run["status"] != "PLANNED" or profile is None or profile_hash(profile, run["variant"]) != run["profile_hash"]:
         return run["status"]
-    if any(u["disposition"] == "PENDING" for u in repository.units(run_id)):
+    # Resolved = every leaf unit PASSED/EMPTY_VALID; split parents then settle without a model call.
+    if any(u["disposition"] not in {"PASSED", "EMPTY_VALID"} for u in repository.units(run_id) if not u["is_split_parent"]):
         return run["status"]
     if run["variant"] == "EXT-B1-DIRECT":
         runtime = BaselineRuntime(repository, profile, None)
