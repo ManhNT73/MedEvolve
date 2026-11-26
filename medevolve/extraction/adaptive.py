@@ -6,9 +6,73 @@ from medevolve.ingestion.models import canonical, digest
 from .assertion import check_assertions
 from .context import assemble, check_table_rows, context_options, expand_context, prepare_table
 from .errors import ExtractionError
-from .gates import UnitRecords, canonicalize, check_semantics
+from .gates import UnitRecords, canonicalize, check_semantics, checked_empty_reason, error_record_ids, merge_checks, verdict_coverage
 from .models import ControllerDraft, ExtractionDecision, ExtractionDraft, ExtractionUnit, SupportCheck
 from .runtime import BaselineRuntime
+
+# Actions after which the runtime itself resolves and checks the new draft (no controller step for it).
+PRODUCING_ACTIONS = {"EXTRACT_RECORDS", "REPAIR_RECORDS"}
+
+
+def failure_key(code, details):
+    """Run-neutral fingerprint of a gate failure: the code and, per failing record, its draft-local ID (gate
+    errors) or its record ID and verdict (support check). Equal before and after a repair = no effect."""
+    details = details or {}
+    if details.get("errors"):
+        items = sorted([e.get("record_kind"), str(e.get("record_id")), e.get("code")] for e in details["errors"])
+    elif details.get("verdicts"):
+        items = sorted([v.get("record_id"), v.get("verdict"), v.get("reason_code")] for v in details["verdicts"])
+    else:
+        items = []
+    return digest([code, items])
+
+
+SENTENCE_END = re.compile(r"[。！？!?][”’」』）)\]】]*\s*|\.[”’)\]]*\s+")
+OPENERS, CLOSERS = "（([【「『“", "）)]】」』”"
+
+
+def size(verified, pieces):
+    """UTF-8 bytes of the pieces as a unit text (joined by a blank line)."""
+    return sum(len(verified.parsed.text[left:right].encode("utf-8")) for left, right, *_ in pieces) + 2 * max(len(pieces) - 1, 0)
+
+
+def sentence_pieces(verified, piece):
+    """A paragraph cut at sentence ends, never inside brackets or quotes (“（另见…。）” stays whole)."""
+    start, end, role, block = piece
+    text = verified.parsed.text[start:end]
+    depth, depths = 0, []
+    for char in text:
+        depth = depth + 1 if char in OPENERS else max(depth - 1, 0) if char in CLOSERS else depth
+        depths.append(depth)
+    cuts = [0] + [m.end() for m in SENTENCE_END.finditer(text) if depths[m.end() - 1] == 0]
+    if cuts[-1] != len(text):
+        cuts.append(len(text))
+    return [(start + left, start + right, role, block) for left, right in zip(cuts, cuts[1:]) if right > left]
+
+
+def split_groups(verified, parent, cap):
+    """SPLIT_UNIT (v5): the fewest children that fit `cap`, of balanced size, cut at paragraph (block)
+    boundaries; a paragraph is cut at sentence ends only when it alone exceeds a child's share or is the
+    unit's only paragraph. Before v5 every sentence became a child (a 249-character unit: 10 children,
+    ~20 calls for what had been 2)."""
+    paragraphs = [(s.document_start, s.document_end, "PRIMARY", s.block_id) for s in parent.segments if s.role == "PRIMARY"]
+    total = size(verified, paragraphs)
+    target = -(-total // max(2, -(-total // cap)))
+    pieces = []
+    for paragraph in paragraphs:
+        pieces.extend([paragraph] if len(paragraphs) > 1 and size(verified, [paragraph]) <= target else sentence_pieces(verified, paragraph))
+    if len(pieces) < 2 or any(size(verified, [p]) > cap for p in pieces):
+        raise ExtractionError("ATOMIC_UNIT_TOO_LARGE")
+    groups = [[pieces[0]]]
+    for piece in pieces[1:]:
+        current, grown = size(verified, groups[-1]), size(verified, [*groups[-1], piece])
+        if grown > cap or abs(grown - target) > abs(current - target):
+            groups.append([piece])
+        else:
+            groups[-1].append(piece)
+    if len(groups) < 2:
+        raise ExtractionError("ATOMIC_UNIT_TOO_LARGE")
+    return groups
 
 
 class AdaptiveRuntime(BaselineRuntime):
@@ -32,11 +96,21 @@ class AdaptiveRuntime(BaselineRuntime):
         return value
 
     def _error(self, state, code, details=None):
+        details = details or {}
         state["ready"] = False
         state["error_code"] = code
-        report = {"code": code, "draft_id": state.get("draft_id"), "record_ids": self._record_ids(state),"details":details or {},"semantic_feedback_uri":state.get("semantic_feedback_uri")}
+        # Draft-local IDs of the failing records (empty: the whole draft) and a run-neutral fingerprint of
+        # the failure: the same fingerprint after a repair means the repair did not help.
+        state["error_record_ids"] = error_record_ids(details) or self._local_ids(state, [v.get("record_id") for v in details.get("verdicts") or []])
+        state["failure_key"] = failure_key(code, details)
+        report = {"code": code, "draft_id": state.get("draft_id"), "record_ids": self._record_ids(state), "error_record_ids": state["error_record_ids"], "details": details, "semantic_feedback_uri": state.get("semantic_feedback_uri")}
         state["error_report_uri"] = self.artifacts.json(report)
         state["error_report_id"] = "gate_" + digest(report)[:32]
+
+    def _local_ids(self, state, ids):
+        """Draft-local IDs for record IDs that may be canonical (verdicts, gate reports); unknown IDs kept."""
+        mapping = state.get("record_id_map") or {}
+        return list(dict.fromkeys(local for i in ids for local in mapping.get(i, [i])))
 
     def _record_ids(self, state):
         if not state.get("draft_uri"):
@@ -54,7 +128,7 @@ class AdaptiveRuntime(BaselineRuntime):
         if len(unit.text.encode("utf-8")) > self.profile.config.limits.max_source_context_tokens:
             raise ExtractionError("CONTEXT_LIMIT_EXCEEDED")
         prompts = self.profile.prompts
-        payload = {**self._view(verified, unit, state), "task_mode": mode, "registries": self.profile.snapshot["registries"], "examples": json.loads(prompts["examples.v1.json"])}
+        payload = {**self._view(verified, unit, state), "task_mode": mode, "registries": self.profile.snapshot["registries"], "examples": json.loads(prompts["examples.v2.json"])}
         prompt = prompts["direct.v1.txt"]
         if mode == "TEXT_STAGED":
             messages = [{"role": "system", "content": prompts["mentions.v1.txt"]}, {"role": "user", "content": canonical(payload).decode()}]
@@ -77,21 +151,40 @@ class AdaptiveRuntime(BaselineRuntime):
         if not state.get("draft_uri"):
             raise ExtractionError("DRAFT_REQUIRED")
         draft = ExtractionDraft.model_validate(self.artifacts.load(state["draft_uri"]))
-        records = canonicalize(draft, verified, unit, lease.run_id, self.profile)
+        notes, id_map = [], {}
+        state["record_id_map"] = None
+        records = canonicalize(draft, verified, unit, lease.run_id, self.profile, notes=notes, id_map=id_map)
+        # Canonical record ID -> draft-local IDs: the checker's verdicts name canonical IDs, repairs name
+        # draft-local ones (v5; before, an UNSUPPORTED claim left error_record_ids empty).
+        state["record_id_map"] = id_map
         check_assertions(records, verified, self.profile.rules)
         check_table_rows(verified, unit, records)
-        state.update(records_uri=self.artifacts.json(records.model_dump()), error_code=None, ready=False)
+        state.update(records_uri=self.artifacts.json(records.model_dump()), error_code=None, ready=False, field_path_rewrites=notes)
         return records
 
     def _check(self, lease, verified, unit, state):
         records = self._resolve(lease, verified, unit, state)
         draft = ExtractionDraft.model_validate(self.artifacts.load(state["draft_uri"]))
-        payload = {**self._view(verified, unit, state), "registries": self.profile.snapshot["registries"], "record_ids": records.record_ids(), "records": records.model_dump(), "empty_reason": draft.empty_reason, "producer_attempt_id": state["draft_id"]}
-        messages = [{"role": "system", "content": self.profile.prompts["local_support_check.v1.txt"]}, {"role": "user", "content": canonical(payload).decode()}]
+        payload = {**self._view(verified, unit, state), "registries": self.profile.snapshot["registries"], "record_ids": records.record_ids(), "records": records.model_dump(), "empty_reason": checked_empty_reason(draft, records), "producer_attempt_id": state["draft_id"]}
+        messages = [{"role": "system", "content": self.profile.prompts["local_support_check.v3.txt"]}, {"role": "user", "content": canonical(payload).decode()}]
         result, call = self._call(lease, unit, "CHECK", self.backend.body(messages, SupportCheck.model_json_schema(), "support_check"), SupportCheck)
+        parts = [call]
+        coverage = verdict_coverage(result, records.record_ids())
+        if result.unit_id == unit.unit_id and coverage["missing"] and not coverage["unexpected"] and not coverage["duplicated"]:
+            # The checker left records out (model bio, 2026-11-26: mention/link records skipped). That is a
+            # checker omission, not a draft error: one more call judges only the missing IDs (all records stay
+            # visible as context), and the two verdict lists are merged. Still incomplete = review, as before.
+            completion_payload = {**payload, "record_ids": coverage["missing"], "already_checked_record_ids": [v.record_id for v in result.verdicts]}
+            completion_messages = [messages[0], {"role": "user", "content": canonical(completion_payload).decode()}]
+            completion, completion_call = self._call(lease, unit, "CHECK", self.backend.body(completion_messages, SupportCheck.model_json_schema(), "support_check"), SupportCheck)
+            with self.state.transaction():
+                self.execution.assert_current(lease)
+                self.state.db.execute("UPDATE extraction_attempts SET parent_attempt_id=? WHERE attempt_id=?", (call, completion_call))
+            result, call = merge_checks(result, completion), completion_call
+            parts.append(completion_call)
         state["semantic_feedback_uri"] = self.artifacts.json({"producer_attempt_id":state["draft_id"],"check":result.model_dump(),"records":records.model_dump()})
         check_semantics(result, records, verified, unit)
-        state.update(check_id=call, check_uri=self.artifacts.json(result.model_dump()), ready=True, error_code=None, ready_report_id="gate_" + digest([call, state["records_uri"]])[:32])
+        state.update(check_id=call, check_parts=parts if len(parts) > 1 else None, check_uri=self.artifacts.json(result.model_dump()), ready=True, error_code=None, failure_key=None, error_record_ids=[], ready_report_id="gate_" + digest([call, state["records_uri"]])[:32])
         return records, result
 
     def _repair(self, lease, verified, unit, state, target_ids):
@@ -107,7 +200,7 @@ class AdaptiveRuntime(BaselineRuntime):
         payload["gate_report"] = self.artifacts.load(state["error_report_uri"]) if state.get("error_report_uri") else None
         feedback = self.artifacts.load(state["semantic_feedback_uri"]) if state.get("semantic_feedback_uri") else None
         payload["semantic_feedback"] = feedback if feedback and feedback["producer_attempt_id"] == previous else None
-        messages = [{"role": "system", "content": self.profile.prompts["direct.v1.txt"] + "\n" + self.profile.prompts["targeted_repair.v1.txt"]}, {"role": "user", "content": canonical(payload).decode()}]
+        messages = [{"role": "system", "content": self.profile.prompts["direct.v1.txt"] + "\n" + self.profile.prompts["targeted_repair.v2.txt"]}, {"role": "user", "content": canonical(payload).decode()}]
         draft, call = self._call(lease, unit, "REPAIR", self.backend.body(messages, ExtractionDraft.model_json_schema(), "extraction_draft"), ExtractionDraft)
         with self.state.transaction():
             self.execution.assert_current(lease)
@@ -151,7 +244,7 @@ class AdaptiveRuntime(BaselineRuntime):
             state["fixed_pending"] = True
             self._save(lease, original, state)
             try:
-                self._repair(lease, verified, self._effective(original, state), state, self._record_ids(state))
+                self._repair(lease, verified, self._effective(original, state), state, self._repair_targets(state))
                 self._check(lease, verified, self._effective(original, state), state)
             except ExtractionError as exc:
                 self._error(state, exc.code, exc.details)
@@ -162,8 +255,22 @@ class AdaptiveRuntime(BaselineRuntime):
             self._save(lease, original, state)
         self._finish(lease, self._effective(original, state), state)
 
+    def _repair_targets(self, state):
+        """The failing records when the gate names them (with the mentions they reference, which a fix may
+        have to change, e.g. an entity type behind RELATION_TYPE_INVALID), else every record of the draft."""
+        records = self._record_ids(state)
+        named = [i for i in state.get("error_record_ids") or [] if i in records]
+        if not named:
+            return records
+        draft = ExtractionDraft.model_validate(self.artifacts.load(state["draft_uri"]))
+        refs = {c.claim_id: [c.subject_mention_id, c.object_mention_id] for c in draft.claims}
+        refs.update({d.description_id: [d.subject_mention_id] for d in draft.descriptions})
+        refs.update({l.link_id: [l.from_mention_id, l.to_mention_id] for l in draft.mention_links})
+        wanted = set(named) | {m for i in named for m in refs.get(i, [])}
+        return [i for i in records if i in wanted]
+
     def _observation(self, lease, verified, unit, state):
-        return {"unit": self._view(verified, unit, state), "profile_id": self.profile.config.profile_id, "draft_id": state.get("draft_id"), "error_code": state.get("error_code"), "error_report_id": state.get("error_report_id"), "ready": state.get("ready", False), "ready_report_id": state.get("ready_report_id"), "record_ids": self._record_ids(state) or [unit.unit_id], "context_options": self._context_options(verified, unit), "repairs_remaining": self.profile.config.limits.max_repairs_per_unit - state["repairs"], "context_reads_remaining": self.profile.config.limits.max_context_reads_per_unit - state["context_reads"], "budget": self.budget.snapshot(lease.run_id)}
+        return {"unit": self._view(verified, unit, state), "profile_id": self.profile.config.profile_id, "draft_id": state.get("draft_id"), "error_code": state.get("error_code"), "error_report_id": state.get("error_report_id"), "ready": state.get("ready", False), "ready_report_id": state.get("ready_report_id"), "record_ids": self._record_ids(state) or [unit.unit_id], "error_record_ids": [i for i in state.get("error_record_ids") or [] if i in self._record_ids(state)], "context_options": self._context_options(verified, unit), "repairs_remaining": self.profile.config.limits.max_repairs_per_unit - state["repairs"], "context_reads_remaining": self.profile.config.limits.max_context_reads_per_unit - state["context_reads"], "budget": self.budget.snapshot(lease.run_id)}
 
     def _choose(self, lease, verified, original, state):
         unit = self._effective(original, state)
@@ -179,12 +286,14 @@ class AdaptiveRuntime(BaselineRuntime):
                 observation["gate_report"] = self.artifacts.load(state["error_report_uri"])
             observation_id = "obs_" + digest(observation)[:32]
             observation["observation_id"] = observation_id
-            messages = [{"role": "system", "content": self.profile.prompts["controller.v1.txt"]}]
-            previous = self.state.rows("SELECT decision,observation FROM extraction_actions WHERE run_id=? AND status='COMPLETED' ORDER BY created_at,action_id", (lease.run_id,))
+            messages = [{"role": "system", "content": self.profile.prompts["controller.v2.txt"]}]
+            # This unit's own history only: the action belongs to the unit of the CONTROL call that decided it.
+            # (Before v5 actions without a unit_id argument, e.g. REPAIR_RECORDS, leaked into other units'
+            # prompts, and their artifact refs were then cited out of scope.)
+            previous = self.state.rows("SELECT a.decision,a.observation FROM extraction_actions a JOIN extraction_attempts c ON c.attempt_id=a.decision_id WHERE a.run_id=? AND a.status='COMPLETED' AND c.unit_id=? ORDER BY a.created_at,a.action_id", (lease.run_id, original.unit_id))
             for row in previous:
                 decision = json.loads(row["decision"])
-                if decision.get("arguments", {}).get("unit_id", unit.unit_id) == unit.unit_id:
-                    messages.append({"role": "user", "content": canonical({"previous_action": decision["action"], "tool_observation": json.loads(row["observation"])}).decode()})
+                messages.append({"role": "user", "content": canonical({"previous_action": decision["action"], "tool_observation": json.loads(row["observation"])}).decode()})
             messages.append({"role": "user", "content": canonical(observation).decode()})
             state["pending_control_uri"] = self.artifacts.json(self.backend.tool_body(messages, ControllerDraft.model_json_schema()))
             state["observation_id"] = observation_id
@@ -203,7 +312,7 @@ class AdaptiveRuntime(BaselineRuntime):
                 raise ExtractionError("CONTEXT_READ_LIMIT_EXCEEDED")
             state["context_reads"] += 1
         if decision.action == "REPAIR_RECORDS":
-            if args.draft_id != state.get("draft_id") or args.error_report_id != state.get("error_report_id") or not set(args.target_record_ids).issubset(self._record_ids(state) or [unit.unit_id]):
+            if args.draft_id != state.get("draft_id") or args.error_report_id != state.get("error_report_id") or not set(self._local_ids(state, args.target_record_ids)).issubset(self._record_ids(state) or [unit.unit_id]):
                 raise ExtractionError("ACTION_SCOPE_DENIED")
             if state["repairs"] >= self.profile.config.limits.max_repairs_per_unit:
                 raise ExtractionError("REPAIR_LIMIT_EXCEEDED")
@@ -223,6 +332,7 @@ class AdaptiveRuntime(BaselineRuntime):
         before = digest({key: state.get(key) for key in ("draft_uri", "effective_uri", "error_code", "ready", "records_uri")})
         action_id = "action_" + digest([lease.run_id, decision.decision_id])[:32]
         code = "OK"
+        previous_failure = state.get("failure_key")
         try:
             if action == "INSPECT_UNIT":
                 pass  # Its source view is part of the persisted observation.
@@ -233,12 +343,17 @@ class AdaptiveRuntime(BaselineRuntime):
                 state.update(effective_uri=self.artifacts.json(expanded.model_dump()), records_uri=None, ready=False)
             elif action == "EXTRACT_RECORDS":
                 self._extract(lease, verified, unit, state, args.mode)
+                # A new draft is always resolved and checked next: done here, not as a separate
+                # controller step (one model call less each, twice per repair round).
+                self._check(lease, verified, unit, state)
             elif action in {"RESOLVE_SPANS", "CHECK_RECORDS"}:
                 if args.draft_id != state.get("draft_id"):
                     raise ExtractionError("ACTION_SCOPE_DENIED")
                 self._resolve(lease, verified, unit, state) if action == "RESOLVE_SPANS" else self._check(lease, verified, unit, state)
             elif action == "REPAIR_RECORDS":
-                self._repair(lease, verified, unit, state, args.target_record_ids)
+                # A canonical ID from the gate report (c_…, m_…) is read as the draft record it came from.
+                self._repair(lease, verified, unit, state, self._local_ids(state, args.target_record_ids))
+                self._check(lease, verified, unit, state)
             elif action == "SPLIT_UNIT":
                 self._split(lease, verified, original, state)
             elif action == "REQUEST_REVIEW":
@@ -263,6 +378,8 @@ class AdaptiveRuntime(BaselineRuntime):
         except ExtractionError as exc:
             self._error(state, exc.code, exc.details)
             code = exc.code
+        if action in PRODUCING_ACTIONS and previous_failure and not state.get("ready") and state.get("failure_key") == previous_failure:
+            state["repeated_failure"] = True  # the new draft fails exactly as the old one: stop, review
         after = digest({key: state.get(key) for key in ("draft_uri", "effective_uri", "error_code", "ready", "records_uri")})
         state["no_progress"] = state["no_progress"] + 1 if before == after else 0
         state.pop("pending_action", None)
@@ -291,7 +408,7 @@ class AdaptiveRuntime(BaselineRuntime):
                 if state["context_reads"] >= self.profile.config.limits.max_context_reads_per_unit:
                     raise ExtractionError("CONTEXT_READ_LIMIT_EXCEEDED")
                 expanded = expand_context(verified, effective, review_input["context_kind"], review_input["block_ids"])
-                state.update(effective_uri=self.artifacts.json(expanded.model_dump()), context_reads=state["context_reads"]+1, ready=False, initial_pending=True, review_fast_finish=True, review_requested=False, no_progress=0)
+                state.update(effective_uri=self.artifacts.json(expanded.model_dump()), context_reads=state["context_reads"]+1, ready=False, initial_pending=True, review_fast_finish=True, review_requested=False, no_progress=0, repeated_failure=False)
             with self.state.transaction():
                 self.execution.assert_current(lease)
                 self.state.db.execute("UPDATE extraction_units SET checkpoint=json_remove(json_set(checkpoint,'$.adaptive',json(?)),'$.review_input') WHERE unit_id=?", (canonical(state).decode(), original.unit_id))
@@ -334,51 +451,65 @@ class AdaptiveRuntime(BaselineRuntime):
                     raise
             state["initial_pending"] = False
             self._save(lease, original, state)
-        if state.get("ready") and (state["decisions"] == 0 or state.get("review_fast_finish")):
-            self._finish(lease, unit, state)
-            return
         if self.repository.run(lease.run_id)["variant"] == "EXT-B2-FIXED":
+            if state.get("ready"):
+                self._finish(lease, unit, state)
+                return
             self._fixed(lease, verified, original, state)
             return
-        if self.repository.run(lease.run_id)["variant"] == "EXT-B1-DIRECT":
+        if self.repository.run(lease.run_id)["variant"] == "EXT-B1-DIRECT" and not state.get("ready"):
             raise ExtractionError(state.get("error_code") or "SEMANTIC_SUPPORT_UNRESOLVED")
         while True:
+            if not state.get("pending_action"):
+                if state.get("ready"):
+                    # Passing every gate leaves one legal move, FINISH_UNIT with the ready report: the
+                    # runtime takes it rather than asking the controller (one model call per unit).
+                    self._finish(lease, self._effective(original, state), state)
+                    return
+                self._rule_stop(lease, original, state)
             if state["no_progress"] >= self.profile.config.limits.no_progress_step_limit:
                 raise ExtractionError("NO_PROGRESS")
             decision = self._choose(lease, verified, original, state)
             if self._execute(lease, verified, original, state, decision):
                 return
 
+    def _rule_stop(self, lease, unit, state):
+        """Send the unit to review without a controller call when no step can still pay off: the last repair
+        or extraction failed exactly as before, no repair is left, or the unit used its call allowance.
+        The code is the unresolved gate error, which is what the reviewer has to look at."""
+        limits = self.profile.config.limits
+        error = state.get("error_code") or "SEMANTIC_SUPPORT_UNRESOLVED"
+
+        def stop(rule, fallback, **details):
+            # A stored model outcome (refusal, ...) is not a provider failure: it must not stop the run.
+            raise ExtractionError(fallback if error.startswith("MODEL_") else error, details={"stop_rule": rule, **details})
+
+        if state.get("repeated_failure"):
+            stop("REPEATED_FAILURE", "REPAIR_INEFFECTIVE")
+        if limits.max_repairs_per_unit and state["repairs"] >= limits.max_repairs_per_unit:
+            stop("REPAIR_LIMIT", "REPAIR_LIMIT_EXCEEDED")
+        if limits.max_model_calls_per_unit is not None:
+            used = self.state.one("SELECT COUNT(*) AS n FROM extraction_attempts WHERE run_id=? AND unit_id=? AND kind!='REVIEW' AND accounting_status IS NOT 'REUSED'", (lease.run_id, unit.unit_id))["n"]
+            if used >= limits.max_model_calls_per_unit:
+                stop("UNIT_CALL_LIMIT", "UNIT_CALL_LIMIT_EXCEEDED", calls=used)
+
     def _split(self, lease, verified, parent, state):
         existing = self.state.rows("SELECT * FROM extraction_units WHERE run_id=? AND parent_unit_id=? ORDER BY unit_id", (lease.run_id, parent.unit_id))
         if not existing:
             if "TABLE" in parent.obligations:
                 raise ExtractionError("ATOMIC_UNIT_TOO_LARGE")
-            ranges = []
             cap = self.profile.config.limits.max_source_context_tokens
-            for segment in parent.segments:
-                if segment.role != "PRIMARY":
-                    continue
-                source = verified.parsed.text[segment.document_start:segment.document_end]
-                starts = [0] + [m.end() for m in re.finditer(r"[。！？!?]\s*|\.\s+", source)]
-                if starts[-1] != len(source):
-                    starts.append(len(source))
-                for left, right in zip(starts, starts[1:]):
-                    if right <= left:
-                        continue
-                    if len(source[left:right].encode("utf-8")) > cap:
-                        raise ExtractionError("ATOMIC_UNIT_TOO_LARGE")
-                    ranges.append((segment.document_start + left, segment.document_start + right, "PRIMARY", segment.block_id))
-            if len(ranges) < 2:
-                raise ExtractionError("ATOMIC_UNIT_TOO_LARGE")
+            groups = split_groups(verified, parent, cap)
             children = []
-            for index, source_range in enumerate(ranges):
-                source_ranges = [source_range]
-                if index and len(verified.parsed.text[ranges[index-1][0]:source_range[1]].encode("utf-8")) + 2 <= cap:
-                    previous = ranges[index-1]
-                    source_ranges.append((previous[0], previous[1], "CONTEXT", previous[3]))
+            for index, group in enumerate(groups):
+                source_ranges = list(group)
+                # The previous child's last piece as context, when it fits (as before v5, one piece).
+                if index:
+                    previous = groups[index-1][-1]
+                    if size(verified, [*group, previous]) + 2 <= cap:
+                        source_ranges.append((previous[0], previous[1], "CONTEXT", previous[3]))
                 child = assemble(verified, parent, source_ranges)
-                key = digest([parent.unit_key, source_range])
+                key = digest([parent.unit_key, group[0]] if len(group) == 1 else [parent.unit_key, [list(r) for r in group]])
                 child = child.model_copy(update={"unit_id": "unit_" + digest([lease.run_id, key])[:32], "unit_key": key, "parent_unit_id": parent.unit_id})
                 children.append(child)
             with self.state.transaction():

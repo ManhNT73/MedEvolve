@@ -10,12 +10,13 @@ from datetime import datetime
 from medevolve.ingestion.models import canonical, digest, uid
 from medevolve.ingestion.storage import atomic_json
 from .budget import BudgetLedger, request_reservation
+from .config import ADMISSION_CALLS_PER_UNIT
 from .reuse import LineageResponses
 from .assertion import check_assertions
 from .contracts import validate_completed
 from .errors import ExtractionError
 from .execution import ExecutionStore
-from .gates import UnitRecords, canonicalize, check_semantics, claim_semantics, reduce_records
+from .gates import UnitRecords, canonicalize, check_semantics, checked_empty_reason, claim_semantics, reduce_records
 from .intake import verify_input
 from .models import Coverage, ExtractionCompleted, ExtractionDraft, ExtractionResult, ExtractionUnit, GateReport, ModelMetadata, SupportCheck
 from .repository import profile_hash
@@ -173,24 +174,26 @@ class BaselineRuntime:
             raise ExtractionError("TABLE_CONTEXT_INCOMPLETE")
         prompts = self.profile.prompts
         view = self._source_view(verified, unit)
-        payload = {"task_mode": "TEXT_DIRECT", **view, "registries": self.profile.snapshot["registries"], "examples": json.loads(prompts["examples.v1.json"])}
+        payload = {"task_mode": "TEXT_DIRECT", **view, "registries": self.profile.snapshot["registries"], "examples": json.loads(prompts["examples.v2.json"])}
         messages = [{"role": "system", "content": prompts["direct.v1.txt"]}, {"role": "user", "content": canonical(payload).decode()}]
         draft, draft_id = self._call(lease, unit, "EXTRACT", self.backend.body(messages, ExtractionDraft.model_json_schema(), "extraction_draft"), ExtractionDraft)
         review_draft_uri = self.artifacts.json(draft.model_dump())
         with self.state.transaction():
             self.execution.assert_current(lease)
             self.state.db.execute("UPDATE extraction_units SET checkpoint=json_set(checkpoint,'$.review_draft_uri',?,'$.review_draft_id',?) WHERE unit_id=?", (review_draft_uri, draft_id, unit.unit_id))
-        records = canonicalize(draft, verified, unit, lease.run_id, self.profile)
+        notes = []
+        records = canonicalize(draft, verified, unit, lease.run_id, self.profile, notes=notes)
         check_assertions(records, verified, self.profile.rules)
-        check_payload = {**view, "registries": self.profile.snapshot["registries"], "record_ids": records.record_ids(), "records": records.model_dump(), "empty_reason": draft.empty_reason}
-        check_messages = [{"role": "system", "content": prompts["local_support_check.v1.txt"]}, {"role": "user", "content": canonical(check_payload).decode()}]
+        check_payload = {**view, "registries": self.profile.snapshot["registries"], "record_ids": records.record_ids(), "records": records.model_dump(), "empty_reason": checked_empty_reason(draft, records)}
+        check_messages = [{"role": "system", "content": prompts["local_support_check.v3.txt"]}, {"role": "user", "content": canonical(check_payload).decode()}]
         check, check_id = self._call(lease, unit, "CHECK", self.backend.body(check_messages, SupportCheck.model_json_schema(), "support_check"), SupportCheck)
         check_semantics(check, records, verified, unit)
-        self._stage_unit(lease, unit, records, draft_id, check_id, check)
+        self._stage_unit(lease, unit, records, draft_id, check_id, check, field_path_rewrites=notes)
 
-    def _stage_unit(self, lease, unit, records, draft_id, check_id, check, *, action=None, adaptive=None, observation=None):
+    def _stage_unit(self, lease, unit, records, draft_id, check_id, check, *, action=None, adaptive=None, observation=None, field_path_rewrites=None):
         records_uri = self.artifacts.json(records.model_dump())
-        report_uri = self.artifacts.json({"status": "PASS", "unit_id": unit.unit_id, "unit_uri": self.artifacts.json(unit.model_dump()), "draft_attempt_id": draft_id, "check_attempt_id": check_id, "semantic_verdict": check.model_dump()})
+        rewrites = field_path_rewrites if field_path_rewrites is not None else (adaptive or {}).get("field_path_rewrites")
+        report_uri = self.artifacts.json({"status": "PASS", "unit_id": unit.unit_id, "unit_uri": self.artifacts.json(unit.model_dump()), "draft_attempt_id": draft_id, "check_attempt_id": check_id, "semantic_verdict": check.model_dump(), **({"field_path_rewrites": rewrites} if rewrites else {}), **({"check_attempt_ids": parts} if (parts := (adaptive or {}).get("check_parts")) else {})})
         with self.state.transaction():
             self.execution.assert_current(lease)
             self.state.db.execute("INSERT INTO extraction_unit_outputs(unit_id,run_id,records_uri,gate_report_uri,draft_attempt_id,check_attempt_id) VALUES(?,?,?,?,?,?)", (unit.unit_id, lease.run_id, records_uri, report_uri, draft_id, check_id))
@@ -233,7 +236,7 @@ class BaselineRuntime:
         trace_uri = self.artifacts.json({"extraction_run_id": lease.run_id, "preflight_uri": self.preflight_uri, "source_state": source_state, "calls": calls, "actions": actions, "units": all_rows, "unit_outputs": outputs, "profile_snapshot": self.profile.snapshot, "budget": self.budget.snapshot(lease.run_id)})
         coverage = Coverage(required_units=len(rows), passed_units=sum(r["disposition"] == "PASSED" for r in rows), empty_valid_units=sum(r["disposition"] == "EMPTY_VALID" for r in rows), unresolved_units=0)
         backend, prompts = self.profile.config.backend, self.profile.prompts
-        result = ExtractionResult(extraction_run_id=lease.run_id, document_version_id=verified.event.document_version_id, source_id=verified.event.source_id, language=verified.event.language, input_manifest_hash=verified.manifest_hash, chunk_manifest_hash=verified.chunk_manifest_hash, extraction_profile_hash=run["profile_hash"], source_currentness="REMOVED" if source_state["removed_at"] else "CURRENT" if source_state["current_version_id"] == verified.event.document_version_id else "SUPERSEDED", **records.model_dump(), coverage=coverage, gate_report=GateReport(status="PASS"), uncertainty_notes=self._review_notes(outputs), model_metadata=ModelMetadata(provider=backend.provider, model_id=backend.model_id, model_revision=backend.revision, prompt_hash=digest({name: text for name,text in prompts.items() if name.endswith('.txt')}), examples_hash=digest(prompts["examples.v1.json"]), schema_hash=digest(ExtractionResult.model_json_schema()), registry_hash=self.profile.registry_hash, parameters={"temperature": backend.temperature, "max_output_tokens": backend.max_output_tokens}, tool_versions={"runtime": self.profile.snapshot["runtime_version"], "execution_variant":run["variant"], "grounding": "exact-source-map-v1"}, trace_uri=trace_uri))
+        result = ExtractionResult(extraction_run_id=lease.run_id, document_version_id=verified.event.document_version_id, source_id=verified.event.source_id, language=verified.event.language, input_manifest_hash=verified.manifest_hash, chunk_manifest_hash=verified.chunk_manifest_hash, extraction_profile_hash=run["profile_hash"], source_currentness="REMOVED" if source_state["removed_at"] else "CURRENT" if source_state["current_version_id"] == verified.event.document_version_id else "SUPERSEDED", **records.model_dump(), coverage=coverage, gate_report=GateReport(status="PASS"), uncertainty_notes=self._review_notes(outputs), model_metadata=ModelMetadata(provider=backend.provider, model_id=backend.model_id, model_revision=backend.revision, prompt_hash=digest({name: text for name,text in prompts.items() if name.endswith('.txt')}), examples_hash=digest(prompts["examples.v2.json"]), schema_hash=digest(ExtractionResult.model_json_schema()), registry_hash=self.profile.registry_hash, parameters={"temperature": backend.temperature, "max_output_tokens": backend.max_output_tokens}, tool_versions={"runtime": self.profile.snapshot["runtime_version"], "execution_variant":run["variant"], "grounding": "exact-source-map-v1"}, trace_uri=trace_uri))
         uri = self.artifacts.json(result.model_dump())
         event = self._completed_event(result, uri, self.repository.clock())
         validate_completed(event.model_dump(), self.artifacts, verified, self.profile, variant=run["variant"])
@@ -335,8 +338,11 @@ class BaselineRuntime:
             # (reuse.py); "store" (cycle pipeline): those of any run in the store. Otherwise a run is an
             # independent replicate and calls the model again.
             self.lineage_responses = (run_id, self._reuse_index(run_id, checkpoint.get("reuse_lineage")))
-            # Admission counts the units still to do (resolved units, e.g. corrected by a reviewer, need no call).
-            if sum(r["disposition"] == "PENDING" for r in rows) * 2 - (len(self.lineage_responses[1].index) if self.lineage_responses[1] else 0) > self.profile.config.limits.max_model_calls_per_run:
+            # Admission counts the units still to do (resolved units, e.g. corrected by a reviewer, need no call),
+            # at the variant's expected calls per unit (EXT-FULL spends more than EXTRACT + CHECK on hard units).
+            limits = self.profile.config.limits
+            per_unit = limits.admission_calls_per_unit or ADMISSION_CALLS_PER_UNIT[run["variant"]]
+            if sum(r["disposition"] == "PENDING" for r in rows) * per_unit - (len(self.lineage_responses[1].index) if self.lineage_responses[1] else 0) > limits.max_model_calls_per_run:
                 raise ExtractionError("BUDGET_ADMISSION_DENIED")
             for row in rows:
                 if row["disposition"] in {"PASSED", "EMPTY_VALID"}:

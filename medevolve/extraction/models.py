@@ -345,7 +345,9 @@ class DraftMentionLink(Contract):
 
 class DraftEvidenceLink(Contract):
     source: QuoteHint
-    field_path: Identifier
+    # Stated in the schema the model sees (a router may drop `response_format`; the schema is then only in
+    # the system message). Not an enum: `qualifiers[N]` is open-ended and some upstreams reject `pattern`.
+    field_path: Identifier = Field(description="The claim field this quote supports, exactly one of: subject_mention_id, object_mention_id, predicate, polarity, modality, statement_kind, source_context.attribution, source_context.author_stance, qualifiers[N] (N = index in this claim's qualifiers). Never claims[i], relation_surface or any other name.")
     role: Literal["ARGUMENT", "RELATION_CUE", "NEGATION_CUE", "MODALITY_CUE", "QUALIFIER", "CONTEXT"]
     stance: Literal["SUPPORTS", "REFUTES", "CONTEXT_ONLY"]
 

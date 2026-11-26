@@ -27,7 +27,7 @@ Các chi tiết PostgreSQL/Neo4j trong đặc tả là lựa chọn thiết kế
 - [Hợp đồng M1 → M2](../module2-handoff.md).
 - [Đặc tả M2, đặc biệt §4.1](../Module_2_Extraction_Functional_Spec_v1.0.md).
 - [Runtime và kết quả pilot M2](../Module_2_Development.md).
-- [Runtime extraction](../../medevolve/extraction/runtime.py), [gates](../../medevolve/extraction/gates.py), [intake](../../medevolve/extraction/intake.py), [controller prompt](../../medevolve/extraction/prompts/controller.v1.txt).
+- [Runtime extraction](../../medevolve/extraction/runtime.py), [gates](../../medevolve/extraction/gates.py), [intake](../../medevolve/extraction/intake.py), [controller prompt](../../medevolve/extraction/prompts/controller.v2.txt).
 - [Source registry](../../configs/source_registry.yaml).
 
 ## Prompt đã sử dụng

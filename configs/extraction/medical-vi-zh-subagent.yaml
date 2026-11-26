@@ -28,3 +28,4 @@ limits:
   max_cost_usd_per_run: 1
   pilot_cost_cap_usd: 1
   pilot_id: module2-9router-trial-v1
+  max_model_calls_per_unit: 8   # as the 9router profile

@@ -13,7 +13,7 @@ llm:
   output_price_per_million: 0.281
   max_output_tokens: 4000
   temperature: 0
-  prompt_version: monitoring-acquisition-v3
+  prompt_version: monitoring-acquisition-v5
   tool_choice_mode: auto
   send_parallel_tool_calls: false
   reasoning_enabled: false

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
-import re
 from pathlib import Path
 from typing import Literal
 
@@ -89,6 +88,11 @@ class RuntimeLimits(Contract):
     pilot_id: str = Field(default="module2-small-pilot-v1", pattern=r"^[A-Za-z0-9._-]{1,64}$")
     target_source_context_tokens: int = Field(default=1800, ge=1)
     max_source_context_tokens: int = Field(default=3000, ge=1)
+    # EXT-FULL: no new controller step once a unit has used this many model calls (replays not counted);
+    # the unit goes to review. None = bounded only by the decision/repair limits.
+    max_model_calls_per_unit: int | None = Field(default=None, ge=2)
+    # Admission estimate of model calls per pending unit. None = per variant (ADMISSION_CALLS_PER_UNIT).
+    admission_calls_per_unit: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def budgets(self):
@@ -112,24 +116,20 @@ class ExtractionProfile(Contract):
     entity_registry: str = "entity_registry.v1.yaml"
     relation_registry: str = "relation_registry.v1.yaml"
     qualifier_registry: str = "qualifier_registry.v1.yaml"
-    # Prompt slot -> versioned file in extraction/prompts (e.g. {"local_support_check.v1.txt":
-    # "local_support_check.v2.txt"}). The file's text is what the profile hash records (prompt_hashes).
-    prompt_files: dict[str, str] = Field(default_factory=dict)
     # CHUNK: one unit per M1 chunk (= block). SECTION: consecutive chunks of one section packed into a
     # unit up to limits.target_source_context_tokens UTF-8 bytes (units.packed_groups). Part of the
     # profile hash only when not CHUNK, so existing profiles keep their hash.
     unit_packing: Literal["CHUNK", "SECTION"] = "CHUNK"
 
-    @model_validator(mode="after")
-    def known_prompt_files(self):
-        for slot, name in self.prompt_files.items():
-            if slot not in PROMPT_SLOTS or not re.fullmatch(r"[a-z_]+\.v[0-9]+\.(txt|json)", name) or not (PROMPT_ROOT / name).is_file():
-                raise ValueError("PROMPT_FILE_UNKNOWN")
-        return self
 
-
+# Part of every profile hash; what each runtime version changed is in docs/decision-log.md.
+RUNTIME_VERSION = "extraction-agent-v6"
+# Admission estimate of model calls per pending unit: B1 = EXTRACT + CHECK; B2 adds the staged MENTIONS call;
+# EXT-FULL = 2 for a unit that passes at once, ~3 more per controller-driven repair.
+ADMISSION_CALLS_PER_UNIT = {"EXT-B1-DIRECT": 2, "EXT-B2-FIXED": 4, "EXT-FULL": 3}
 PROMPT_ROOT = Path(__file__).parent / "prompts"
-PROMPT_SLOTS = ("direct.v1.txt", "local_support_check.v1.txt", "examples.v1.json", "mentions.v1.txt", "staged.v1.txt", "targeted_repair.v1.txt", "controller.v1.txt")
+# One file per prompt; its name carries the prompt version and its text is hashed into the profile.
+PROMPT_SLOTS = ("direct.v1.txt", "local_support_check.v3.txt", "examples.v2.json", "mentions.v1.txt", "staged.v1.txt", "targeted_repair.v2.txt", "controller.v2.txt")
 
 
 class EntityRegistry(Contract):
@@ -172,7 +172,8 @@ class LoadedProfile:
             return self.snapshot_override
         # An OpenRouter profile (no endpoint/exchange) keeps the hash it had before those fields existed.
         unset = {name for name in ("endpoint", "exchange", "reasoning_effort") if getattr(self.config.backend, name) is None}
-        exclude = {**({"backend": unset} if unset else {}), **({"prompt_files": True} if not self.config.prompt_files else {}),
+        unset_limits = {name for name in ("max_model_calls_per_unit", "admission_calls_per_unit") if getattr(self.config.limits, name) is None}
+        exclude = {**({"backend": unset} if unset else {}), **({"limits": unset_limits} if unset_limits else {}),
                    **({"unit_packing": True} if self.config.unit_packing == "CHUNK" else {})}
         config = self.config.model_dump(exclude=exclude or None)
         endpoint = config["backend"].get("endpoint")
@@ -181,12 +182,11 @@ class LoadedProfile:
             for name in ("base_url", "base_url_env"):
                 if endpoint[name] is None:
                     del endpoint[name]
-        return {"config": config, "registry_hash": self.registry_hash, "registries": {"entities": self.entities.model_dump(), "relations": self.relations.model_dump(), "qualifiers": self.qualifiers.model_dump()}, "assertion_rules": self.rules, "prompt_hashes": {name: digest(value) for name, value in self.prompts.items()}, "runtime_version": "extraction-agent-v3"}
+        return {"config": config, "registry_hash": self.registry_hash, "registries": {"entities": self.entities.model_dump(), "relations": self.relations.model_dump(), "qualifiers": self.qualifiers.model_dump()}, "assertion_rules": self.rules, "prompt_hashes": {name: digest(value) for name, value in self.prompts.items()}, "runtime_version": RUNTIME_VERSION}
 
     @property
     def prompts(self):
-        files = self.config.prompt_files
-        return {slot: (PROMPT_ROOT / files.get(slot, slot)).read_text(encoding="utf-8") for slot in PROMPT_SLOTS}
+        return {slot: (PROMPT_ROOT / slot).read_text(encoding="utf-8") for slot in PROMPT_SLOTS}
 
     @property
     def rules(self):

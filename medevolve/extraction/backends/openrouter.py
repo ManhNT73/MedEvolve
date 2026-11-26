@@ -194,4 +194,7 @@ class OpenRouterBackend:
         try:
             return model.model_validate_json(response["content"])
         except ValueError as exc:
-            raise ExtractionError("OUTPUT_SCHEMA_INVALID") from exc
+            # Which fields failed (v5): a repair told only "OUTPUT_SCHEMA_INVALID" could not target them.
+            errors = exc.errors(include_input=False, include_url=False) if hasattr(exc, "errors") else []
+            details = {"errors": [{"loc": ".".join(str(p) for p in e["loc"]), "type": e["type"], "msg": e["msg"][:200]} for e in errors[:20]], "error_count": len(errors)} if errors else {}
+            raise ExtractionError("OUTPUT_SCHEMA_INVALID", details=details) from exc

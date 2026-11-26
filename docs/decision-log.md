@@ -2,6 +2,102 @@
 
 Settled decisions (spec §20 D1–D12 and implementation choices that change results). Newest first.
 
+## 2026-11-26 — One version per prompt and config (cleanup before commit)
+
+- **Prompts.** Only the latest version of each prompt is kept, and every profile/policy uses it:
+  - Module 1: `monitoring-acquisition-v5` (v3/v4 removed). The compact control view (`control_view`,
+    `next_step_options`) is now always on. It is the default `LLMConfig.prompt_version` and the value in
+    `configs/experiment.yaml`; any other value is `UNKNOWN_PROMPT_VERSION`.
+  - Module 2: `controller.v2.txt`, `targeted_repair.v2.txt`, `examples.v2.json`, `local_support_check.v3.txt`
+    (v1/v2 removed), plus the unchanged `direct.v1.txt`, `mentions.v1.txt`, `staged.v1.txt`. The prompt
+    slots are named after these files, and the `prompt_files` profile field (per-profile override) is gone.
+    The OpenRouter profile `medical-vi-zh-v1` now uses the same prompts as the 9router/sub-agent profiles.
+  - Module 4: `enrichment-agent-v2` (v1 removed).
+- **Configs.** The trial run configs `configs/*.bio.yaml` and `configs/extraction/medical-vi-zh-bio*.yaml`
+  (bio, bio-small, bio-vi80, bio-vi240, bio-zh25; never committed) are removed. The entries below still name
+  them as history.
+- **Consequences.** Every Module 2 profile hash changes (prompt slot names and texts), and the Module 1
+  observation changes for profiles that used v3. Runs started before this cannot be resumed; reprocess
+  with `--reuse-responses` replays stored answers only for identical requests.
+
+## 2026-11-26 — Module 2: checker omissions, split size, per-unit history (runtimes `extraction-agent-v5`, `-v6`)
+
+- **Why.** First live runs of v4 on one small document (zh Erysipeloid `dv_749a8484…`, profile
+  `configs/extraction/medical-vi-zh-bio-small.yaml`, model `bio`, SECTION packing = 4 units):
+  - `ext_c44d5980…` (v4, cap 20): REVIEW_REQUIRED at 20/20 calls. The checker returned verdicts for the claims
+    only (7 of 19 records) or none (0 of 15 mention/link records) → `CHECKER_REFERENCES_INVALID` with empty
+    details. The controller then split a 249-character unit into 10 sentence children (~20 calls) and cut
+    “（另见细菌概述。）” before “）”. It also saw another unit's REPAIR_RECORDS history (no `unit_id` argument)
+    and cited that unit's artifacts (ACTION_SCOPE_DENIED).
+  - `ext_87690b91…` (v5, cap 15, reprocess with reuse): 10 calls + 4 reused, 1/4 units passed. The checker
+    judged all 19 records of the intro unit (prompt v3), but returned 0 verdicts for a mention-only draft
+    whose `empty_reason` was NO_SUPPORTED_RELATION. The controller targeted an UNSUPPORTED claim by its
+    canonical ID `c_…` (ACTION_SCOPE_DENIED). A draft without evidence `stance` failed
+    OUTPUT_SCHEMA_INVALID with no details, so the repair could not target the fields.
+- **v5.**
+  - `check_semantics` reports `missing` / `unexpected` / `duplicated` IDs.
+  - A support check that only *leaves out* records (no foreign or repeated IDs, right unit) is completed by
+    one more CHECK call for the missing IDs (`already_checked_record_ids` in the payload; all records still
+    visible). The verdict lists are merged (`gates.merge_checks`, coverage/notes conservative). The gate
+    report lists both attempts (`check_attempt_ids`) and `replay` merges them again. A second omission goes
+    the usual way (no loop). Adaptive runtimes only (EXT-B2, EXT-FULL); EXT-B1 keeps one CHECK.
+  - Prompt `local_support_check.v3.txt` = v2 + mention/link records need verdicts too (selected per profile).
+  - SPLIT_UNIT (`adaptive.split_groups`) makes the fewest children that fit `max_source_context_tokens`, of
+    balanced size, cut at paragraph boundaries. A paragraph is cut at sentence ends only when it alone
+    exceeds a child's share or is the unit's only paragraph, and never inside brackets or quotes.
+  - The controller history is this unit's own actions (joined via the CONTROL attempt's unit).
+- **v6.**
+  - The checker receives `empty_reason` only for a draft without records (`gates.checked_empty_reason`,
+    also EXT-B1).
+  - Verdict failures fill `error_record_ids` with the draft-local IDs (`canonicalize(id_map=…)`). REPAIR
+    accepts canonical IDs as targets and reads them as their draft records.
+  - OUTPUT_SCHEMA_INVALID carries `details.errors` (field location, type, message; at most 20) and
+    `error_count`.
+- **Consequences.** Every profile hash changes again; v4/v5 runs cannot be resumed (reprocess with
+  `--reuse-responses` replays their EXTRACT/REPAIR/CHECK answers for identical requests).
+
+## 2026-11-26 — Module 2: fewer model calls per unit (runtime `extraction-agent-v4`)
+
+- **Why.** In 9 EXT-FULL runs on 9router (2026-11-25/26, 209 paid calls), 52 % of the calls were controller
+  calls (`CONTROL`). About half of the 99 decisions were steps with one legal outcome: RESOLVE_SPANS 16,
+  CHECK_RECORDS 19, FINISH_UNIT 4, INSPECT_UNIT 2, REQUEST_REVIEW 14. 31 units entered the controller and
+  used 3–13 calls each; only 4 passed. The most frequent gate failure, `EVIDENCE_FIELD_INVALID` (15/31),
+  repeated across repairs because the gate named neither the record nor the field. About 48 % of the
+  evidence `field_path` values in the drafts were invalid: `claims[i]`, `relation_surface`,
+  `claims[i].predicate`, `author_stance`.
+- **Gates** (`gates.py`). `canonicalize` checks every record. The error code is that of the first failing
+  record, which is what the fail-fast gate raised. `details.errors` lists every failing record: draft-local
+  ID, code, and details (`invalid` + `allowed` for field paths, `missing` cues, entity types, …).
+  `check_semantics` keeps `details.verdict` and adds every rejected verdict as `details.verdicts`.
+  Unambiguous spellings of a claim field are rewritten: `claims[i].X` / `claim.X` → `X`, and
+  `attribution` / `author_stance` → `source_context.…`. The unit's gate report records each rewrite under
+  `field_path_rewrites`. `relation_surface` and `claims[i]` name no field and stay invalid.
+- **EXT-FULL loop** (`adaptive.py`):
+  - After EXTRACT_RECORDS / REPAIR_RECORDS, the runtime resolves and checks the new draft in the same
+    action.
+  - A ready unit is finished without a controller call.
+  - The unit goes to review without a controller call when one of these holds: the new draft fails exactly
+    as the previous one (`failure_key`), no repair is left, or the unit reached
+    `limits.max_model_calls_per_unit`. The review code is the unresolved gate error.
+  - The controller still decides what needs judgement: which records to repair (the observation now carries
+    `error_record_ids`), which context to read, splitting, and early review.
+  - EXT-B2 repairs only the failing records and the mentions they reference.
+- **Admission.** Calls per pending unit: 2 for B1, 4 for B2 and 3 for FULL (`ADMISSION_CALLS_PER_UNIT`).
+  `limits.admission_calls_per_unit` overrides it. Before, every variant used 2.
+- **Reuse.** `gate_…` report IDs are run-derived (`reuse.RUN_DERIVED_ID`), so a reprocess replays REPAIR
+  calls too. CONTROL is still never replayed.
+- **Prompts / schema.** The schema gives a description of the allowed `field_path` values. It is not an enum
+  or pattern, because `qualifiers[N]` is open-ended and some upstreams reject `pattern`. The 9router and
+  sub-agent profiles select `controller.v2.txt`, `targeted_repair.v2.txt`, `examples.v2.json` and
+  `max_model_calls_per_unit: 8`.
+- **Consequences.**
+  - Every profile hash changes (runtime version), so runs started before this cannot be resumed
+    (`EXTRACTION_PROFILE_CHANGED`).
+  - EXTRACT/REPAIR request bodies change (draft schema), so responses stored before this are not reused for
+    them. CHECK requests are unchanged.
+  - Not done: no automatic GET_CONTEXT, since choosing context stays the controller's decision (EXT-FULL vs
+    EXT-B2 ablation), and no partial acceptance of a unit.
+
 ## 2026-11-26 — Local layer design adopted (`docs/local-layer-design.md`)
 
 - **Decision (user, 2026-11-26).** `local-layer-design.md` is the final pipeline design for the local layer;

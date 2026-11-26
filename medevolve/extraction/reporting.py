@@ -9,7 +9,7 @@ from .errors import ExtractionError
 from .intake import verify_input
 from .assertion import assertion_findings, check_assertions
 from .context import check_table_rows
-from .gates import UnitRecords, canonicalize, check_semantics, reduce_records
+from .gates import UnitRecords, canonicalize, check_semantics, merge_checks, reduce_records
 from .models import ExtractionDraft, ExtractionUnit, SupportCheck
 from .config import LoadedProfile, ExtractionProfile, EntityRegistry, RelationRegistry, QualifierRegistry
 from .repository import profile_hash
@@ -80,9 +80,12 @@ def replay(repository, run_id, profile):
             groups.append(records)
             continue
         check_assertions(records, verified, profile.rules)
-        checker = calls[output["check_attempt_id"]]
-        check_response = repository.artifacts.load(checker["response_uri"])
-        check = SupportCheck.model_validate_json(check_response["content"])
+        # A check completed by a second call for the records the first left out (v5): both are replayed and merged.
+        part_ids = report.get("check_attempt_ids") or [output["check_attempt_id"]]
+        if part_ids[-1] != output["check_attempt_id"] or len(part_ids) > 2 or any(calls[i]["kind"] != "CHECK" for i in part_ids):
+            raise ExtractionError("TRACE_GATE_REPLAY_MISMATCH")
+        parts = [SupportCheck.model_validate_json(repository.artifacts.load(calls[i]["response_uri"])["content"]) for i in part_ids]
+        check = parts[0] if len(parts) == 1 else merge_checks(*parts)
         check_semantics(check, records, verified, unit)
         if records.model_dump() != repository.artifacts.load(output["records_uri"]) or check.model_dump() != report["semantic_verdict"]:
             raise ExtractionError("TRACE_GATE_REPLAY_MISMATCH")

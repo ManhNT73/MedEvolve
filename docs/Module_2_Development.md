@@ -71,7 +71,11 @@ nhớ và không đổi cấu hình sandbox. Xem [OpenAI Docs về Windows sandb
 |---|---|
 | EXT-B1-DIRECT | Một extraction và một checker mỗi unit; lỗi cần review |
 | EXT-B2-FIXED | Mention pass, extraction giữ mentions, checker; context/repair theo thứ tự cố định |
-| EXT-FULL | Extraction/check nhanh; lỗi đo được kích hoạt native tool controller chọn context, repair, split, check, review hoặc finish |
+| EXT-FULL | Extraction/check nhanh; lỗi đo được kích hoạt native tool controller chọn context, repair (theo `error_record_ids`), split hoặc review. Runtime tự resolve + check draft mới, tự finish unit đã ready, và tự chuyển review khi lỗi lặp lại y hệt sau repair, hết repair, hoặc chạm `limits.max_model_calls_per_unit` (decision-log 2026-11-26) |
+
+Gate báo mọi record lỗi trong `details.errors` (ID nội bộ của draft, mã, chi tiết như `invalid`/`allowed`/`missing`),
+để một lần repair sửa được tất cả. `field_path` dạng `claims[i].X` / `claim.X` / `author_stance` được
+viết lại tất định và ghi vào `field_path_rewrites` của gate report.
 
 Controller dùng `tool_choice: auto`. Executor kiểm unit/profile/draft/report IDs,
 target records, source scope, budget và finish preconditions. Mọi call kể cả

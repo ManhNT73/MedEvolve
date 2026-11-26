@@ -25,7 +25,9 @@ import re
 
 from medevolve.ingestion.models import canonical, digest
 
-RUN_DERIVED_ID = re.compile(r"\b(?:ext_call|unit|action|ext|ev|ml|m|d|c)_[0-9a-f]{32}\b")
+# `gate_…` (error/ready report IDs) digests a report that holds run-derived IDs: run-derived too, so a
+# REPAIR request (it cites error_report_id) can be replayed in another run of the same unit.
+RUN_DERIVED_ID = re.compile(r"\b(?:ext_call|unit|action|gate|ext|ev|ml|m|d|c)_[0-9a-f]{32}\b")
 BLANK = "<<ID>>"
 IDSET = "<<ID-SET>>"
 

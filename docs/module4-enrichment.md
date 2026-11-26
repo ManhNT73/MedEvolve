@@ -46,7 +46,7 @@ Ràng buộc nạp config: chỉ `EXACT/SYNONYM` được phép link; `EXACT/SYN
 
 ## 3a. LLM agent: danh tính concept trước khi tạo mới (spec §7.3, paper §2; ablation A7 = không có agent)
 
-Bật bằng `configs/enrichment_policy.agent.yaml` (mục `agent`; không có mục này = chỉ rule, dump/hash y hệt trước đây). Mã: `enrichment/agent.py`, prompt `enrichment/prompts/enrichment-agent-v1.txt`.
+Bật bằng `configs/enrichment_policy.agent.yaml` (mục `agent`; không có mục này = chỉ rule, dump/hash y hệt trước đây). Mã: `enrichment/agent.py`, prompt `enrichment/prompts/enrichment-agent-v2.txt`.
 
 - **Khi nào gọi:** mention mà rule sẽ biến thành concept mới (`NIL/BROADER/NARROWER/RELATED`), concept tất định của nó chưa có trong KG và chưa có CREATE cùng nhãn/ngôn ngữ/type đang chờ (trường hợp đó là trùng cấu trúc → `NO_OP`, không hỏi agent).
 - **Agent thấy:** surface, entity type, ngôn ngữ, đoạn nguồn (quote evidence + description của chính mention, dạng dữ liệu), kết quả alignment (không có điểm số), tín hiệu của rule (`rule_signals`: cùng surface đã link MeSH ở bản ghi khác của batch, cùng nhãn khác type, local concept cùng nhãn) và các local concept tìm được (`l1…`: nhãn, term đa ngôn ngữ, type, trạng thái; `PROPOSED:<status>` = concept chỉ mới có CREATE đang chờ).

@@ -13,6 +13,9 @@ from .models import AcquisitionDecision, AcquisitionPlan, ControllerDraft, canon
 from .network import AcquisitionError, Budget
 from .runtime import TERMINAL
 
+# The only controller prompt (prompts/<PROMPT_VERSION>.txt); it reads the compact control view below.
+PROMPT_VERSION = "monitoring-acquisition-v5"
+
 
 class OpenRouterController:
     def __init__(self, pipeline, *, client=None, api_key=None):
@@ -179,7 +182,7 @@ class OpenRouterController:
         except httpx.HTTPError as exc:
             raise AcquisitionError("CONTROLLER_UNAVAILABLE", details={"phase": "preflight", "exception_type": type(exc).__name__}) from exc
         prompt_path = Path(__file__).parent / "prompts" / (self.config.prompt_version + ".txt")
-        if self.config.prompt_version not in {"monitoring-acquisition-v3", "monitoring-acquisition-v4", "monitoring-acquisition-v5"}:
+        if self.config.prompt_version != PROMPT_VERSION:
             raise AcquisitionError("UNKNOWN_PROMPT_VERSION")
         prompt = prompt_path.read_text(encoding="utf-8")
         observation = self.pipeline.observe(run_id)
@@ -187,9 +190,7 @@ class OpenRouterController:
         observation["due_frontier_count"] = len(observation["due_frontier"])
         observation["due_frontier"] = observation["due_frontier"][:10]
         observation["variant"] = self.pipeline.run(run_id)["variant"]
-        compact = self.config.prompt_version == "monitoring-acquisition-v5"
-        if compact:
-            observation = control_view(observation)
+        observation = control_view(observation)
         messages = [{"role": "system", "content": prompt}]
         previous = self.state.one("SELECT a.action_id,a.observation,c.response_uri FROM acquisition_actions a JOIN model_calls c ON c.call_id=a.decision_id WHERE a.run_id=? AND a.observation IS NOT NULL AND c.status='RESPONDED' ORDER BY a.created_at DESC LIMIT 1", (run_id,))
         if previous:
@@ -205,8 +206,7 @@ class OpenRouterController:
                 messages.append({"role": "user", "content": "Continue acquisition using this previously executed action and its tool result. Reassess the current state below."})
                 messages.append({"role": "assistant", "content": None, "tool_calls": [tool]})
                 content = previous["observation"]
-                if compact:
-                    content = canonical(shorten(json.loads(content))).decode()
+                content = canonical(shorten(json.loads(content))).decode()
                 messages.append({"role": "tool", "tool_call_id": tool["id"], "content": content})
         messages.append({"role": "user", "content": canonical(observation).decode()})
         if rejected:

@@ -359,7 +359,7 @@ class LLMConfig(Contract):
     output_price_per_million: float = Field(ge=0)
     max_output_tokens: int = Field(default=2000, ge=1)
     temperature: float = Field(default=0, ge=0, le=2)
-    prompt_version: str = "monitoring-acquisition-v3"
+    prompt_version: str = "monitoring-acquisition-v5"
     tool_choice_mode: Literal["auto", "required", "function"] = "function"
     send_parallel_tool_calls: bool = True
     reasoning_enabled: bool | None = None

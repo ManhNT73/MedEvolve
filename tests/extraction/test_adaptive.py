@@ -100,7 +100,13 @@ def test_feedback_repairs_dropped_population_and_commits(lab, monkeypatch, varia
     assert pipeline.state.rows("SELECT * FROM extraction_attempts WHERE run_id=? AND kind='REPAIR'", (run["run_id"],))
     if variant == "EXT-FULL":
         actions = pipeline.state.rows("SELECT * FROM extraction_actions WHERE run_id=?", (run["run_id"],))
-        assert len(actions) >= 3 and all(a["status"] == "COMPLETED" for a in actions)
+        assert all(a["status"] == "COMPLETED" for a in actions)
+        # One controller step: the repair. Its draft is resolved and checked, and the passing unit finished,
+        # by the runtime (no CHECK_RECORDS / FINISH_UNIT decision, no model call for them).
+        assert [json.loads(a["decision"])["action"] for a in actions] == ["REPAIR_RECORDS"]
+        unit = json.loads(actions[0]["decision"])["arguments"].get("unit_id") or pipeline.state.one("SELECT unit_id FROM extraction_attempts WHERE kind='REPAIR' AND run_id=?", (run["run_id"],))["unit_id"]
+        kinds = [r["kind"] for r in pipeline.state.rows("SELECT kind FROM extraction_attempts WHERE run_id=? AND unit_id=? ORDER BY attempt_no", (run["run_id"], unit))]
+        assert kinds == ["EXTRACT", "CONTROL", "REPAIR", "CHECK"]  # the first draft failed a rule gate: no CHECK for it
         assert result["agentic_success"] is False  # Mock provider is not real-agent evidence.
 
 

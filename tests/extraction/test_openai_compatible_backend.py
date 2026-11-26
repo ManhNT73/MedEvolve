@@ -92,20 +92,6 @@ def test_worker_lease_outlives_the_longest_single_call():
     assert BaselineRuntime(Repo(), profile, None).execution.lease_seconds >= profile.config.backend.request_timeout_seconds + 60
 
 
-def test_prompt_files_select_a_versioned_prompt_and_change_only_that_profile(tmp_path):
-    from medevolve.extraction.config import ExtractionProfile
-
-    from .support import router_profile
-
-    path = router_profile(tmp_path, {"prompt_files": {"local_support_check.v1.txt": "local_support_check.v2.txt"}})
-    default, bio = load_profile(), load_profile(path)
-    assert "prompt_files" not in default.snapshot["config"]
-    assert "MUST be false" in bio.prompts["local_support_check.v1.txt"] and "MUST be false" not in default.prompts["local_support_check.v1.txt"]
-    assert bio.snapshot["prompt_hashes"]["local_support_check.v1.txt"] != default.snapshot["prompt_hashes"]["local_support_check.v1.txt"]
-    with pytest.raises(ValueError):
-        ExtractionProfile.model_validate({**bio.config.model_dump(), "prompt_files": {"direct.v1.txt": "../secrets.txt"}})
-
-
 def test_base_url_from_env_keeps_the_address_out_of_profile_and_hash(monkeypatch, tmp_path):
     from medevolve.extraction.config import OpenAICompatibleEndpoint
 

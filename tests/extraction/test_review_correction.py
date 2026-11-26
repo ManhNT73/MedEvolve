@@ -32,11 +32,14 @@ def _correction(task, draft, reason="Đã đối chiếu nguồn"):
 def test_correction_completes_the_run_without_any_model_call(lab, monkeypatch):
     pipeline, repository, profile, run, provider, task = _review_task(lab, monkeypatch)
     calls_before = len(provider.posts)
+    # Counted at the decision, not against the task's timestamp: the run goes on with its other units after
+    # the task is opened, so their CHECKs may be later than the task (unit order follows run-derived IDs).
+    checks = "SELECT attempt_id FROM extraction_attempts WHERE run_id=? AND kind='CHECK'"
+    checks_before = pipeline.state.rows(checks, (run["run_id"],))
     view = decide(repository, task["task_id"], _correction(task, task["draft"]), profile)
     assert view["status"] == "RESOLVED" and view["run_status"] == "COMPLETED" and view["warnings"] == []
     assert len(provider.posts) == calls_before  # the checker is not asked again
-    assert not pipeline.state.rows("SELECT * FROM extraction_attempts WHERE run_id=? AND kind='CHECK' AND created_at>?",
-                                   (run["run_id"], task["created_at"]))
+    assert pipeline.state.rows(checks, (run["run_id"],)) == checks_before
     result = verify_result(repository, run["run_id"], profile)
     assert result.claims and result.uncertainty_notes == []
     assert replay(repository, run["run_id"], profile)["verified"] is True

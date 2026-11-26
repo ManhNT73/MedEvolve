@@ -76,8 +76,8 @@ medevolve/extraction/
   api.py, viewer.py
   backends/base.py, backends/openrouter.py
   prompts/direct.v1.txt, staged.v1.txt
-  prompts/local_support_check.v1.txt, targeted_repair.v1.txt
-  prompts/controller.v1.txt
+  prompts/local_support_check.v3.txt, targeted_repair.v2.txt, examples.v2.json, mentions.v1.txt
+  prompts/controller.v2.txt
 configs/extraction/
   medical-vi-zh-v1.yaml
   entity_registry.v1.yaml, relation_registry.v1.yaml

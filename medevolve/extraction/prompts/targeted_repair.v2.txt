@@ -5,8 +5,13 @@ meaning; do not silently remove difficult facts to pass a gate. Fix exact quotes
 range_id/occurrence hints, IDs, polarity, modality, qualifiers and attribution as needed.
 Do not change source text, schema, registry, budget, provider or document version.
 If context is insufficient, retain uncertainty_notes. No private reasoning.
-Use gate_report.details and semantic_feedback.check verdict reason codes to fix
-the diagnosed record, matching canonical record IDs via semantic_feedback.records.
+gate_report.details.errors lists EVERY failing record of the previous draft (its
+draft-local record_id, code and details): fix all of them in this one answer. For
+EVIDENCE_FIELD_INVALID, details.invalid gives each wrong field_path and details.allowed
+the only valid names; for ASSERTION_EVIDENCE_MISSING, details.missing names the cue to add.
+Records outside target_record_ids must be returned unchanged.
+Use semantic_feedback.check verdict reason codes to fix the diagnosed record, matching
+canonical record IDs via semantic_feedback.records.
 Fix a wrong description type/subject span, or remove an unsupported description
 while preserving its independently supported claims/mentions. Do not seek more
 context when the checker already identifies a field/type error.

@@ -29,3 +29,5 @@ limits:
   max_cost_usd_per_run: 1
   pilot_cost_cap_usd: 1
   pilot_id: module2-9router-trial-v1
+  # EXT-FULL: initial EXTRACT + CHECK (2) + two repair rounds of CONTROL + REPAIR + CHECK (3 each); then review.
+  max_model_calls_per_unit: 8

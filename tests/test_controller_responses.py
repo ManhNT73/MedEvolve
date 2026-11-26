@@ -26,7 +26,7 @@ def controller_for(lab, responses, **options):
     _, pipeline, source, _ = lab
     pipeline.experiment.limits.max_cost_usd = 1
     pipeline.experiment.llm = LLMConfig(model="test/model", provider="test", max_cost_usd=1,
-        input_price_per_million=1, output_price_per_million=2, prompt_version="monitoring-acquisition-v3",
+        input_price_per_million=1, output_price_per_million=2, prompt_version="monitoring-acquisition-v5",
         tool_choice_mode="auto", send_parallel_tool_calls=False, reasoning_enabled=False, **options)
     run = pipeline.create_run(source.source_id, variant="ACQ-Full")
     bodies = []
