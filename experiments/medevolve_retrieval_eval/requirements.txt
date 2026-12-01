@@ -1,0 +1,4 @@
+duckdb
+numpy
+pyarrow
+tantivy==0.26.2

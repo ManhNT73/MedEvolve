@@ -1,0 +1,138 @@
+{
+  "paths": {
+    "kg_nodes": "inputs/kg/nodes.csv",
+    "kg_edges": "inputs/kg/edges.csv",
+    "corpus_vi": "inputs/corpus/VI",
+    "corpus_en": "inputs/corpus/EN",
+    "en_mesh_manifest": "inputs/en_mesh_manifest",
+    "queries": "data/test_queries.jsonl",
+    "rubric": "prompts/relevance_rubric.txt",
+    "work": "work"
+  },
+  "index": {
+    "writer_heap_bytes": 2147483648,
+    "threads": 8
+  },
+  "retrieval": {
+    "top_k": 1000,
+    "rrf_k": 60,
+    "dense": {
+      "api_url_env": "DENSE_API_URL",
+      "page_size": 1000,
+      "max_pages": 100,
+      "workers": 32,
+      "timeout": 300,
+      "retries": 3
+    }
+  },
+  "kg_rerank": {
+    "lambda": 0.4,
+    "feedback_docs": 3,
+    "feedback_min": 2,
+    "generic_share": 0.01,
+    "k1": 1.2,
+    "b": 0.75,
+    "minor_tf": 0.5,
+    "feedback_weight": 0.5
+  },
+  "llm": {
+    "base_url": "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1",
+    "api_key_env": "LLM_API_KEY",
+    "timeout": 120
+  },
+  "query_linking": {
+    "model": "qwen3.8-flash",
+    "options": {
+      "enable_thinking": false
+    },
+    "max_tokens": 4096,
+    "workers": 32
+  },
+  "judging": {
+    "models": {
+      "qwen3.8-flash": {
+        "enable_thinking": false
+      },
+      "glm-5.3": {
+        "reasoning_effort": "low"
+      },
+      "deepseek-v4.1-flash": {
+        "enable_thinking": false
+      }
+    },
+    "workers": 32,
+    "max_tokens": 4096,
+    "max_tokens_cap": 16384,
+    "max_doc_chars": 10000,
+    "retries": 3
+  },
+  "evaluation": {
+    "hit_k": 1,
+    "permutations": 10000,
+    "seed": 20261128
+  },
+  "duckdb": {
+    "memory_limit": "24GB",
+    "threads": 16
+  },
+  "vi_mapping": {
+    "include_review_aliases": false,
+    "max_evidence_per_link": 3,
+    "max_book_heading_depth": 8,
+    "about_body_min_occurrences": 3,
+    "about_body_min_paragraphs": 2,
+    "review_aliases": [
+      "bệnh lý",
+      "triệu chứng",
+      "xét nghiệm",
+      "tổn thương",
+      "tế bào",
+      "phẫu thuật",
+      "thở",
+      "bệnh",
+      "điều trị",
+      "bệnh về da",
+      "vị trí",
+      "đầy đủ",
+      "khó khăn",
+      "thông thường",
+      "nghi ngờ",
+      "kích thích",
+      "nhạy cảm",
+      "mở rộng",
+      "lao động",
+      "tiêu thụ",
+      "khẩn cấp",
+      "làm sạch",
+      "thử nghiệm",
+      "quy mô",
+      "bất ngờ",
+      "thể thao",
+      "sạch sẽ",
+      "cường độ",
+      "ánh sáng",
+      "cấp tính",
+      "nhiều bệnh",
+      "nhập viện",
+      "nội trú",
+      "bệnh tật",
+      "nhận thức",
+      "tư thế",
+      "thư giãn",
+      "định vị"
+    ],
+    "review_entity_ids": [
+      "VMK:DIS:249",
+      "VMK:DIS:1754",
+      "VMK:SYM:6998"
+    ],
+    "block_aliases": [
+      "giấy chứng nhận",
+      "xem thêm",
+      "thông tin",
+      "dịch vụ"
+    ],
+    "suspicious_alias_regex": "xem thêm|ảnh:|unknown|sản phẩm của chúng tôi|https?://|[\\\"<>]|\\b(và|hoặc)\\b",
+    "skip_section_regex": "^(để lại bình luận|bình luận|bài viết liên quan|bài liên quan|xem thêm|có thể bạn quan tâm|tài liệu tham khảo|nguồn tham khảo|tác giả|về tác giả|đội ngũ chuyên gia|miễn trừ trách nhiệm)\\b"
+  }
+}
