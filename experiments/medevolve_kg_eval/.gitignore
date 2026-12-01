@@ -1,0 +1,6 @@
+.env
+# Configs name the judge endpoints of each run; they stay local (README.md lists their fields).
+configs/
+# Local experiments that are not published (picked up by kg_eval/cli.py when present).
+kg_eval/novelty/
+prompts/novelty-v1.txt

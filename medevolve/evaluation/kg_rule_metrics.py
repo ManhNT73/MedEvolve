@@ -21,7 +21,8 @@ Every metric is a deterministic function of the run's files:
 - Evidence support — Δ records with evidence, whose evidence IDs resolve to Module 2 spans, whose spans
   re-verify against the document text (code points), whose content occurs in the cited quotes, and the
   number of independent documents / sources per record.
-- Inter-annotator agreement — computed from existing judge labels (scripts/evaluate_triples.py output):
+- Inter-annotator agreement — computed from existing judge labels (judgments.json of the claim precision
+  evaluation, experiments/medevolve_kg_eval):
   pairwise Cohen κ and Gwet AC1 on validity (score ≥ 2), quadratic-weighted κ on the 0–3 scale, Fleiss κ.
   Gwet AC1 is reported because κ is unstable when nearly all triples are valid (prevalence paradox).
 

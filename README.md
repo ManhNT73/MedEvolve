@@ -94,8 +94,9 @@ python scripts/run_cycles.py --stream STREAM.json --kg KG.json --variant full --
 phí model, giới hạn bằng `--max-requests`. Kết quả ghi vào `out/` (bị Git bỏ qua).
 
 Các script riêng cho từng module: `run_alignment.py`, `run_enrichment.py`, `run_validation.py`,
-`run_evolution.py`; đánh giá: `evaluate_alignment.py`, `evaluate_triples.py`, `evaluate_coverage.py`,
-`evaluate_kg_rules.py`. Mỗi script có `--help`.
+`run_evolution.py`; đánh giá: `evaluate_alignment.py`, `evaluate_kg_rules.py`. Mỗi script có `--help`.
+Đánh giá bằng LLM judge (claim precision, mapping precision, coverage) nằm trong
+`experiments/medevolve_kg_eval/`, retrieval trong `experiments/medevolve_retrieval_eval/`.
 
 ## Bất biến chính
 

@@ -58,7 +58,8 @@ def main() -> int:
     parser.add_argument("--stream", type=Path, nargs="+")
     parser.add_argument("--changes", type=Path, nargs="+")
     parser.add_argument("--judgments", type=Path, nargs="*", default=[],
-                        help="judgments.json of scripts/evaluate_triples.py (merged per rater; later files win per triple)")
+                        help="judgments.json of the claim precision evaluation (experiments/medevolve_kg_eval claims judge; "
+                             "merged per rater; later files win per triple)")
     parser.add_argument("--relation-registry", type=Path, default=ROOT / "configs/extraction/relation_registry.v1.yaml")
     parser.add_argument("--entity-registry", type=Path, default=ROOT / "configs/extraction/entity_registry.v1.yaml")
     parser.add_argument("--mesh-desc-xml", type=Path)
