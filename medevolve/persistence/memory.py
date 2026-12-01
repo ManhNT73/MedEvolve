@@ -24,6 +24,8 @@ KG snapshot fixture format (JSON):
 
 from __future__ import annotations
 
+import bisect
+import copy
 import json
 from collections import defaultdict
 from dataclasses import dataclass
@@ -87,9 +89,90 @@ class OfficialIndex:
         return cls(frozenset(concepts), frozenset(terms))
 
 
+def _concept_view(lc: dict[str, Any]) -> tuple[LocalConceptView, Ref]:
+    view = LocalConceptView(
+        local_concept_id=lc["local_concept_id"],
+        label_norm=normalize_surface(lc["preferred_label"]),
+        language=Language(lc["language"]),
+        status=lc.get("status", "PROVISIONAL"),
+        preferred_label=lc["preferred_label"],
+        entity_type=lc.get("entity_type"),
+    )
+    return view, concept_ref_from_uri(view.local_concept_id)
+
+
+def _description_view(d: dict[str, Any]) -> tuple[Ref, DescriptionView, Ref, InformationObjectView]:
+    target = concept_ref_from_uri(d["target"])
+    view = DescriptionView(
+        description_id=d["description_id"],
+        target_ref=target,
+        language=Language(d["lang"]),
+        description_type=d.get("description_type", "GENERAL"),
+        content_hash=description_content_hash(d["text"]),
+        evidence_ids=frozenset(d.get("evidence_ids", [])),
+    )
+    ref = Ref(kind=RefKind.DESCRIPTION, id=view.description_id)
+    return target, view, ref, InformationObjectView(ref, "DESCRIPTION", view.language, (target,))
+
+
+def _term_view(t: dict[str, Any]) -> LexicalTermView:
+    return LexicalTermView(
+        term_id=t["term_id"],
+        surface_norm=normalize_surface(t["surface"]),
+        language=Language(t["lang"]),
+        term_type=t.get("term_type", "SYNONYM"),
+        denotes=tuple(concept_ref_from_uri(u) for u in t.get("denotes", [])),
+        evidence_ids=frozenset(t.get("evidence_ids", [])),
+    )
+
+
+def _relation_view(r: dict[str, Any]) -> ConceptRelationView:
+    return ConceptRelationView(
+        source_ref=concept_ref_from_uri(r["source"]),
+        relation=r["relation"],
+        target_ref=concept_ref_from_uri(r["target"]),
+        evidence_ids=frozenset(r.get("evidence_ids", [])),
+    )
+
+
+def _defaultdict_copy(index: dict[Any, list[Any]]) -> defaultdict[Any, list[Any]]:
+    return defaultdict(list, index)
+
+
+def _claim_view(c: dict[str, Any]) -> tuple[ClaimView, Ref, InformationObjectView]:
+    view = ClaimView(
+        claim_id=c["claim_id"],
+        subject_ref=concept_ref_from_uri(c["subject"]),
+        predicate=c["predicate"],
+        object_ref=concept_ref_from_uri(c["object"]),
+        polarity=Polarity(c.get("polarity", "POSITIVE")),
+        qualifiers_hash=qualifiers_hash(c.get("qualifiers", {})),
+        evidence_ids=frozenset(c.get("evidence_ids", [])),
+        modality=c.get("modality", "ASSERTED"),
+        language=Language(c["lang"]) if c.get("lang") else None,
+    )
+    ref = Ref(kind=RefKind.MEDICAL_CLAIM, id=view.claim_id)
+    return view, ref, InformationObjectView(ref, "CLAIM", view.language, (view.subject_ref, view.object_ref))
+
+
 class InMemoryKGSnapshot:
-    def __init__(self, data: dict[str, Any], *, official: OfficialIndex | None = None):
-        """`official` replaces `data["mesh_records"]` (a prebuilt index of the same official layer)."""
+    def __init__(self, data: dict[str, Any], *, official: OfficialIndex | None = None,
+                 memo: dict[int, tuple[Any, Any]] | None = None):
+        """`official` replaces `data["mesh_records"]` (a prebuilt index of the same official layer).
+
+        `memo` (graph projection): views derived from an item are reused while the item object is
+        the same one (items of unchanged frozen entries are shared between snapshots)."""
+
+        def cached(item: dict[str, Any], build: Any) -> Any:
+            if memo is None:
+                return build()
+            hit = memo.get(id(item))
+            if hit is not None and hit[0] is item:
+                return hit[1]
+            value = build()
+            memo[id(item)] = (item, value)
+            return value
+
         self._revision = int(data["revision"])
         self._mesh_snapshot_id = str(data["mesh_snapshot_id"])
 
@@ -99,42 +182,26 @@ class InMemoryKGSnapshot:
         self._local_by_label: dict[tuple[str, Language], list[LocalConceptView]] = defaultdict(list)
         self._local_by_id: dict[str, LocalConceptView] = {}
         for lc in data.get("local_concepts", []):
-            view = LocalConceptView(
-                local_concept_id=lc["local_concept_id"],
-                label_norm=normalize_surface(lc["preferred_label"]),
-                language=Language(lc["language"]),
-                status=lc.get("status", "PROVISIONAL"),
-                preferred_label=lc["preferred_label"],
-                entity_type=lc.get("entity_type"),
-            )
-            self._concepts.add(concept_ref_from_uri(view.local_concept_id))
+            view, ref = cached(lc, lambda lc=lc: _concept_view(lc))
+            self._concepts.add(ref)
             self._local_by_label[(view.label_norm, view.language)].append(view)
             self._local_by_id[view.local_concept_id] = view
 
         self._terms: dict[tuple[str, Language], list[LexicalTermView]] = defaultdict(list)
+        self._term_by_id: dict[str, LexicalTermView] = {}
         for t in data.get("lexical_terms", []):
-            view = LexicalTermView(
-                term_id=t["term_id"],
-                surface_norm=normalize_surface(t["surface"]),
-                language=Language(t["lang"]),
-                term_type=t.get("term_type", "SYNONYM"),
-                denotes=tuple(concept_ref_from_uri(u) for u in t.get("denotes", [])),
-                evidence_ids=frozenset(t.get("evidence_ids", [])),
-            )
+            view = _term_view(t)
             self._terms[(view.surface_norm, view.language)].append(view)
+            self._term_by_id[view.term_id] = view
 
         self._descriptions: dict[tuple[Ref, Language], list[DescriptionView]] = defaultdict(list)
+        self._description_by_id: dict[str, DescriptionView] = {}
+        description_info: dict[str, tuple[Ref, InformationObjectView]] = {}
         for d in data.get("descriptions", []):
-            target = concept_ref_from_uri(d["target"])
-            view = DescriptionView(
-                description_id=d["description_id"],
-                target_ref=target,
-                language=Language(d["lang"]),
-                description_type=d.get("description_type", "GENERAL"),
-                content_hash=description_content_hash(d["text"]),
-                evidence_ids=frozenset(d.get("evidence_ids", [])),
-            )
+            target, view, ref, info = cached(d, lambda d=d: _description_view(d))
             self._descriptions[(target, view.language)].append(view)
+            self._description_by_id[view.description_id] = view
+            description_info[view.description_id] = (ref, info)
 
         # Information objects (local-layer-design.md §2): alias, description, claim.
         self._info: dict[Ref, InformationObjectView] = {}
@@ -142,44 +209,168 @@ class InMemoryKGSnapshot:
             for tv in terms:
                 ref = Ref(kind=RefKind.LEXICAL_TERM, id=tv.term_id)
                 self._info[ref] = InformationObjectView(ref, "ALIAS", tv.language, tv.denotes)
-        for descriptions in self._descriptions.values():
+        for descriptions in self._descriptions.values():  # same order as before: grouped by (target, language)
             for dv in descriptions:
-                ref = Ref(kind=RefKind.DESCRIPTION, id=dv.description_id)
-                self._info[ref] = InformationObjectView(ref, "DESCRIPTION", dv.language, (dv.target_ref,))
+                ref, info = description_info[dv.description_id]
+                self._info[ref] = info
+        claim_views = [cached(c, lambda c=c: _claim_view(c)) for c in data.get("claims", [])]
         self._entities: set[Ref] = set(self._info)
-        for c in data.get("claims", []):
-            self._entities.add(Ref(kind=RefKind.MEDICAL_CLAIM, id=c["claim_id"]))
+        self._entities.update(ref for _, ref, _ in claim_views)
 
         self._claims: dict[tuple[Ref, str, Ref], list[ClaimView]] = defaultdict(list)
-        for c in data.get("claims", []):
-            view = ClaimView(
-                claim_id=c["claim_id"],
-                subject_ref=concept_ref_from_uri(c["subject"]),
-                predicate=c["predicate"],
-                object_ref=concept_ref_from_uri(c["object"]),
-                polarity=Polarity(c.get("polarity", "POSITIVE")),
-                qualifiers_hash=qualifiers_hash(c.get("qualifiers", {})),
-                evidence_ids=frozenset(c.get("evidence_ids", [])),
-                modality=c.get("modality", "ASSERTED"),
-                language=Language(c["lang"]) if c.get("lang") else None,
-            )
+        self._claim_by_id: dict[str, ClaimView] = {}
+        for view, ref, info in claim_views:
             self._claims[(view.subject_ref, view.predicate, view.object_ref)].append(view)
-            ref = Ref(kind=RefKind.MEDICAL_CLAIM, id=view.claim_id)
-            self._info[ref] = InformationObjectView(ref, "CLAIM", view.language, (view.subject_ref, view.object_ref))
+            self._claim_by_id[view.claim_id] = view
+            self._info[ref] = info
 
         self._relations: dict[Ref, list[ConceptRelationView]] = defaultdict(list)
         for r in data.get("concept_relations", []):
-            rel = ConceptRelationView(
-                source_ref=concept_ref_from_uri(r["source"]),
-                relation=r["relation"],
-                target_ref=concept_ref_from_uri(r["target"]),
-                evidence_ids=frozenset(r.get("evidence_ids", [])),
-            )
+            rel = _relation_view(r)
             self._relations[rel.source_ref].append(rel)
 
         # MERGE_LOCAL redirects: retired local concept -> the concept it was merged into.
         self._redirects: dict[Ref, Ref] = {
             concept_ref_from_uri(r["from"]): concept_ref_from_uri(r["to"]) for r in data.get("redirects", [])
+        }
+
+    # ---------------------------------------------- incremental (graph projection)
+
+    def patched(
+        self,
+        *,
+        revision: int,
+        concepts: dict[str, dict[str, Any] | None],
+        terms: dict[str, dict[str, Any] | None],
+        descriptions: dict[str, dict[str, Any] | None],
+        claims: dict[str, dict[str, Any] | None],
+        relations: dict[Ref, list[dict[str, Any]]],
+        redirects: dict[str, str | None],
+        memo: dict[int, tuple[Any, Any]] | None = None,
+    ) -> InMemoryKGSnapshot:
+        """A new snapshot = this one with the given fixture items replaced (None = no longer shown).
+
+        For snapshots built from `GraphState.to_fixture` (items sorted by id, relations by edge key):
+        each bucket keeps that order, so the result equals a snapshot built from the new fixture
+        (`index_state`). `relations` replaces whole buckets (all relations of a source, in edge-key
+        order). This snapshot is not modified; unchanged buckets are shared."""
+        new = copy.copy(self)
+        new._revision = revision
+
+        def cached(item: dict[str, Any], build: Any) -> Any:
+            if memo is None:
+                return build()
+            hit = memo.get(id(item))
+            if hit is not None and hit[0] is item:
+                return hit[1]
+            value = build()
+            memo[id(item)] = (item, value)
+            return value
+
+        def remove(index: dict[Any, list[Any]], bucket: Any, keep: Any) -> None:
+            rest = [v for v in index.get(bucket, ()) if keep(v)]
+            if rest:
+                index[bucket] = rest
+            else:
+                index.pop(bucket, None)
+
+        def insert(index: dict[Any, list[Any]], bucket: Any, view: Any, key: Any) -> None:
+            items = list(index.get(bucket, ()))
+            bisect.insort(items, view, key=key)
+            index[bucket] = items
+
+        info_changed = bool(terms or descriptions or claims)
+        if info_changed:
+            new._info, new._entities = dict(self._info), set(self._entities)
+        if concepts:
+            new._concepts, new._local_by_label, new._local_by_id = (
+                set(self._concepts), _defaultdict_copy(self._local_by_label), dict(self._local_by_id))
+            for cid, item in concepts.items():
+                old = new._local_by_id.pop(cid, None)
+                if old is not None:
+                    new._concepts.discard(concept_ref_from_uri(cid))
+                    remove(new._local_by_label, (old.label_norm, old.language), lambda v, cid=cid: v.local_concept_id != cid)
+                if item is not None:
+                    view, ref = cached(item, lambda item=item: _concept_view(item))
+                    new._concepts.add(ref)
+                    insert(new._local_by_label, (view.label_norm, view.language), view, lambda v: v.local_concept_id)
+                    new._local_by_id[view.local_concept_id] = view
+        if terms:
+            new._terms, new._term_by_id = _defaultdict_copy(self._terms), dict(self._term_by_id)
+            for tid, item in terms.items():
+                ref = Ref(kind=RefKind.LEXICAL_TERM, id=tid)
+                old = new._term_by_id.pop(tid, None)
+                if old is not None:
+                    remove(new._terms, (old.surface_norm, old.language), lambda v, tid=tid: v.term_id != tid)
+                    new._info.pop(ref, None)
+                    new._entities.discard(ref)
+                if item is not None:
+                    view = _term_view(item)
+                    insert(new._terms, (view.surface_norm, view.language), view, lambda v: v.term_id)
+                    new._term_by_id[tid] = view
+                    new._info[ref] = InformationObjectView(ref, "ALIAS", view.language, view.denotes)
+                    new._entities.add(ref)
+        if descriptions:
+            new._descriptions, new._description_by_id = (
+                _defaultdict_copy(self._descriptions), dict(self._description_by_id))
+            for did, item in descriptions.items():
+                ref = Ref(kind=RefKind.DESCRIPTION, id=did)
+                old = new._description_by_id.pop(did, None)
+                if old is not None:
+                    remove(new._descriptions, (old.target_ref, old.language), lambda v, did=did: v.description_id != did)
+                    new._info.pop(ref, None)
+                    new._entities.discard(ref)
+                if item is not None:
+                    target, view, ref, info = cached(item, lambda item=item: _description_view(item))
+                    insert(new._descriptions, (target, view.language), view, lambda v: v.description_id)
+                    new._description_by_id[did] = view
+                    new._info[ref] = info
+                    new._entities.add(ref)
+        if claims:
+            new._claims, new._claim_by_id = _defaultdict_copy(self._claims), dict(self._claim_by_id)
+            for cid, item in claims.items():
+                ref = Ref(kind=RefKind.MEDICAL_CLAIM, id=cid)
+                old = new._claim_by_id.pop(cid, None)
+                if old is not None:
+                    remove(new._claims, (old.subject_ref, old.predicate, old.object_ref), lambda v, cid=cid: v.claim_id != cid)
+                    new._info.pop(ref, None)
+                    new._entities.discard(ref)
+                if item is not None:
+                    view, ref, info = cached(item, lambda item=item: _claim_view(item))
+                    insert(new._claims, (view.subject_ref, view.predicate, view.object_ref), view, lambda v: v.claim_id)
+                    new._claim_by_id[cid] = view
+                    new._info[ref] = info
+                    new._entities.add(ref)
+        if relations:
+            new._relations = _defaultdict_copy(self._relations)
+            for source, items in relations.items():
+                if items:
+                    new._relations[source] = [_relation_view(r) for r in items]
+                else:
+                    new._relations.pop(source, None)
+        if redirects:
+            new._redirects = dict(self._redirects)
+            for retired, survivor in redirects.items():
+                if survivor:
+                    new._redirects[concept_ref_from_uri(retired)] = concept_ref_from_uri(survivor)
+                else:
+                    new._redirects.pop(concept_ref_from_uri(retired), None)
+        return new
+
+    def index_state(self) -> dict[str, Any]:
+        """Everything the reader answers from (non-empty buckets, in order): two snapshots with equal
+        `index_state` give the same answer to every query."""
+
+        def buckets(index: dict[Any, list[Any]]) -> dict[Any, list[Any]]:
+            return {k: list(v) for k, v in index.items() if v}
+
+        return {
+            "revision": self._revision, "mesh_snapshot_id": self._mesh_snapshot_id, "official": id(self._official),
+            "concepts": set(self._concepts), "local_by_label": buckets(self._local_by_label),
+            "local_by_id": dict(self._local_by_id), "terms": buckets(self._terms),
+            "descriptions": buckets(self._descriptions), "claims": buckets(self._claims),
+            "info": dict(self._info), "entities": set(self._entities), "relations": buckets(self._relations),
+            "redirects": dict(self._redirects),
         }
 
     @classmethod

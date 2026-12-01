@@ -15,7 +15,6 @@ Chinese local concept; ZH likewise. A mention in neither language only reaches t
 
 from __future__ import annotations
 
-import heapq
 import math
 import weakref
 from array import array
@@ -24,6 +23,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Literal
+
+import numpy as np
 
 from medevolve.alignment.config import RetrievalConfig
 from medevolve.alignment.embedding import Embedder, cosine_unit, unit
@@ -35,7 +36,8 @@ from medevolve.domain.refs import concept_ref_from_uri
 from medevolve.mesh.models import MeshConceptRelation, MeshRecordType
 from medevolve.mesh.snapshot import MeshSnapshot
 
-QueryOrigin = Literal["MENTION", "EXPANSION", "AGENT_SEARCH"]
+# TRANSLATION: English terms the query-translation step proposed for a vi/zh mention (never identity evidence).
+QueryOrigin = Literal["MENTION", "EXPANSION", "AGENT_SEARCH", "TRANSLATION"]
 
 _BM25_K1 = 1.2
 _BM25_B = 0.75
@@ -267,6 +269,7 @@ class CandidateIndex:
         self._n_docs = len(self._docs)
         total = self._mesh.total_len + sum(self._local_doc_len)
         self._avgdl = (total / self._n_docs) if self._n_docs else 1.0
+        self._norm_add: Any = None  # BM25 length normalisation per doc, built on first use
         self._vectors: list[list[float]] | None = None
 
     # ---------------------------------------------------------------- build
@@ -450,23 +453,55 @@ class CandidateIndex:
         return out
 
     def _bm25(self, qgrams: Counter[str], limit: int) -> list[tuple[int, float]]:
+        """BM25 over the char n-grams of the query; the `limit` best (doc id, score), by score then key.
+
+        Vectorised with numpy (decision-log 2026-11-30). Each hit contributes the same float64 term as
+        the former per-posting loop, ``qtf * idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * dl / avgdl))``
+        with the same operation order, and `np.bincount` adds the terms of a document in input order
+        (grams in query order, MeSH layer before local, postings in order), so the scores are identical
+        bit for bit. Doc keys are distinct, so (−score, key) orders the hits totally.
+        """
+        if limit <= 0:
+            return []
         n_docs = self._n_docs
-        avgdl = self._avgdl
-        scores: dict[int, float] = defaultdict(float)
-        empty = (array("I"), array("I"))
-        layers = ((self._mesh.postings, self._mesh.doc_len, 0),
-                  (self._local_postings, self._local_doc_len, len(self._mesh.docs)))
+        norm_add = self._bm25_norm_add()
+        layers = (self._mesh.postings, self._local_postings)
+        ids_parts: list[Any] = []
+        weight_parts: list[Any] = []
         for gram, qtf in qgrams.items():
-            hits = [(layer.get(gram, empty), doc_len, offset) for layer, doc_len, offset in layers]
-            df = sum(len(ids) for (ids, _), _, _ in hits)
+            hits = [layer[gram] for layer in layers if gram in layer]
+            df = sum(len(ids) for ids, _ in hits)
             if not df or (n_docs > 50 and df / n_docs > _STOP_GRAM_DF_RATIO):
                 continue
             idf = math.log(1 + (n_docs - df + 0.5) / (df + 0.5))
-            for (ids, tfs), doc_len, offset in hits:
-                for doc_id, tf in zip(ids, tfs):
-                    norm = tf + _BM25_K1 * (1 - _BM25_B + _BM25_B * doc_len[doc_id - offset] / avgdl)
-                    scores[doc_id] += qtf * idf * tf * (_BM25_K1 + 1) / norm
-        return heapq.nsmallest(limit, scores.items(), key=lambda kv: (-kv[1], self._docs[kv[0]]))
+            scale = qtf * idf
+            for ids, tfs in hits:
+                doc_ids = np.frombuffer(ids, dtype=np.uint32)
+                tf = np.frombuffer(tfs, dtype=np.uint32).astype(np.float64)
+                ids_parts.append(doc_ids)
+                weight_parts.append(scale * tf * (_BM25_K1 + 1) / (tf + norm_add[doc_ids]))
+        if not ids_parts:
+            return []
+        all_ids = np.concatenate(ids_parts)
+        scores = np.bincount(all_ids, weights=np.concatenate(weight_parts), minlength=n_docs)
+        touched = np.flatnonzero(scores)  # every hit adds a positive term: touched docs = nonzero scores
+        values = scores[touched]
+        if len(touched) > limit:
+            # Only scores >= the limit-th best can be selected.
+            threshold = np.partition(values, len(values) - limit)[len(values) - limit]
+            keep = values >= threshold
+            touched, values = touched[keep], values[keep]
+        docs = self._docs
+        ranked = sorted(zip(touched.tolist(), values.tolist()), key=lambda kv: (-kv[1], docs[kv[0]]))
+        return ranked[:limit]
+
+    def _bm25_norm_add(self) -> Any:
+        """Per document ``k1 * (1 - b + b * dl / avgdl)`` (float64), MeSH docs then local ones."""
+        if self._norm_add is None:
+            dl = np.concatenate([np.frombuffer(self._mesh.doc_len, dtype=np.uint32),
+                                 np.frombuffer(self._local_doc_len, dtype=np.uint32)]).astype(np.float64)
+            self._norm_add = _BM25_K1 * (1 - _BM25_B + _BM25_B * dl / self._avgdl)
+        return self._norm_add
 
     def _embedding(self, text: str, allow: Any) -> list[tuple[IndexEntry, float]]:
         assert self.embedder is not None

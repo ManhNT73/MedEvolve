@@ -48,6 +48,7 @@ def make_runner(
     clock: Clock | None = None,
     enrichment_chat_client: Any = None,
     enrichment_cache: Any = None,
+    judge_workers: int = 1,
 ) -> CycleRunner:
     """The cycle runner of one variant: G_0 from `kg_fixture`; only the named component changes.
 
@@ -67,7 +68,7 @@ def make_runner(
         extractor=extractor, aligner=aligner,
         enrichment_config=enrichment_config, validation_config=validation, evolution_config=evolution_config,
         judge=judge or build_judge(validation.judge),
-        enrichment_chat_client=enrichment_chat_client, enrichment_cache=enrichment_cache,
+        enrichment_chat_client=enrichment_chat_client, enrichment_cache=enrichment_cache, judge_workers=judge_workers,
         **({"clock": clock} if clock is not None else {}),
     )
 

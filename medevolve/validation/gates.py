@@ -635,6 +635,9 @@ def _judge_request(ctx: GateContext) -> JudgeRequest | None:
     return JudgeRequest(item_kind=kind, language=Language(inp.extraction.language), statement=statement, evidence=quotes)
 
 
+judge_request = _judge_request  # ValidationService.prefetch_judgements builds the same request as V4
+
+
 # ------------------------------------------------------------------- V5
 
 

@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -42,9 +44,11 @@ class OpenRouterChatClient:
         timeout_seconds: float = 60,
         client: httpx.Client | None = None,
         reasoning_effort: str | None = None,
+        enable_thinking: bool | None = None,
     ):
         self.provider = provider
         self.reasoning_effort = reasoning_effort
+        self.enable_thinking = enable_thinking
         self.api_key = api_key or os.environ.get("OPENROUTER_API_KEY")
         if not self.api_key:
             raise RuntimeError("OPENROUTER_API_KEY is required for LLM calls")
@@ -65,6 +69,8 @@ class OpenRouterChatClient:
             body["provider"] = {"order": [self.provider], "allow_fallbacks": False, "require_parameters": True}
         if self.reasoning_effort:
             body["reasoning_effort"] = self.reasoning_effort
+        if self.enable_thinking is not None:
+            body["enable_thinking"] = self.enable_thinking
         response = self.client.post("/chat/completions", json=body, headers={"Authorization": "Bearer " + self.api_key})
         response.raise_for_status()
         data = _completion_json(response)
@@ -91,7 +97,8 @@ def chat_client_for(endpoint: Any) -> ChatClient:
     extra = {"base_url": base_url} if base_url else {}
     return OpenRouterChatClient(provider=endpoint.provider, api_key=api_key,
                                 timeout_seconds=endpoint.request_timeout_seconds,
-                                reasoning_effort=getattr(endpoint, "reasoning_effort", None), **extra)
+                                reasoning_effort=getattr(endpoint, "reasoning_effort", None),
+                                enable_thinking=getattr(endpoint, "enable_thinking", None), **extra)
 
 
 def _completion_json(response: httpx.Response) -> dict[str, Any]:
@@ -202,6 +209,20 @@ class InMemoryResponseCache:
         self._data[key] = raw_output
 
 
+def replace_file(tmp: Path, path: Path, *, attempts: int = 40, delay: float = 0.05) -> None:
+    """`os.replace` that survives a reader holding the target open on Windows (PermissionError, WinError 5/32,
+    e.g. a monitor reading the cache): retried for up to ~2 s, then raised. A live run crashed on this
+    (2026-11-29) after an hour of model calls."""
+    for attempt in range(attempts):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(delay)
+
+
 class FileResponseCache(InMemoryResponseCache):
     """JSON-file cache so live runs can be repeated without paying again for the same calls.
 
@@ -212,15 +233,17 @@ class FileResponseCache(InMemoryResponseCache):
     def __init__(self, path: str | Path) -> None:
         super().__init__()
         self.path = Path(path)
+        self._lock = threading.Lock()  # agents may call from several threads (parallel mentions / judge prefetch)
         if self.path.exists():
             self._data.update(json.loads(self.path.read_text(encoding="utf-8")))
 
     def put(self, key: str, raw_output: str) -> None:
-        super().put(key, raw_output)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        tmp.write_text(json.dumps(self._data, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, self.path)
+        with self._lock:
+            super().put(key, raw_output)
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+            tmp.write_text(json.dumps(self._data, ensure_ascii=False), encoding="utf-8")
+            replace_file(tmp, self.path)
 
 
 class RequestCapExceeded(RuntimeError):
@@ -246,16 +269,35 @@ class CacheOnlyChatClient:
         raise CacheMiss(f"no cached answer for model {model} (replay mode: no model call)")
 
 
+_LEDGER_LOCKS: dict[str, threading.Lock] = {}
+_LEDGER_LOCKS_GUARD = threading.Lock()
+
+
+def _ledger_lock(path: Path) -> threading.Lock:
+    """One lock per ledger file in this process: the clients sharing a ledger (Module 3/4 agents, judge)
+    may be called from several threads at once."""
+    key = str(path.resolve())
+    with _LEDGER_LOCKS_GUARD:
+        return _LEDGER_LOCKS.setdefault(key, threading.Lock())
+
+
 class CappedChatClient:
     """Hard cap on model requests across runs: the count lives in a JSON ledger next to the outputs.
 
     A slot is taken (and written) BEFORE the request is sent, so a crash or timeout never lets a run
-    exceed the cap. Cached answers never reach this client, so they cost nothing.
+    exceed the cap. Cached answers never reach this client, so they cost nothing. Taking a slot and
+    recording the outcome are each done under the ledger's lock (thread-safe); the request itself is not.
     """
 
-    def __init__(self, inner: ChatClient, *, max_requests: int, ledger_path: str | Path) -> None:
+    def __init__(self, inner: ChatClient, *, max_requests: int, ledger_path: str | Path,
+                 retry_delays: tuple[float, ...] = (), sleep: Any = time.sleep) -> None:
         self.inner, self.max_requests, self.path = inner, max_requests, Path(ledger_path)
+        # After a transient provider error (`is_transient_error`) the request is sent again after
+        # `retry_delays[i]` seconds; every attempt takes its own slot, so the cap counts real requests.
+        self.retry_delays, self._sleep = tuple(retry_delays), sleep
+        self.retried = 0
         self.calls: list[dict[str, Any]] = []
+        self._lock = _ledger_lock(self.path)
         self._load()
 
     def _load(self) -> None:
@@ -273,32 +315,67 @@ class CappedChatClient:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
         tmp.write_text(json.dumps({"max_requests": self.max_requests, "calls": self.calls}, indent=2), encoding="utf-8")
-        os.replace(tmp, self.path)
+        replace_file(tmp, self.path)
+
+    def _record(self, n: int, update: dict[str, Any]) -> None:
+        """Write the outcome of request `n` (re-read first: other clients/threads may have appended)."""
+        with self._lock:
+            self._load()
+            entry = next((c for c in self.calls if c.get("n") == n), None)
+            if entry is None:  # ledger replaced under us: keep the outcome anyway
+                entry = {"n": n}
+                self.calls.append(entry)
+            entry.update(update)
+            self._save()
 
     def complete(
         self, *, model: str, messages: list[dict[str, str]], temperature: float, max_tokens: int
     ) -> ChatCompletion:
-        self._load()
-        if self.used >= self.max_requests:
-            raise RequestCapExceeded(f"request cap reached ({self.used}/{self.max_requests}, ledger {self.path})")
-        entry: dict[str, Any] = {"n": self.used + 1, "model": model, "status": "SENT"}
-        self.calls.append(entry)
-        self._save()
+        for attempt in range(len(self.retry_delays) + 1):
+            try:
+                return self._send(model=model, messages=messages, temperature=temperature, max_tokens=max_tokens)
+            except RequestCapExceeded:
+                raise
+            except Exception as exc:
+                if attempt == len(self.retry_delays) or not is_transient_error(exc):
+                    raise
+                self.retried += 1
+                self._sleep(self.retry_delays[attempt])
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def _send(
+        self, *, model: str, messages: list[dict[str, str]], temperature: float, max_tokens: int
+    ) -> ChatCompletion:
+        with self._lock:
+            self._load()
+            if len(self.calls) >= self.max_requests:
+                raise RequestCapExceeded(f"request cap reached ({len(self.calls)}/{self.max_requests}, ledger {self.path})")
+            n = len(self.calls) + 1
+            self.calls.append({"n": n, "model": model, "status": "SENT"})
+            self._save()
         try:
             result = self.inner.complete(model=model, messages=messages, temperature=temperature, max_tokens=max_tokens)
         except Exception as exc:
-            entry["status"] = f"ERROR:{type(exc).__name__}"
+            update: dict[str, Any] = {"status": f"ERROR:{type(exc).__name__}"}
             response = getattr(exc, "response", None)
             if response is not None:  # httpx.HTTPStatusError: keep what the endpoint said (never our headers)
-                entry["http_status"] = response.status_code
-                entry["error_body"] = response.text[:1000]
+                update["http_status"] = response.status_code
+                update["error_body"] = response.text[:1000]
             else:
-                entry["error"] = str(exc)[:1000]
-            self._save()
+                update["error"] = str(exc)[:1000]
+            self._record(n, update)
             raise
-        entry.update(status="OK", model_version=result.model_version, usage=result.usage)
-        self._save()
+        self._record(n, {"status": "OK", "model_version": result.model_version, "usage": result.usage})
         return result
+
+
+def is_transient_error(exc: BaseException) -> bool:
+    """Worth asking again: timeouts, broken connections, HTTP 5xx and 408. Not 4xx refusals (e.g. a content
+    filter) and not 429: a rate/quota limit stops the run (it is never retried silently)."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        return status >= 500 or status == 408
+    return isinstance(exc, (httpx.TimeoutException, httpx.TransportError))
 
 
 _FENCE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)

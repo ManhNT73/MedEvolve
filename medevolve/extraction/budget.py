@@ -27,7 +27,7 @@ class BudgetLedger:
         self.state, self.artifacts = execution.state, execution.artifacts
 
     def snapshot(self, run_id):
-        rows = self.state.rows("SELECT * FROM extraction_attempts WHERE run_id=? AND kind!='REVIEW'", (run_id,))
+        rows = self.state.rows("SELECT * FROM extraction_attempts WHERE run_id=? AND kind NOT IN ('REVIEW','RULE')", (run_id,))
         reused = sum(r["accounting_status"] == "REUSED" for r in rows)  # lineage responses replayed, no model call
         return {"calls": len(rows) - reused, **({"reused_calls": reused} if reused else {}), "spent_usd": money(sum(Decimal(str(r["accounted_cost"])) for r in rows)), "reserved_usd": money(sum(Decimal(str(r["reserved_cost"])) for r in rows if r["accounting_status"] != "SETTLED")), "tokens_used": sum(r["accounted_tokens"] for r in rows), "tokens_reserved": sum(r["reserved_tokens"] for r in rows if r["accounting_status"] != "SETTLED"), "unknown_usage_calls": sum(r["accounting_status"] == "UNKNOWN_USAGE" for r in rows)}
 

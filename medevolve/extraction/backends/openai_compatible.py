@@ -26,6 +26,23 @@ SCHEMA_INSTRUCTION = (
 FENCED = re.compile(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n?```", re.DOTALL)
 
 
+def reasoning_outside_completion(usage, details):
+    """Reasoning tokens NOT already counted in `completion_tokens` (charged as output on top of it).
+
+    OpenAI convention (Qwen Cloud / DashScope): `completion_tokens` includes the reasoning tokens and
+    `completion_tokens_details.text_tokens` + `reasoning_tokens` add up to it -> 0. Without `text_tokens`,
+    the router heuristic stands: reasoning reported apart while `total_tokens` = prompt + completion
+    (seen on 9router -> Gemini) -> the reasoning tokens. Counting them twice made every long call of a
+    reasoning model on Qwen Cloud "exceed its reservation" and stop the run (2026-11-28)."""
+    reasoning = details.get("reasoning_tokens") if type(details.get("reasoning_tokens")) is int else 0
+    if not reasoning:
+        return 0
+    text = details.get("text_tokens")
+    if type(text) is int and reasoning + text <= usage["completion_tokens"] + 1:
+        return 0
+    return reasoning if usage.get("total_tokens") == usage["prompt_tokens"] + usage["completion_tokens"] else 0
+
+
 class OpenAICompatibleBackend(OpenRouterBackend):
     def __init__(self, profile, *, client=None, api_key=None):
         self.config = profile.config.backend
@@ -83,6 +100,8 @@ class OpenAICompatibleBackend(OpenRouterBackend):
         body["stream"] = False
         if self.config.reasoning_effort is not None:
             body["reasoning_effort"] = self.config.reasoning_effort
+        if self.config.enable_thinking is not None:
+            body["enable_thinking"] = self.config.enable_thinking
         return body
 
     def tool_body(self, messages, schema):
@@ -98,6 +117,8 @@ class OpenAICompatibleBackend(OpenRouterBackend):
         body["stream"] = False
         if self.config.reasoning_effort is not None:
             body["reasoning_effort"] = self.config.reasoning_effort
+        if self.config.enable_thinking is not None:
+            body["enable_thinking"] = self.config.enable_thinking
         parameters = router_tool_schema(strict_schema(schema))
         parameters["properties"]["arguments"] = controller_arguments_schema()
         body["tools"] = [{"type": "function", "function": {"name": "take_extraction_action", "description": "Choose one scoped extraction action from observations.", "parameters": parameters}}]
@@ -116,8 +137,7 @@ class OpenAICompatibleBackend(OpenRouterBackend):
         # nominal prices, and marked as such. Reasoning tokens are charged as output when reported apart.
         if isinstance(usage, dict) and "cost" not in usage and type(usage.get("prompt_tokens")) is int and type(usage.get("completion_tokens")) is int:
             details = usage.get("completion_tokens_details") if isinstance(usage.get("completion_tokens_details"), dict) else {}
-            reasoning = details.get("reasoning_tokens") if type(details.get("reasoning_tokens")) is int else 0
-            output = usage["completion_tokens"] + (reasoning if usage.get("total_tokens") == usage["prompt_tokens"] + usage["completion_tokens"] else 0)
+            output = usage["completion_tokens"] + reasoning_outside_completion(usage, details)
             response = {**response, "usage": {**usage, "total_tokens": usage["prompt_tokens"] + output,
                                               "cost": (usage["prompt_tokens"] * self.config.input_price_per_million + output * self.config.output_price_per_million) / 1_000_000,
                                               "cost_source": "ESTIMATED_FROM_PROFILE_NOMINAL_PRICES"}}

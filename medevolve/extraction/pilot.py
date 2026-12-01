@@ -176,7 +176,7 @@ def pilot_report(config, dataset_path, *, execution_reports=()):
                         cases.append({'document_id':document['id'],'language':document['language'],'variant':variant,'status':'NOT_RUN'})
                         continue
                     run = rows[0]
-                    attempts = state.rows("SELECT * FROM extraction_attempts WHERE run_id=? AND kind!='REVIEW'",(run['run_id'],))
+                    attempts = state.rows("SELECT * FROM extraction_attempts WHERE run_id=? AND kind NOT IN ('REVIEW','RULE')",(run['run_id'],))
                     roles = {}
                     for attempt in attempts:
                         role = roles.setdefault(attempt['kind'],{'calls':0,'tokens':0,'spent_usd':0.0})

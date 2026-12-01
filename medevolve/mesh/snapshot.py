@@ -332,6 +332,17 @@ def kg_mesh_records(snapshot: MeshSnapshot) -> list[dict[str, Any]]:
     ]
 
 
+def with_mesh_records(kg_data: dict[str, Any], snapshot: MeshSnapshot) -> dict[str, Any]:
+    """A KG fixture that carries only a local layer (no `mesh_records`, e.g. an imported external KG)
+    gets the projection of `snapshot`; a fixture with its own `mesh_records` is returned unchanged.
+    The fixture must be pinned to the same snapshot."""
+    if kg_data.get("mesh_snapshot_id") != snapshot.snapshot_id:
+        raise ValueError(f"KG fixture pinned to {kg_data.get('mesh_snapshot_id')}, not {snapshot.snapshot_id}")
+    if "mesh_records" in kg_data:
+        return kg_data
+    return {**kg_data, "mesh_records": kg_mesh_records(snapshot)}
+
+
 def diff_snapshots(old: MeshSnapshot, new: MeshSnapshot) -> dict[str, list[str]]:
     """What changed between two releases (§9.4 step 2), by URI. Nothing is remapped automatically."""
 

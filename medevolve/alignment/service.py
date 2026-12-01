@@ -16,6 +16,8 @@ Guarantees:
 
 from __future__ import annotations
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -30,10 +32,12 @@ from medevolve.alignment.config import AgentConfig, AlignmentPolicyConfig
 from medevolve.alignment.embedding import Embedder
 from medevolve.alignment.inputs import (
     AlignmentRequest,
+    context_window,
     requests_from_document_extraction,
 )
 from medevolve.alignment.records import AgentStep, AlignmentRunRecord, RetrievalLog
 from medevolve.alignment.retrieval import Candidate, CandidateIndex, Query
+from medevolve.alignment.translation import QueryTranslator, TranslationFailed, TranslationItem
 from medevolve.domain.enums import AlignmentStatus, MappingType
 from medevolve.domain.errors import StaleSnapshotError
 from medevolve.domain.events import ALIGNMENT_COMPLETED, AlignmentCompleted
@@ -101,6 +105,7 @@ class AlignmentService:
         embedder: Embedder | None = None,
         chat_client: ChatClient | None = None,
         cache: ResponseCache | None = None,
+        max_workers: int = 1,
     ):
         if mesh.snapshot_id != kg.mesh_snapshot_id:
             raise StaleSnapshotError(
@@ -116,6 +121,11 @@ class AlignmentService:
         self.rule = RuleAdjudicator(self.config)
         self.adjudicator = adjudicator or build_adjudicator(self.config, chat_client=chat_client, cache=cache)
         self._index_identity = self.index.identity()
+        # Mentions of one batch read the same index and KG snapshot, so they can be decided in parallel
+        # (`max_workers` > 1: only wall time changes; keys, records and the result order do not).
+        self.max_workers = max(1, int(max_workers))
+        self._repo_lock = threading.Lock()
+        self._unanswered: set[TranslationItem] = set()
 
     # ------------------------------------------------------------ batches
 
@@ -143,11 +153,14 @@ class AlignmentService:
         for request in requests:
             if request.extraction_run_id != extraction_run_id:
                 raise ValueError(f"request for mention {request.mention_id} belongs to another extraction run")
-            try:
-                record, created = self.align_one(request)
-            except AdjudicationFailed as exc:
+        self._prefetch_translations(requests)
+        outcomes = self._align_all(requests)
+        for request, outcome in zip(requests, outcomes):
+            if isinstance(outcome, AdjudicationFailed):
+                exc = outcome
                 batch.failures.append(AlignmentFailure(request.mention_id, exc.code, exc.retryable, tuple(exc.steps)))
                 continue
+            record, created = outcome
             batch.results.append(record.result)
             if created:
                 batch.new_records.append(record)
@@ -180,6 +193,29 @@ class AlignmentService:
             processed.mark_processed(consumer, event_id)
         return batch
 
+    def _align_safe(self, request: AlignmentRequest) -> tuple[AlignmentRunRecord, bool] | AdjudicationFailed:
+        try:
+            return self.align_one(request)
+        except AdjudicationFailed as exc:
+            return exc
+
+    def _align_all(self, requests: list[AlignmentRequest]) -> list[tuple[AlignmentRunRecord, bool] | AdjudicationFailed]:
+        """`align_one` for every request, in order. With `max_workers` > 1 the first request of each
+        alignment key runs in a thread pool; repeats of a key run afterwards and replay its record, as
+        they would sequentially."""
+        if self.max_workers == 1 or len(requests) < 2:
+            return [self._align_safe(r) for r in requests]
+        keys = [self.alignment_key(r) for r in requests]
+        leaders = [i for i, k in enumerate(keys) if keys.index(k) == i]
+        outcomes: dict[int, tuple[AlignmentRunRecord, bool] | AdjudicationFailed] = {}
+        with ThreadPoolExecutor(max_workers=min(self.max_workers, len(leaders))) as pool:
+            for i, outcome in zip(leaders, pool.map(self._align_safe, [requests[i] for i in leaders])):
+                outcomes[i] = outcome
+        for i, request in enumerate(requests):
+            if i not in outcomes:
+                outcomes[i] = self._align_safe(request)
+        return [outcomes[i] for i in range(len(requests))]
+
     # --------------------------------------------------------- one mention
 
     def alignment_key(self, request: AlignmentRequest) -> str:
@@ -196,15 +232,28 @@ class AlignmentService:
 
     def align_one(self, request: AlignmentRequest) -> tuple[AlignmentRunRecord, bool]:
         key = self.alignment_key(request)
-        existing = self.repository.get_by_key(key)
+        with self._repo_lock:
+            existing = self.repository.get_by_key(key)
         if existing is not None:
             return existing, False
 
         queries = [Query(text=request.surface, origin="MENTION", lang=request.language)]
         queries += [Query(text=e.surface, origin="EXPANSION", lang=request.language) for e in request.expansions]
+        cross_lingual = self.index.embedder is not None
+        translation_codes: list[str] = []
+        if self._needs_translation(request):
+            try:
+                terms = self._translation_for(request)
+            except TranslationFailed as exc:
+                if self.config.adjudication.on_failure != "DEGRADE":
+                    raise AdjudicationFailed(exc.code, retryable=True) from exc
+                translation_codes = ["QUERY_TRANSLATION_FAILED", exc.code]
+            else:
+                # English terms only feed retrieval; identity evidence stays the mention's own surface.
+                queries += [Query(text=t, origin="TRANSLATION", lang="en") for t in terms]
+                cross_lingual = True
         found, trace = self.index.search(queries, mention_language=request.language)
         shortlist = self.index.shortlist(found)
-        cross_lingual = self.index.embedder is not None
 
         try:
             adj = self.adjudicator.adjudicate(request, shortlist, self.index, cross_lingual=cross_lingual)
@@ -226,6 +275,8 @@ class AlignmentService:
         )
         if request.language not in {lang.value for lang in self.config.supported_languages}:
             adj = replace(adj, requires_review=True, reason_codes=[*adj.reason_codes, "UNSUPPORTED_LANGUAGE"])
+        if translation_codes:
+            adj = replace(adj, reason_codes=list(dict.fromkeys([*adj.reason_codes, *translation_codes])))
 
         result = self._result(key, request, considered, adj)
         record = AlignmentRunRecord(
@@ -242,7 +293,57 @@ class AlignmentService:
             ),
             steps=adj.steps,
         )
-        return self.repository.save(record)
+        with self._repo_lock:
+            return self.repository.save(record)
+
+    # ------------------------------------------------------ query translation
+
+    @property
+    def translator(self) -> QueryTranslator | None:
+        return getattr(self.adjudicator, "translator", None)
+
+    def _needs_translation(self, request: AlignmentRequest) -> bool:
+        """vi/zh mentions: MeSH has no terms in their language (unless the snapshot carries a translation)."""
+        return self.translator is not None and not self.index.covers_language(request.language)
+
+    def _translation_item(self, request: AlignmentRequest) -> TranslationItem:
+        n = self.config.retrieval.query_translation.max_context_chars
+        context = ""
+        if n and request.context:
+            start = request.context_mention_start
+            if start is not None:
+                context, _ = context_window(request.context, start, start + len(request.surface), n)
+            else:
+                context = request.context[:n]
+        return TranslationItem(request.surface, request.entity_type, request.language, context)
+
+    def _prefetch_translations(self, requests: list[AlignmentRequest]) -> None:
+        """One batched translation for the mentions of a document that still need a decision. A failure
+        here is not final: `align_one` asks again per mention and applies `on_failure` there."""
+        translator = self.translator
+        if translator is None:
+            return
+        with self._repo_lock:
+            todo = [r for r in requests
+                    if self._needs_translation(r) and self.repository.get_by_key(self.alignment_key(r)) is None]
+        if not todo:
+            return
+        items = [self._translation_item(r) for r in todo]
+        try:
+            got = translator.translate(items)  # answers land in the cache
+        except TranslationFailed:
+            return  # provider/budget: align_one asks again per mention
+        # Well-formed answers that left an item out (asked twice already): not asked a third time.
+        self._unanswered.update(i for i in items if i not in got)
+
+    def _translation_for(self, request: AlignmentRequest) -> list[str]:
+        item = self._translation_item(request)
+        if item in self._unanswered:
+            raise TranslationFailed("QUERY_TRANSLATION_MISSING")
+        got = self.translator.translate([item])  # type: ignore[union-attr]
+        if item not in got:
+            raise TranslationFailed("QUERY_TRANSLATION_MISSING")
+        return got[item]
 
     def _result(
         self, key: str, request: AlignmentRequest, considered: list[Candidate], adj: Adjudication

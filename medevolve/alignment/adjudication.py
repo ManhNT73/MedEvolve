@@ -19,6 +19,7 @@ from medevolve.alignment.config import AlignmentPolicyConfig
 from medevolve.alignment.inputs import AlignmentRequest
 from medevolve.alignment.records import AgentStep
 from medevolve.alignment.retrieval import Candidate, CandidateIndex, EntryRole, MatchEvidence
+from medevolve.alignment.text import match_key
 from medevolve.domain.enums import (
     RESOLVABLE_MAPPING_TYPES,
     AdjudicationCertainty,
@@ -219,6 +220,24 @@ def _label(candidates: list[Candidate], uri: str) -> str:
     return next((c.info.label for c in candidates if c.target_uri == uri), uri)
 
 
+def _direction_conflict(mapping: MappingType, request: AlignmentRequest, cand: Candidate) -> bool:
+    """Same-language word containment contradicts the direction: a mention that is the target's name plus
+    qualifiers ("loạn sản mức độ nhẹ" vs "loạn sản") cannot be BROADER; one contained in the target's name
+    cannot be NARROWER. Only surfaces in the mention's own language are compared (no translation)."""
+    mention = f" {match_key(request.surface)} "
+    names = {match_key(m.entry.surface) for m in cand.matches if m.entry.lang == request.language}
+    if cand.info.record_type == "LOCAL_CONCEPT" and cand.info.language == request.language:
+        names.add(match_key(cand.info.label))
+    for name in names:
+        if not name or f" {name} " == mention:
+            continue
+        if mapping is MappingType.BROADER and f" {name} " in mention:
+            return True
+        if mapping is MappingType.NARROWER and mention in f" {name} ":
+            return True
+    return False
+
+
 # ------------------------------------------------------------- invariants
 
 
@@ -282,6 +301,12 @@ def enforce_invariants(
         if j is None or _RELATION_MAPPING.get(j.relation) is not mapping:
             selected = None
             codes.append("PARTIAL_RELATION_TARGET_DROPPED")
+        elif _direction_conflict(mapping, request, by_uri[selected]):
+            # decision-log 2026-11-29: ~2/5 of the BROADER relations of the VietMedKG run were inverted.
+            selected = None
+            codes.append("RELATION_DIRECTION_INCONSISTENT")
+            notes.append("The mention's own words contain the target's name (or the reverse), so the direction "
+                         "given cannot hold; no relation is asserted.")
     if mapping in (MappingType.AMBIGUOUS, MappingType.COMPOSITE):
         review = True
     if mapping is MappingType.NIL:

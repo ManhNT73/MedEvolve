@@ -55,7 +55,7 @@ class EnrichmentAgentConfig(BaseModel):
     api_key_env: str = "OPENROUTER_API_KEY"
     temperature: float = Field(default=0, ge=0, le=2)
     max_output_tokens: int = Field(default=900, ge=100)
-    prompt_version: str = "enrichment-agent-v2"
+    prompt_version: str = "enrichment-agent-v3"
     request_timeout_seconds: float = Field(default=60, gt=0, le=180)
     # Model calls per mention, including SEARCH steps and one repair of an invalid answer.
     max_steps: int = Field(default=3, ge=1, le=6)
@@ -74,13 +74,18 @@ class EnrichmentAgentConfig(BaseModel):
     # OpenAI-compatible routers: sent as `reasoning_effort` (9router -> Gemini thinking level; "low" = no
     # reasoning tokens on gemini-3.8-flash, "none" is refused). None = not sent, and not in the dump/hash.
     reasoning_effort: Literal["low", "medium", "high"] | None = None
+    # OpenAI-compatible endpoints that switch reasoning on/off with `enable_thinking` (Qwen Cloud / DashScope
+    # compatible mode; probe 2026-11-28: false = no reasoning tokens on deepseek-v4.1-flash). None = not sent,
+    # and not in the dump/hash.
+    enable_thinking: bool | None = None
 
     @model_serializer(mode="wrap")
     def _omit_unset_reasoning(self, handler: Any) -> dict[str, Any]:
         # Unset = dumps (and hashes) exactly as before the field existed.
         data = handler(self)
-        if data.get("reasoning_effort") is None:
-            data.pop("reasoning_effort", None)
+        for key in ("reasoning_effort", "enable_thinking"):
+            if data.get(key) is None:
+                data.pop(key, None)
         return data
 
     @model_validator(mode="after")

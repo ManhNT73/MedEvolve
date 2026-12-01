@@ -636,6 +636,9 @@ class ProposalGenerator:
     def _resolve_mention(
         self, run: _Run, mention: Mention, alignment: AlignmentResult, proposals: list[UpdateProposal]
     ) -> MentionResolution:
+        if any(p.action is UpdateAction.REJECT and ReasonCode.AGENT_NOT_A_CONCEPT in p.decision_trace.reason_codes
+               for p in proposals):
+            return MentionResolution(None)  # names no concept: nothing to wait for
         chosen = next((p for p in proposals if p.decision_trace.features.get("agent_concept")), None)
         if chosen is not None:
             # The agent identified the mention with an existing or pending local concept (SAME_AS).
@@ -1082,6 +1085,14 @@ class ProposalGenerator:
         cand = decision.candidate
         if decision.decision == "CREATE":
             return self._create(run, ctx, payload, dedup_key, lc_ref, alignment, reason_codes=(ReasonCode.AGENT_NEW_CONCEPT,))
+        if decision.decision == "NOT_A_CONCEPT":
+            # Nothing to create: the mention is rejected; records that need it as an argument stay unresolved.
+            rejected = NonMutatingPayload(
+                item_kind="MENTION",
+                reason_detail="Enrichment agent: the surface names no concept. " + (decision.reason or ""),
+                candidate_mappings=payload.candidate_mappings,
+            )
+            return [self._emit(run, ctx.spec(UpdateAction.REJECT, rejected, reason_codes=[ReasonCode.AGENT_NOT_A_CONCEPT]))]
         if decision.decision == "REVIEW":
             suspected = cand.ref if cand is not None else (
                 concept_ref_from_key(batch["equivalent_concepts"][0]) if batch["equivalent_concepts"]

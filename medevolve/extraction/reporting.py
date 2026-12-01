@@ -13,6 +13,7 @@ from .gates import UnitRecords, canonicalize, check_semantics, merge_checks, red
 from .models import ExtractionDraft, ExtractionUnit, SupportCheck
 from .config import LoadedProfile, ExtractionProfile, EntityRegistry, RelationRegistry, QualifierRegistry
 from .repository import profile_hash
+from .salvage import keep_unverified, rejected_ids, resolve_type_conflicts, salvage_draft, supported_ids, unverified_ids
 
 
 def historical_profile(run, profile):
@@ -70,6 +71,27 @@ def replay(repository, run_id, profile):
                 raise ExtractionError("INPUT_MAPPING_INVALID")
         producer = calls[output["draft_attempt_id"]]
         response = repository.artifacts.load(producer["response_uri"])
+        if report.get("salvage"):
+            # Settled by rule (DROP_FAILED): the same cut of the same draft, every kept record supported by
+            # one of the recorded support checks.
+            salvage = report["salvage"]
+            if any(calls[i]["kind"] != "CHECK" for i in salvage["check_attempt_ids"]):
+                raise ExtractionError("TRACE_GATE_REPLAY_MISMATCH")
+            draft = None if producer["kind"] == "RULE" else ExtractionDraft.model_validate_json(response["content"])
+            records = salvage_draft(draft, verified, unit, run_id, profile, exclude=set(salvage["excluded_draft_ids"])).records
+            checks = [SupportCheck.model_validate_json(repository.artifacts.load(calls[i]["response_uri"])["content"]) for i in salvage["check_attempt_ids"]]
+            supported = set().union(*(supported_ids(c, records, verified, unit) for c in checks)) if checks else set()
+            if keep_unverified(profile):
+                # KEEP_FLAGGED: no kept record rejected by a check, and the unverified ones are the recorded list.
+                rejected = set().union(*(rejected_ids(c, records, unit) for c in checks)) if checks else set()
+                problem = any(i in rejected and i not in supported for i in records.record_ids()) or \
+                    unverified_ids(records, checks, verified, unit) != salvage.get("unverified_record_ids", [])
+            else:
+                problem = any(i not in supported for i in records.record_ids())
+            if records.model_dump() != repository.artifacts.load(output["records_uri"]) or problem:
+                raise ExtractionError("TRACE_GATE_REPLAY_MISMATCH")
+            groups.append(records)
+            continue
         draft = ExtractionDraft.model_validate(repository.artifacts.load(response["candidate_uri"])) if producer["kind"] == "REVIEW" else ExtractionDraft.model_validate_json(response["content"])
         records = canonicalize(draft, verified, unit, run_id, profile)
         check_table_rows(verified, unit, records,require_relations=profile.snapshot['runtime_version'] not in {'extraction-agent-v1','extraction-agent-v2'})
@@ -90,6 +112,8 @@ def replay(repository, run_id, profile):
         if records.model_dump() != repository.artifacts.load(output["records_uri"]) or check.model_dump() != report["semantic_verdict"]:
             raise ExtractionError("TRACE_GATE_REPLAY_MISMATCH")
         groups.append(records)
+    if profile.config.on_unresolved == "DROP_FAILED":
+        groups, _ = resolve_type_conflicts(groups)
     reduced = reduce_records(groups)
     published = UnitRecords.model_validate({name: getattr(result, name) for name in UnitRecords.model_fields})
     if reduced != published or len(groups) != result.coverage.required_units:

@@ -18,6 +18,7 @@ from .errors import ExtractionError
 from .execution import ExecutionStore
 from .gates import UnitRecords, canonicalize, check_semantics, checked_empty_reason, claim_semantics, reduce_records
 from .intake import verify_input
+from .salvage import keep_unverified, notes_for, resolve_type_conflicts, salvage_draft, settle, unverified_ids
 from .models import Coverage, ExtractionCompleted, ExtractionDraft, ExtractionResult, ExtractionUnit, GateReport, ModelMetadata, SupportCheck
 from .repository import profile_hash
 
@@ -27,6 +28,24 @@ FAILING_CODES = {"MODEL_REQUEST_INVALID", "MODEL_AUTH_FAILED", "MODEL_CREDITS_EX
 RUN_STOP_CODES = {"BUDGET_EXHAUSTED", "DEADLINE_EXCEEDED", "MODEL_OUTCOME_UNKNOWN", "INPUT_POLICY_CHANGED", "EXTRACTION_PROFILE_CHANGED", "PROVIDER_USAGE_EXCEEDS_RESERVATION"}
 # Raised by a split parent whose children are not all resolved (adaptive runtimes): not a failure of the parent.
 SPLIT_CHILDREN_IN_REVIEW = "SPLIT_CHILDREN_IN_REVIEW"
+# `on_unresolved: DROP_FAILED` settles a unit by rule for quality failures only; these are provider/account
+# state, budget, or broken inputs/state, and keep their usual handling (failure, stop, review).
+NOT_SALVAGEABLE = FAILING_CODES | RUN_STOP_CODES | {"WORKER_LEASE_STALE", SPLIT_CHILDREN_IN_REVIEW, "INPUT_MAPPING_INVALID", "CROSS_VERSION_REFERENCE", "UNIT_INVENTORY_CHANGED", "CHILD_COVERAGE_INCOMPLETE", "INPUT_SNAPSHOT_CHANGED", "ACTION_PENDING"}
+
+
+def request_payload(request) -> dict:
+    """The JSON payload of a stored request: its last user message. A backend may append its output contract
+    as a trailing system message (openai_compatible), so `messages[-1]` is not the payload. Raises
+    KeyError/TypeError/ValueError on a request without one."""
+    content = next((m["content"] for m in reversed(request["messages"]) if m.get("role") == "user"), None)
+    payload = json.loads(content)
+    if not isinstance(payload, dict):
+        raise TypeError("request payload is not an object")
+    return payload
+
+
+def salvageable(code):
+    return code not in NOT_SALVAGEABLE and (not code.startswith("MODEL_") or code == "MODEL_REFUSAL")
 
 
 class BaselineRuntime:
@@ -164,9 +183,94 @@ class BaselineRuntime:
         return attempt
 
     def _unit_problem(self, lease, unit_id, exc):
-        """Record a unit's failure as its review task (or FAILED); True when no further unit may be tried."""
+        """Record a unit's failure as its review task (or FAILED); True when no further unit may be tried.
+        With `on_unresolved: DROP_FAILED` a quality failure is settled by rule instead (`_salvage`)."""
+        try:
+            if self._salvage(lease, unit_id, exc):
+                return False
+        except ExtractionError as stop:  # the salvage's support check hit a provider/budget stop
+            if stop.code == "WORKER_LEASE_STALE":
+                raise
+            exc = stop
         self.execution.problem(lease, exc.code, unit_id=unit_id, failed=exc.code in FAILING_CODES)
         return exc.code in RUN_STOP_CODES or exc.code.startswith("MODEL_")
+
+    def _salvage(self, lease, unit_id, exc):
+        """DROP_FAILED (salvage.py, decision-log 2026-11-28): stage the unit with the records of its last draft
+        that pass every gate and have a SUPPORTED verdict (at most one extra support check, for records no
+        check of that draft judged), flagged; EMPTY_VALID when none is left. False = not settled here."""
+        verified = getattr(self, "verified", None)
+        if self.profile.config.on_unresolved != "DROP_FAILED" or not salvageable(exc.code) or verified is None:
+            return False
+        row = self.state.one("SELECT payload,checkpoint,is_split_parent,disposition FROM extraction_units WHERE run_id=? AND unit_id=?", (lease.run_id, unit_id))
+        if not row or row["is_split_parent"] or row["disposition"] != "PENDING":
+            return False
+        if self.state.one("SELECT 1 FROM extraction_actions a JOIN extraction_attempts c ON c.attempt_id=a.decision_id WHERE a.run_id=? AND a.status='PREPARED' AND c.unit_id=?", (lease.run_id, unit_id)):
+            return False
+        checkpoint = json.loads(row["checkpoint"])
+        state = checkpoint.get("adaptive", {})
+        unit = ExtractionUnit.model_validate(self.artifacts.load(state["effective_uri"])) if state.get("effective_uri") else ExtractionUnit.model_validate_json(row["payload"])
+        draft_uri, draft_id = (state.get("draft_uri"), state.get("draft_id")) if state.get("draft_uri") else (checkpoint.get("review_draft_uri"), checkpoint.get("review_draft_id"))
+        draft = ExtractionDraft.model_validate(self.artifacts.load(draft_uri)) if draft_uri else None
+        checks = self._draft_checks(lease.run_id, unit_id, draft_id) if draft is not None else []
+        result, excluded, missing = settle(draft, verified, unit, lease.run_id, self.profile, [c for _, c in checks])
+        new_check = None
+        if missing and self.backend is not None:
+            # One support check of the gate-passed records no check of this draft judged (all gate-passed
+            # records are sent, as context for the checker, as in `_check`).
+            records = salvage_draft(draft, verified, unit, lease.run_id, self.profile).records
+            view = self._view(verified, unit, state) if hasattr(self, "_view") else self._source_view(verified, unit)
+            payload = {**view, "registries": self.profile.snapshot["registries"], "record_ids": records.record_ids(), "records": records.model_dump(), "empty_reason": None, "producer_attempt_id": draft_id}
+            messages = [{"role": "system", "content": self.profile.prompts["local_support_check.v4.txt"]}, {"role": "user", "content": canonical(payload).decode()}]
+            try:
+                check, call = self._call(lease, unit, "CHECK", self.backend.body(messages, SupportCheck.model_json_schema(), "support_check"), SupportCheck)
+            except ExtractionError as error:
+                if not salvageable(error.code):
+                    raise
+            else:
+                new_check = (call, check)
+                checks.append(new_check)
+                result, excluded, _ = settle(draft, verified, unit, lease.run_id, self.profile, [c for _, c in checks])
+        records = result.records
+        kept = set(records.record_ids())
+        used = [(call, check) for call, check in checks if kept & {v.record_id for v in check.verdicts}]
+        unverified = {"unverified_record_ids": unverified_ids(records, [c for _, c in checks], verified, unit)} if keep_unverified(self.profile) else {}
+        coverage_incomplete = exc.code == "SEMANTIC_COVERAGE_UNRESOLVED" or bool(draft and draft.uncertainty_notes) or not result.table_relations_complete or any(not c.coverage_complete or c.uncertainty_notes for _, c in used)
+        salvage = {"rule": "DROP_FAILED", "trigger_code": exc.code, **({"trigger_reason_code": exc.details["reason_code"]} if exc.details.get("reason_code") else {}),
+                   "draft_attempt_id": draft_id, "excluded_draft_ids": excluded, "dropped_draft_ids": result.dropped_ids, "dropped_count": len(result.dropped_ids),
+                   "check_attempt_ids": [call for call, _ in used], "extra_check_attempt_id": new_check[0] if new_check else None,
+                   "records_dropped": bool(result.dropped_ids), "coverage_incomplete": coverage_incomplete, "empty": not kept, **unverified}
+        rule_attempt = self._rule_attempt(lease, unit_id, salvage) if not draft_id or not used else None
+        self._stage_unit(lease, unit, records, draft_id or rule_attempt, used[-1][0] if used else rule_attempt, None, salvage=salvage)
+        with self.state.transaction():
+            self.state.audit("extraction", "UNIT_SETTLED_BY_RULE", details={"extraction_run_id": lease.run_id, "unit_id": unit_id, **{k: v for k, v in salvage.items() if k not in {"dropped_draft_ids", "excluded_draft_ids"}}})
+        return True
+
+    def _draft_checks(self, run_id, unit_id, draft_id):
+        """Validated support checks of this unit that judged exactly this draft (`producer_attempt_id`)."""
+        found = []
+        for row in self.state.rows("SELECT attempt_id,request_uri,response_uri FROM extraction_attempts WHERE run_id=? AND unit_id=? AND kind='CHECK' AND status='VALIDATED' AND response_uri IS NOT NULL ORDER BY attempt_no", (run_id, unit_id)):
+            try:
+                payload = request_payload(self.artifacts.load(row["request_uri"]))
+                if payload.get("producer_attempt_id") != draft_id:
+                    continue
+                found.append((row["attempt_id"], SupportCheck.model_validate_json(self.artifacts.load(row["response_uri"])["content"])))
+            except (KeyError, TypeError, ValueError):
+                continue
+        return found
+
+    def _rule_attempt(self, lease, unit_id, salvage):
+        """A non-model attempt standing for the rule decision where no draft/check attempt can (kind RULE: no
+        call, no cost, outside budgets and reuse, like a reviewer's REVIEW attempt)."""
+        attempt = uid("ext_call")
+        body = {"rule": "DROP_FAILED", "unit_id": unit_id, "trigger_code": salvage["trigger_code"]}
+        request_uri = self.artifacts.json(body)
+        response_uri = self.artifacts.json({"test_double": True, "rule": "DROP_FAILED", "salvage": salvage})
+        with self.state.transaction():
+            self.execution.assert_current(lease)
+            number = self.state.one("SELECT COALESCE(MAX(attempt_no),0)+1 AS n FROM extraction_attempts WHERE unit_id=?", (unit_id,))["n"]
+            self.state.db.execute("INSERT INTO extraction_attempts(attempt_id,run_id,unit_id,attempt_no,request_hash,request_uri,response_uri,status,reserved_tokens,reserved_cost,created_at,kind,accounting_status) VALUES(?,?,?,?,?,?,?,'VALIDATED',0,0,?,'RULE','SETTLED')", (attempt, lease.run_id, unit_id, number, digest(body), request_uri, response_uri, self.repository.clock()))
+        return attempt
 
     def _source_view(self, verified, unit):
         from .context import range_id
@@ -187,8 +291,8 @@ class BaselineRuntime:
         prompts = self.profile.prompts
         view = self._source_view(verified, unit)
         payload = {"task_mode": "TEXT_DIRECT", **view, "registries": self.profile.snapshot["registries"], "examples": json.loads(prompts["examples.v2.json"])}
-        messages = [{"role": "system", "content": prompts["direct.v1.txt"]}, {"role": "user", "content": canonical(payload).decode()}]
-        draft, draft_id = self._call(lease, unit, "EXTRACT", self.backend.body(messages, ExtractionDraft.model_json_schema(), "extraction_draft"), ExtractionDraft)
+        messages = [{"role": "system", "content": prompts["direct.v2.txt"]}, {"role": "user", "content": canonical(payload).decode()}]
+        draft, draft_id = self._call(lease, unit, "EXTRACT", self.backend.body(messages, self.profile.draft_schema(), "extraction_draft"), ExtractionDraft)
         review_draft_uri = self.artifacts.json(draft.model_dump())
         with self.state.transaction():
             self.execution.assert_current(lease)
@@ -197,15 +301,15 @@ class BaselineRuntime:
         records = canonicalize(draft, verified, unit, lease.run_id, self.profile, notes=notes)
         check_assertions(records, verified, self.profile.rules)
         check_payload = {**view, "registries": self.profile.snapshot["registries"], "record_ids": records.record_ids(), "records": records.model_dump(), "empty_reason": checked_empty_reason(draft, records)}
-        check_messages = [{"role": "system", "content": prompts["local_support_check.v3.txt"]}, {"role": "user", "content": canonical(check_payload).decode()}]
+        check_messages = [{"role": "system", "content": prompts["local_support_check.v4.txt"]}, {"role": "user", "content": canonical(check_payload).decode()}]
         check, check_id = self._call(lease, unit, "CHECK", self.backend.body(check_messages, SupportCheck.model_json_schema(), "support_check"), SupportCheck)
         check_semantics(check, records, verified, unit)
         self._stage_unit(lease, unit, records, draft_id, check_id, check, field_path_rewrites=notes)
 
-    def _stage_unit(self, lease, unit, records, draft_id, check_id, check, *, action=None, adaptive=None, observation=None, field_path_rewrites=None):
+    def _stage_unit(self, lease, unit, records, draft_id, check_id, check, *, action=None, adaptive=None, observation=None, field_path_rewrites=None, salvage=None):
         records_uri = self.artifacts.json(records.model_dump())
         rewrites = field_path_rewrites if field_path_rewrites is not None else (adaptive or {}).get("field_path_rewrites")
-        report_uri = self.artifacts.json({"status": "PASS", "unit_id": unit.unit_id, "unit_uri": self.artifacts.json(unit.model_dump()), "draft_attempt_id": draft_id, "check_attempt_id": check_id, "semantic_verdict": check.model_dump(), **({"field_path_rewrites": rewrites} if rewrites else {}), **({"check_attempt_ids": parts} if (parts := (adaptive or {}).get("check_parts")) else {})})
+        report_uri = self.artifacts.json({"status": "PASS", "unit_id": unit.unit_id, "unit_uri": self.artifacts.json(unit.model_dump()), "draft_attempt_id": draft_id, "check_attempt_id": check_id, "semantic_verdict": check.model_dump() if check is not None else None, **({"field_path_rewrites": rewrites} if rewrites else {}), **({"check_attempt_ids": parts} if (parts := (adaptive or {}).get("check_parts")) else {}), **({"salvage": salvage} if salvage else {})})
         with self.state.transaction():
             self.execution.assert_current(lease)
             self.state.db.execute("INSERT INTO extraction_unit_outputs(unit_id,run_id,records_uri,gate_report_uri,draft_attempt_id,check_attempt_id) VALUES(?,?,?,?,?,?)", (unit.unit_id, lease.run_id, records_uri, report_uri, draft_id, check_id))
@@ -241,14 +345,19 @@ class BaselineRuntime:
             raise ExtractionError("ACTION_PENDING")
         if {r["unit_id"] for r in outputs} != {r["unit_id"] for r in rows}:
             raise ExtractionError("COVERAGE_INCOMPLETE")
-        records = reduce_records([UnitRecords.model_validate(self.artifacts.load(r["records_uri"])) for r in outputs])
+        groups = [UnitRecords.model_validate(self.artifacts.load(r["records_uri"])) for r in outputs]
+        conflicts = []
+        if self.profile.config.on_unresolved == "DROP_FAILED":
+            # Two units typed one occurrence differently: the occurrence is dropped, not sent to review.
+            groups, conflicts = resolve_type_conflicts(groups)
+        records = reduce_records(groups)
         calls = self.state.rows("SELECT attempt_id,kind,request_hash,request_uri,response_uri,status,usage,accounting_status,accounted_tokens,accounted_cost FROM extraction_attempts WHERE run_id=? ORDER BY attempt_no,attempt_id", (lease.run_id,))
         source_state = self._source_state(verified.event.document_version_id)
         actions = self.state.rows("SELECT * FROM extraction_actions WHERE run_id=? ORDER BY created_at,action_id", (lease.run_id,))
-        trace_uri = self.artifacts.json({"extraction_run_id": lease.run_id, "preflight_uri": self.preflight_uri, "source_state": source_state, "calls": calls, "actions": actions, "units": all_rows, "unit_outputs": outputs, "profile_snapshot": self.profile.snapshot, "budget": self.budget.snapshot(lease.run_id)})
+        trace_uri = self.artifacts.json({"extraction_run_id": lease.run_id, "preflight_uri": self.preflight_uri, "source_state": source_state, "calls": calls, "actions": actions, "units": all_rows, "unit_outputs": outputs, "profile_snapshot": self.profile.snapshot, "budget": self.budget.snapshot(lease.run_id), **({"type_conflicts_dropped": [list(c) for c in conflicts]} if conflicts else {})})
         coverage = Coverage(required_units=len(rows), passed_units=sum(r["disposition"] == "PASSED" for r in rows), empty_valid_units=sum(r["disposition"] == "EMPTY_VALID" for r in rows), unresolved_units=0)
         backend, prompts = self.profile.config.backend, self.profile.prompts
-        result = ExtractionResult(extraction_run_id=lease.run_id, document_version_id=verified.event.document_version_id, source_id=verified.event.source_id, language=verified.event.language, input_manifest_hash=verified.manifest_hash, chunk_manifest_hash=verified.chunk_manifest_hash, extraction_profile_hash=run["profile_hash"], source_currentness="REMOVED" if source_state["removed_at"] else "CURRENT" if source_state["current_version_id"] == verified.event.document_version_id else "SUPERSEDED", **records.model_dump(), coverage=coverage, gate_report=GateReport(status="PASS"), uncertainty_notes=self._review_notes(outputs), model_metadata=ModelMetadata(provider=backend.provider, model_id=backend.model_id, model_revision=backend.revision, prompt_hash=digest({name: text for name,text in prompts.items() if name.endswith('.txt')}), examples_hash=digest(prompts["examples.v2.json"]), schema_hash=digest(ExtractionResult.model_json_schema()), registry_hash=self.profile.registry_hash, parameters={"temperature": backend.temperature, "max_output_tokens": backend.max_output_tokens}, tool_versions={"runtime": self.profile.snapshot["runtime_version"], "execution_variant":run["variant"], "grounding": "exact-source-map-v1"}, trace_uri=trace_uri))
+        result = ExtractionResult(extraction_run_id=lease.run_id, document_version_id=verified.event.document_version_id, source_id=verified.event.source_id, language=verified.event.language, input_manifest_hash=verified.manifest_hash, chunk_manifest_hash=verified.chunk_manifest_hash, extraction_profile_hash=run["profile_hash"], source_currentness="REMOVED" if source_state["removed_at"] else "CURRENT" if source_state["current_version_id"] == verified.event.document_version_id else "SUPERSEDED", **records.model_dump(), coverage=coverage, gate_report=GateReport(status="PASS"), uncertainty_notes=self._review_notes(outputs) + [f"TYPE_CONFLICT_DROPPED:{start}-{end}" for start, end in conflicts], model_metadata=ModelMetadata(provider=backend.provider, model_id=backend.model_id, model_revision=backend.revision, prompt_hash=digest({name: text for name,text in prompts.items() if name.endswith('.txt')}), examples_hash=digest(prompts["examples.v2.json"]), schema_hash=digest(ExtractionResult.model_json_schema()), registry_hash=self.profile.registry_hash, parameters={"temperature": backend.temperature, "max_output_tokens": backend.max_output_tokens}, tool_versions={"runtime": self.profile.snapshot["runtime_version"], "execution_variant":run["variant"], "grounding": "exact-source-map-v1"}, trace_uri=trace_uri))
         uri = self.artifacts.json(result.model_dump())
         event = self._completed_event(result, uri, self.repository.clock())
         validate_completed(event.model_dump(), self.artifacts, verified, self.profile, variant=run["variant"])
@@ -279,7 +388,10 @@ class BaselineRuntime:
         """Rule warnings a reviewer kept in a correction stay visible in the published result."""
         notes = []
         for output in outputs:
-            review = self.artifacts.load(output["gate_report_uri"]).get("human_review")
+            report = self.artifacts.load(output["gate_report_uri"])
+            if report.get("salvage"):
+                notes.extend(notes_for(output["unit_id"], report["salvage"]))
+            review = report.get("human_review")
             for warning in (review or {}).get("warnings", []):
                 notes.append(f"REVIEWER_KEPT_DESPITE_RULE:{warning['code']}:{warning['claim_id']}")
         return notes
@@ -334,6 +446,7 @@ class BaselineRuntime:
             verified = verify_input(self.state, self.artifacts, json.loads(run["input_snapshot"])["event"], self.profile)
             if (verified.manifest_hash, verified.chunk_manifest_hash, verified.source_policy_hash) != (run["input_manifest_hash"], run["chunk_manifest_hash"], run["source_policy_hash"]):
                 raise ExtractionError("INPUT_SNAPSHOT_CHANGED")
+            self.verified = verified
             rows = self.repository.units(run_id)
             self._validate_inventory(verified, rows, run)
             checkpoint = json.loads(run["checkpoint"])

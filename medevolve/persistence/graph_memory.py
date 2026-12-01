@@ -129,14 +129,15 @@ def _ref(raw: Any) -> Ref:
 
 
 class FrozenProps(dict):  # type: ignore[type-arg]
-    """Properties of an official MeSH node/edge. The official layer is shared between graph states
-    (copies, history, snapshots), so its entries are never edited in place: a MeSH import replaces
-    the entry (`GraphState.apply`, or item assignment on `nodes`/`edges`), which copies the layer."""
+    """Properties of a node/edge shared between graph states (copies, history, snapshots), so never
+    edited in place. Official MeSH entries are always frozen: a MeSH import replaces the entry
+    (`GraphState.apply`, or item assignment on `nodes`/`edges`), which copies the layer. Local entries
+    are frozen when a state is copied (copy on write per entry): a write replaces the entry."""
 
     __slots__ = ()
 
     def _read_only(self, *args: Any, **kwargs: Any) -> Any:
-        raise TypeError("official MeSH properties are read-only; replace the entry (MeSH import job)")
+        raise TypeError("shared graph properties are read-only; replace the entry (GraphState.apply)")
 
     __setitem__ = __delitem__ = _read_only
     update = pop = popitem = clear = setdefault = __ior__ = _read_only  # type: ignore[assignment]
@@ -173,25 +174,60 @@ class _LayerItems(ItemsView):  # type: ignore[type-arg]
         yield from layer.local.items()
 
 
+class _EntryCache:
+    """Values derived from one frozen entry (fixture items, snapshot views), keyed by the entry's identity.
+
+    Frozen entries (`FrozenProps`) are never edited, so a value derived from one stays valid for as long
+    as the entry is in use; a write replaces the entry (new identity). Shared by every copy of a layer,
+    so a snapshot of revision r+1 rebuilds only what changed since r (a seeded local layer of ~200k
+    entries took ~15 s per snapshot otherwise). The cache holds the entry, so its id is never reused."""
+
+    __slots__ = ("items", "views")
+
+    def __init__(self) -> None:
+        self.items: dict[int, tuple[Any, Any]] = {}
+        self.views: dict[int, tuple[Any, Any]] = {}
+
+    @staticmethod
+    def get(table: dict[int, tuple[Any, Any]], entry: Any, build: Callable[[], Any]) -> Any:
+        hit = table.get(id(entry))
+        if hit is not None and hit[0] is entry:
+            return hit[1]
+        value = build()
+        table[id(entry)] = (entry, value)
+        return value
+
+
 class _Layer(MutableMapping):  # type: ignore[type-arg]
     """Nodes (or edges) of a graph state: official MeSH entries + local entries, routed by label/type.
 
     The official dict is shared by every copy until one of them writes an official entry (copy on
-    write); local entries are deep-copied per state, as before. `version` changes with the official
-    content, so readers can cache what they derive from it (MeSH is ~1M entries with SCRs).
+    write). `version` changes with the official content, so readers can cache what they derive from it
+    (MeSH is ~1M entries with SCRs). The local dict is copied shallowly per state and its entries are
+    frozen on a fork, so the copies share them until one replaces an entry (a seeded local layer such as
+    an imported KG is ~200k entries; a deep copy per commit/snapshot took ~20 s).
     """
 
     def __init__(self, is_official: Any, official: dict[Any, FrozenProps] | None = None,
-                 local: dict[Any, dict[str, Any]] | None = None, *, version: _Version | None = None):
+                 local: dict[Any, dict[str, Any]] | None = None, *, version: _Version | None = None,
+                 entry_cache: _EntryCache | None = None):
         self._is_official = is_official
         self._owned = official is None
         self.official: dict[Any, FrozenProps] = {} if official is None else official
         self.local: dict[Any, dict[str, Any]] = {} if local is None else local
         self.version = version or _Version()
+        self.entry_cache = entry_cache or _EntryCache()
 
     def fork(self) -> _Layer:
         self._owned = False  # both sides now share `official`: either one copies it before writing
-        return _Layer(self._is_official, self.official, copy.deepcopy(self.local), version=self.version)
+        self._freeze_local()  # ... and every local entry: a write replaces it (GraphState.apply)
+        return _Layer(self._is_official, self.official, dict(self.local), version=self.version,
+                      entry_cache=self.entry_cache)
+
+    def _freeze_local(self) -> None:
+        local = self.local
+        for key in [k for k, props in local.items() if type(props) is not FrozenProps]:
+            local[key] = FrozenProps(local[key])
 
     def _own_official(self) -> None:
         if not self._owned:
@@ -425,68 +461,55 @@ class GraphState:
         return [{"mesh_uri": nid, "terms": sorted(terms_of.get(nid, []), key=lambda t: (t["lang"], t["label"]))}
                 for nid in records]
 
-    def to_fixture(self, *, visible_only: bool = True, include_mesh: bool = True) -> dict[str, Any]:
-        """The KG snapshot fixture format of `InMemoryKGSnapshot` (what modules 3–5 read)."""
+    def denotes_of(self, *, visible_only: bool = True) -> dict[str, list[str]]:
+        """Term id -> ids its (visible) DENOTES edges point to (one pass over the local edges; a scan
+        per term grew with the layer)."""
+        denotes_of: dict[str, list[str]] = {}
+        term_label, denotes_type = NodeLabel.LEXICAL_TERM.value, EdgeType.DENOTES.value
+        for (etype, src, tgt), eprops in self.edges.local.items():
+            if etype == denotes_type and src[0] == term_label and (not visible_only or _shown(eprops)):
+                denotes_of.setdefault(src[1], []).append(tgt[1])
+        return denotes_of
+
+    def to_fixture(self, *, visible_only: bool = True, include_mesh: bool = True,
+                   reuse_items: bool = False, denotes_of: dict[str, list[str]] | None = None) -> dict[str, Any]:
+        """The KG snapshot fixture format of `InMemoryKGSnapshot` (what modules 3–5 read).
+
+        `reuse_items` (internal, `GraphSnapshot`): items derived from frozen entries are cached and
+        shared between calls, so the caller must not modify them. `denotes_of`: a precomputed
+        `self.denotes_of(visible_only=...)`."""
 
         def shown(props: dict[str, Any]) -> bool:
             return not visible_only or props.get("record_status", RecordStatus.ACTIVE.value) in VISIBLE_STATUSES
 
+        cache = self.nodes.entry_cache.items
+
+        def item(props: dict[str, Any], build: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+            if reuse_items and type(props) is FrozenProps:
+                return _EntryCache.get(cache, props, build)
+            return build()
+
+        wanted = {NodeLabel.LOCAL_CONCEPT.value, NodeLabel.LEXICAL_TERM.value, NodeLabel.DESCRIPTION.value,
+                  NodeLabel.MEDICAL_CLAIM.value}
+        by_label: dict[str, list[tuple[str, dict[str, Any]]]] = {label: [] for label in wanted}
+        for (label, nid), props in self.nodes.local.items():
+            if label in wanted:
+                by_label[label].append((nid, props))
+        for entries in by_label.values():
+            entries.sort(key=lambda e: e[0])
+        if denotes_of is None:
+            denotes_of = self.denotes_of(visible_only=visible_only)
+
         mesh_records = self.mesh_records_fixture(visible_only=visible_only) if include_mesh else []
-        local_concepts = [
-            {
-                "local_concept_id": key.id,
-                "preferred_label": props["preferred_label"],
-                "language": props["language"],
-                "status": props.get("status", "PROVISIONAL"),
-                **({"entity_type": props["entity_type"]} if props.get("entity_type") else {}),
-            }
-            for key, props in sorted(self.iter_nodes(NodeLabel.LOCAL_CONCEPT), key=lambda kv: kv[0].id)
-            if shown(props)
-        ]
-        lexical_terms = []
-        for key, props in sorted(self.iter_nodes(NodeLabel.LEXICAL_TERM), key=lambda kv: kv[0].id):
-            if not shown(props):
-                continue
-            denotes = sorted(
-                e.target.id for e, eprops in self.iter_edges(types=[EdgeType.DENOTES], source=key) if shown(eprops)
-            )
-            lexical_terms.append(
-                {
-                    "term_id": key.id,
-                    "surface": props["surface"],
-                    "lang": props["language"],
-                    "term_type": props.get("term_type", "SYNONYM"),
-                    "denotes": denotes,
-                    "evidence_ids": sorted(props.get("evidence_ids", [])),
-                }
-            )
-        descriptions = [
-            {
-                "description_id": key.id,
-                "target": _ref(props["target_ref"]).id,
-                "text": props["text"],
-                "lang": props["language"],
-                "description_type": props.get("description_type", "GENERAL"),
-                "evidence_ids": sorted(props.get("evidence_ids", [])),
-            }
-            for key, props in sorted(self.iter_nodes(NodeLabel.DESCRIPTION), key=lambda kv: kv[0].id)
-            if shown(props)
-        ]
-        claims = [
-            {
-                "claim_id": key.id,
-                "subject": _ref(props["subject_ref"]).id,
-                "predicate": props["predicate"],
-                "object": _ref(props["object_ref"]).id,
-                "polarity": props.get("polarity", "POSITIVE"),
-                "modality": props.get("modality", "ASSERTED"),
-                "qualifiers": props.get("qualifiers", []),
-                "evidence_ids": sorted(props.get("evidence_ids", [])),
-                **({"lang": props["language"]} if props.get("language") else {}),
-            }
-            for key, props in sorted(self.iter_nodes(NodeLabel.MEDICAL_CLAIM), key=lambda kv: kv[0].id)
-            if shown(props)
-        ]
+        concepts = by_label[NodeLabel.LOCAL_CONCEPT.value]
+        local_concepts = [item(props, lambda nid=nid, props=props: _concept_item(nid, props))
+                          for nid, props in concepts if shown(props)]
+        lexical_terms = [_term_item(nid, props, denotes_of.get(nid, []))
+                         for nid, props in by_label[NodeLabel.LEXICAL_TERM.value] if shown(props)]
+        descriptions = [item(props, lambda nid=nid, props=props: _description_item(nid, props))
+                        for nid, props in by_label[NodeLabel.DESCRIPTION.value] if shown(props)]
+        claims = [item(props, lambda nid=nid, props=props: _claim_item(nid, props))
+                  for nid, props in by_label[NodeLabel.MEDICAL_CLAIM.value] if shown(props)]
         out: dict[str, Any] = {
             "revision": self.revision,
             "mesh_snapshot_id": self.mesh_snapshot_id,
@@ -497,20 +520,15 @@ class GraphState:
             "claims": claims,
         }
         relations = [
-            {
-                "source": ekey.source.id,
-                "relation": props["relation"],
-                "target": ekey.target.id,
-                "evidence_ids": sorted(props.get("evidence_ids", [])),
-            }
+            _relation_item(ekey.key(), props)
             for ekey, props in sorted(self.iter_edges(types=[EdgeType.CONCEPT_RELATION]), key=lambda kv: kv[0].key())
             if shown(props)
         ]
         if relations:
             out["concept_relations"] = relations
         redirects = [
-            {"from": key.id, "to": props["merged_into"]}
-            for key, props in sorted(self.iter_nodes(NodeLabel.LOCAL_CONCEPT), key=lambda kv: kv[0].id)
+            {"from": nid, "to": props["merged_into"]}
+            for nid, props in concepts
             if props.get("record_status") == RecordStatus.MERGED and props.get("merged_into")
         ]
         if redirects:
@@ -628,6 +646,68 @@ def official_cached(state: GraphState, name: str, build: Callable[[], Any]) -> A
     return value
 
 
+# ------------------------------------------------------------------ fixture items (one per entry)
+
+
+def _shown(props: dict[str, Any]) -> bool:
+    return props.get("record_status", RecordStatus.ACTIVE.value) in VISIBLE_STATUSES
+
+
+def _concept_item(nid: str, props: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "local_concept_id": nid,
+        "preferred_label": props["preferred_label"],
+        "language": props["language"],
+        "status": props.get("status", "PROVISIONAL"),
+        **({"entity_type": props["entity_type"]} if props.get("entity_type") else {}),
+    }
+
+
+def _term_item(nid: str, props: dict[str, Any], denotes: list[str]) -> dict[str, Any]:
+    return {
+        "term_id": nid,
+        "surface": props["surface"],
+        "lang": props["language"],
+        "term_type": props.get("term_type", "SYNONYM"),
+        "denotes": sorted(denotes),
+        "evidence_ids": sorted(props.get("evidence_ids", [])),
+    }
+
+
+def _description_item(nid: str, props: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "description_id": nid,
+        "target": _ref(props["target_ref"]).id,
+        "text": props["text"],
+        "lang": props["language"],
+        "description_type": props.get("description_type", "GENERAL"),
+        "evidence_ids": sorted(props.get("evidence_ids", [])),
+    }
+
+
+def _claim_item(nid: str, props: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "claim_id": nid,
+        "subject": _ref(props["subject_ref"]).id,
+        "predicate": props["predicate"],
+        "object": _ref(props["object_ref"]).id,
+        "polarity": props.get("polarity", "POSITIVE"),
+        "modality": props.get("modality", "ASSERTED"),
+        "qualifiers": props.get("qualifiers", []),
+        "evidence_ids": sorted(props.get("evidence_ids", [])),
+        **({"lang": props["language"]} if props.get("language") else {}),
+    }
+
+
+def _relation_item(key: EdgeId, props: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "source": key[1][1],
+        "relation": props["relation"],
+        "target": key[2][1],
+        "evidence_ids": sorted(props.get("evidence_ids", [])),
+    }
+
+
 # ------------------------------------------------------------------ snapshot reader
 
 
@@ -637,8 +717,99 @@ class GraphSnapshot(InMemoryKGSnapshot):
     def __init__(self, state: GraphState):
         official = official_cached(state, "kg_official_index",
                                    lambda: OfficialIndex.from_mesh_records(state.mesh_records_fixture(visible_only=True)))
-        super().__init__(state.to_fixture(visible_only=True, include_mesh=False), official=official)
+        denotes_of = state.denotes_of(visible_only=True)
+        super().__init__(state.to_fixture(visible_only=True, include_mesh=False, reuse_items=True, denotes_of=denotes_of),
+                         official=official, memo=state.nodes.entry_cache.views)
         self.state = state
+        # For `advance` (shared between snapshots, copied before a change): term id -> visible DENOTES
+        # targets, and source concept key -> keys of its CONCEPT_RELATION edges (any status).
+        self._denotes_of = denotes_of
+        relation_t = EdgeType.CONCEPT_RELATION.value
+        self._relation_edges: dict[NodeId, frozenset[EdgeId]] = {}
+        grouped: dict[NodeId, set[EdgeId]] = {}
+        for key in state.edges.local:
+            if key[0] == relation_t:
+                grouped.setdefault(key[1], set()).add(key)
+        self._relation_edges = {src: frozenset(keys) for src, keys in grouped.items()}
+
+    @classmethod
+    def advance(cls, prev: GraphSnapshot, state: GraphState, ops: Iterable[PatchOp]) -> GraphSnapshot:
+        """The snapshot of `state` (= `prev.state` after `ops`), re-deriving only the entries the ops wrote.
+
+        Equal (`index_state`) to `GraphSnapshot(state)`; `CycleRunner` checks that once per cycle. An
+        official write (MeSH import) rebuilds the whole snapshot."""
+        nodes: set[NodeId] = set()
+        edges: set[EdgeId] = set()
+        for op in ops:
+            if op.node is not None:
+                nodes.add(op.node.key())
+            elif op.edge is not None:
+                edges.add(op.edge.key())
+        if (any(_official_node(k) for k in nodes) or any(_official_edge(k) for k in edges)
+                or prev.state.official_token != state.official_token):
+            return cls(state)
+        concept_l, term_l = NodeLabel.LOCAL_CONCEPT.value, NodeLabel.LEXICAL_TERM.value
+        desc_l, claim_l = NodeLabel.DESCRIPTION.value, NodeLabel.MEDICAL_CLAIM.value
+        denotes_t, relation_t = EdgeType.DENOTES.value, EdgeType.CONCEPT_RELATION.value
+
+        denotes_of = prev._denotes_of
+        touched_terms = {nid for (label, nid) in nodes if label == term_l}
+        denotes_edges = sorted(k for k in edges if k[0] == denotes_t and k[1][0] == term_l)
+        if denotes_edges:
+            denotes_of = dict(denotes_of)
+            for key in denotes_edges:
+                term, target = key[1][1], key[2][1]
+                current = [t for t in denotes_of.get(term, []) if t != target]
+                props = state.edges.local.get(key)
+                if props is not None and _shown(props):
+                    current.append(target)  # order does not matter: the item sorts it
+                if current:
+                    denotes_of[term] = current
+                else:
+                    denotes_of.pop(term, None)
+                touched_terms.add(term)
+
+        def item_or_none(label: str, nid: str, build: Callable[[str, dict[str, Any]], dict[str, Any]]) -> dict[str, Any] | None:
+            props = state.nodes.local.get((label, nid))
+            return build(nid, props) if props is not None and _shown(props) else None
+
+        concepts: dict[str, dict[str, Any] | None] = {}
+        redirects: dict[str, str | None] = {}
+        descriptions: dict[str, dict[str, Any] | None] = {}
+        claims: dict[str, dict[str, Any] | None] = {}
+        for label, nid in sorted(nodes):
+            if label == concept_l:
+                concepts[nid] = item_or_none(label, nid, _concept_item)
+                props = state.nodes.local.get((label, nid)) or {}
+                merged = props.get("record_status") == RecordStatus.MERGED and props.get("merged_into")
+                redirects[nid] = props["merged_into"] if merged else None
+            elif label == desc_l:
+                descriptions[nid] = item_or_none(label, nid, _description_item)
+            elif label == claim_l:
+                claims[nid] = item_or_none(label, nid, _claim_item)
+        terms = {nid: item_or_none(term_l, nid, lambda n, p: _term_item(n, p, denotes_of.get(n, [])))
+                 for nid in sorted(touched_terms)}
+
+        relation_edges = prev._relation_edges
+        relations: dict[Ref, list[dict[str, Any]]] = {}
+        touched_sources = sorted({k[1] for k in edges if k[0] == relation_t})
+        if touched_sources:
+            relation_edges = dict(relation_edges)
+            for key in edges:
+                if key[0] == relation_t:
+                    relation_edges[key[1]] = relation_edges.get(key[1], frozenset()) | {key}
+            for source in touched_sources:
+                relations[concept_ref_from_uri(source[1])] = [
+                    _relation_item(k, props) for k in sorted(relation_edges[source])
+                    if (props := state.edges.local.get(k)) is not None and _shown(props)]
+
+        new = prev.patched(revision=state.revision, concepts=concepts, terms=terms, descriptions=descriptions,
+                           claims=claims, relations=relations, redirects=redirects)
+        new.__class__ = cls
+        new.state = state  # type: ignore[attr-defined]
+        new._denotes_of = denotes_of  # type: ignore[attr-defined]
+        new._relation_edges = relation_edges  # type: ignore[attr-defined]
+        return new  # type: ignore[return-value]
 
     def node(self, ref: Ref) -> dict[str, Any] | None:
         props = self.state.node(node_key_for(ref))

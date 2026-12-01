@@ -1,3 +1,4 @@
+# --- Python / build ---------------------------------------------------------
 .venv/
 __pycache__/
 *.py[cod]
@@ -5,12 +6,47 @@ __pycache__/
 .pytest_cache/
 build/
 dist/
-out/
-data/
+
+# --- Secrets ----------------------------------------------------------------
 .env
-configs/local.yaml
+.env.*
+
+# --- Run data: stores, outputs, caches, review files ------------------------
+/out/
+/data/
+/review/
+*.sqlite
+*.sqlite3
+*.db
+*.log
+
+# --- Tests, evaluation material and their tooling ---------------------------
+/tests/
+/evaluation/
+/.github/
+scripts/build_cycle_demo.py
+
+# --- Docs, spec, paper (kept locally only) ----------------------------------
+/docs/
+/schemas/
+MedEvolve_Pipeline_Implementation_Spec_v1.0.md
 CLAUDE.md
-917127943_1473746481558339_4034439069681110766_n.png
 sigconf.tex
-docs/paper-alignment.md
-docs/local-layer-design.md
+*.png
+
+# --- Configs: only the base set is tracked -----------------------------------
+# Tracked: experiment.yaml, {alignment,enrichment,evolution,validation}_policy.yaml,
+# {enrichment,validation}_policy.agent.yaml, extraction/medical-vi-zh-v1.yaml + *.v1 registries,
+# source_registry.yaml, source_adapters/.
+# Ignored: per-provider / per-run variants and evaluation configs.
+configs/local.yaml
+configs/*.local.yaml
+configs/*.9router.yaml
+configs/*.subagent.yaml
+configs/*.qwencloud*.yaml
+configs/*.bio.yaml
+configs/coverage_eval*.yaml
+configs/triple_quality_eval*.yaml
+configs/extraction/medical-vi-zh-*.yaml
+!configs/extraction/medical-vi-zh-v1.yaml
+configs/extraction/*.v2.yaml

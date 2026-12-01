@@ -43,6 +43,25 @@ def normalize_field_path(path):
     return value, value != path
 
 
+# A mention is a term naming one concept (prompts direct.v2 / mentions.v2 / local_support_check.v4). A quote
+# with clause punctuation, a list separator, or more words than a term has is a clause, not a term: the
+# 2026-11-28 VietMedKG run turned "Bữa ăn cuối nên cách giấc ngủ từ 2 đến 3 giờ" into a local concept
+# (decision-log 2026-11-29). Only clear cases are refused here; vague phrases are the checker's job.
+MAX_TERM_WORDS = 10      # space-delimited scripts (vi): syllables
+MAX_TERM_CHARS_CJK = 20  # zh: no spaces between words
+_CLAUSE_PUNCT = re.compile(r"[;!?；！？。，、]|[,.:](?:\s|$)")
+
+
+def term_problem(surface, language):
+    """Why a mention quote cannot be a term, or None."""
+    text = surface.strip()
+    if _CLAUSE_PUNCT.search(text):
+        return "CLAUSE_PUNCTUATION"
+    if " " in text:
+        return "TOO_MANY_WORDS" if len(text.split()) > MAX_TERM_WORDS else None
+    return "TOO_LONG" if language == "zh" and len(text) > MAX_TERM_CHARS_CJK else None
+
+
 def _failure(record_kind, record_id, exc):
     return {"record_kind": record_kind, "record_id": record_id, "code": exc.code, **({"details": exc.details} if exc.details else {})}
 
@@ -80,6 +99,9 @@ def canonicalize(draft, verified, unit, run_id, profile, *, notes=None, id_map=N
         try:
             if item.entity_type not in profile.entities.eligible_types or item.language not in profile.config.supported_languages:
                 raise ExtractionError("TYPE_CONFLICT", details={"entity_type": item.entity_type, "language": item.language})
+            if (problem := term_problem(item.source.quote, item.language)) is not None:
+                raise ExtractionError("MENTION_NOT_A_TERM", details={"reason": problem, "max_words": MAX_TERM_WORDS,
+                                                                     "hint": "quote the shortest noun phrase naming one concept, or drop the mention"})
             ev = span(item.source)
         except ExtractionError as exc:
             failed_mentions.add(item.mention_id)
@@ -133,11 +155,15 @@ def error_record_ids(details):
 
 def _claim(item, verified, run_id, profile, span, mention_ref, notes):
     subject, obj = mention_ref(item.subject_mention_id), mention_ref(item.object_mention_id)
-    if not profile.permits_pair(item.predicate, subject.entity_type, obj.entity_type):
+    # direction_normalization INVERSE_TYPE_PAIR: a DIRECTED claim valid only reversed is turned around below.
+    inverted = profile.inverse_pair_permitted(item.predicate, subject.entity_type, obj.entity_type)
+    if not inverted and not profile.permits_pair(item.predicate, subject.entity_type, obj.entity_type):
         raise ExtractionError("RELATION_TYPE_INVALID", details={"predicate": item.predicate, "subject_entity_type": subject.entity_type, "object_entity_type": obj.entity_type})
     if item.polarity == "UNDETERMINED" or item.modality == "UNDETERMINED" or item.author_stance == "UNRESOLVED":
         raise ExtractionError("ASSERTION_UNRESOLVED", details={"polarity": item.polarity, "modality": item.modality, "author_stance": item.author_stance})
-    swapped = profile.relations.relations[item.predicate].direction == "SYMMETRIC" and subject.mention_id > obj.mention_id
+    swapped = inverted or (profile.relations.relations[item.predicate].direction == "SYMMETRIC" and subject.mention_id > obj.mention_id)
+    direction_note = [{"code": "DIRECTION_NORMALIZED", "claim_id": item.claim_id, "predicate": item.predicate,
+                       "from": [subject.entity_type, obj.entity_type], "to": [obj.entity_type, subject.entity_type]}] if inverted else []
     if swapped:
         subject, obj = obj, subject
     indexed_qualifiers = []
@@ -180,7 +206,7 @@ def _claim(item, verified, run_id, profile, span, mention_ref, notes):
     claim = ClaimCandidate(claim_candidate_id="pending", subject_mention_id=subject.mention_id, object_mention_id=obj.mention_id, predicate=item.predicate, relation_surface=item.relation_surface, polarity=item.polarity, modality=item.modality, statement_kind=item.statement_kind, qualifiers=qualifiers, evidence_links=links, source_context=SourceContext(document_version_id=verified.event.document_version_id, source_id=verified.event.source_id, published_at=verified.event.published_at, updated_at_source=verified.event.updated_at_source, attribution=item.attribution, author_stance=item.author_stance, citation_refs=item.citation_refs))
     claim.claim_candidate_id = identity("c", run_id, claim_semantics(claim))
     if notes is not None:
-        notes.extend(rewrites)
+        notes.extend([*direction_note, *rewrites])
     return claim
 
 

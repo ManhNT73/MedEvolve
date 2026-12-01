@@ -15,6 +15,7 @@ transaction (transactional outbox, §9.3).
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -55,7 +56,7 @@ from medevolve.domain.validation import (
 )
 from medevolve.validation.config import ValidationPolicyConfig
 from medevolve.validation.context import FAILED_DEPENDENCY_STATUSES, ValidationInputs, gather_inputs
-from medevolve.validation.gates import HUMAN_OVERRIDABLE_GATES, GateContext, GateRun, run_gates
+from medevolve.validation.gates import HUMAN_OVERRIDABLE_GATES, GateContext, GateRun, judge_request, run_gates
 from medevolve.validation.judge import LexicalGroundingJudge, SemanticJudge
 from medevolve.validation.transitions import Clock, StatusWriter, new_review_task, utc_now
 
@@ -168,6 +169,34 @@ class ValidationService:
             run = run_gates(GateContext(self.config, self.kg, inputs, self.judge))
             result, _ = self.validations.save(self._build_result(proposal, key, run))
         return self._apply(proposal, result, replayed, reason)
+
+    def prefetch_judgements(self, proposal_ids: list[str], *, max_workers: int) -> int:
+        """Ask the V4 judge for these proposals in parallel, before they are validated one by one.
+
+        The judge's input (statement + quoted evidence) depends only on the proposal and Module 2's
+        records, never on the graph, and its answers are cached by that input: the sequential
+        validation that follows (`validate`, on the current graph) replays them, so only wall time
+        changes. Proposals whose validation is already stored, or that V4 would not judge, are skipped.
+        Returns the number of distinct judge requests made (cached ones cost nothing).
+        """
+        if max_workers <= 1 or self.config.gate_profile == "STRUCTURAL_ONLY_ABLATION" or not hasattr(self.judge, "cache"):
+            return 0
+        requests: dict[str, Any] = {}
+        for pid in proposal_ids:
+            proposal = self.ledger.get(pid)
+            if (proposal is None or proposal.status not in REVALIDATABLE
+                    or proposal.action not in self.config.semantic_check_actions):
+                continue
+            inputs = gather_inputs(proposal, self.upstream, self.ledger)
+            if self.validations.get_by_key(self._validation_key(proposal, inputs)) is not None:
+                continue
+            request = judge_request(GateContext(self.config, self.kg, inputs, self.judge))
+            if request is not None:
+                requests.setdefault(request.input_hash(), request)
+        if requests:
+            with ThreadPoolExecutor(max_workers=min(max_workers, len(requests))) as pool:
+                list(pool.map(self.judge.judge, requests.values()))
+        return len(requests)
 
     def validate_ready(self) -> list[ValidationOutcome]:
         """Validate every READY proposal whose dependencies allow it; blocked ones stay READY."""
