@@ -11,7 +11,7 @@
 # Bump policy_version whenever anything here changes (it is part of every decision/idempotency key).
 enrichment:
   policy_name: agentic-enrichment
-  policy_version: enrichment-policy-v4-agent2
+  policy_version: enrichment-policy-v4-agent3   # 2026-11-29: prompt enrichment-agent-v3 (NOT_A_CONCEPT)
 
   mapping_type_actions:
     EXACT: LINK_OR_ENRICH_LEXICAL
@@ -66,7 +66,7 @@ enrichment:
     api_key_env: NINEROUTER_KEY
     temperature: 0
     max_output_tokens: 8192          # reasoning model behind the router: room for thinking + JSON
-    prompt_version: enrichment-agent-v2
+    prompt_version: enrichment-agent-v3
     request_timeout_seconds: 180
     max_steps: 3                     # SEARCH, SEARCH, DECIDE at most (one repair counts as a step)
     max_queries_per_search: 3

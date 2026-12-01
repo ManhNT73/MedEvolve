@@ -34,7 +34,11 @@ kg_after.json, local_layer.json, alignments.json, reports.json, metrics.json, re
 llm_cache.json / judge_cache.json (answers reused by later runs).
 
 `--review approve-all` stands in for reviewers of PROPOSALS between cycles (demo only, NOT a clinical
-judgement). It does not review Module 2 extractions: those are reviewed with `medevolve.extraction review`.
+judgement). `--review concept-check` (runs without people, decision-log 2026-11-29) has a model check new concepts
+(a concept name?), aliases (a name of exactly the target?) and BROADER/NARROWER/RELATED relations (right
+direction?) first (medevolve/validation/concept_review.py): wrong -> rejected, unsure -> left open; other
+tasks (claims, descriptions, ...) are approved as with approve-all. Neither reviews Module 2 extractions: those are
+reviewed with `medevolve.extraction review` (or settled by rule with `on_unresolved: DROP_FAILED`).
 """
 
 from __future__ import annotations
@@ -49,12 +53,17 @@ from dataclasses import asdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+# Transient provider errors (5xx, timeout, connection) are retried after these delays (s); every attempt counts
+# towards --max-requests. A 4xx (content filter, quota/rate limit 429) is not retried. (2026-11-30, user: no
+# rule fallback because a request failed.)
+RETRY_DELAYS = (5.0, 20.0, 60.0, 120.0)
 sys.path.insert(0, str(ROOT))
 
 from medevolve.alignment import load_alignment_config  # noqa: E402
 from medevolve.alignment.service import build_adjudicator  # noqa: E402
 from medevolve.enrichment import load_policy_config  # noqa: E402
 from medevolve.evaluation import Variant, accepted_relations, experiment_metrics, make_runner  # noqa: E402
+from medevolve.evaluation.kg_diff import change_log  # noqa: E402
 from medevolve.evolution import load_evolution_config  # noqa: E402
 from medevolve.llm import (  # noqa: E402
     CacheOnlyChatClient,
@@ -63,8 +72,10 @@ from medevolve.llm import (  # noqa: E402
     FileResponseCache,
     chat_client_for,
 )
-from medevolve.mesh import kg_mesh_records, load_nlm_xml, nlm_release_names  # noqa: E402
+from medevolve.mesh import kg_mesh_records, load_nlm_xml, nlm_release_names, with_mesh_records  # noqa: E402
 from medevolve.orchestration import PrecomputedExtractor, ServiceAligner, approve_all  # noqa: E402
+from medevolve.persistence.alignment_records import AlignmentRecordStore  # noqa: E402
+from medevolve.validation.concept_review import ConceptCheckReviewer, label_resolver  # noqa: E402
 from medevolve.orchestration.live import ModuleStore, stream_to_json  # noqa: E402
 from medevolve.orchestration.pipeline import CyclePipeline  # noqa: E402
 from medevolve.orchestration.stream import RecordStream  # noqa: E402
@@ -98,6 +109,10 @@ def parse_args():
     parser.add_argument("--fetched-after", metavar="ISO",
                         help="only versions fetched at/after this time (UTC ISO, e.g. 2026-11-25T00:00:00+00:00): "
                              "older versions are neither extracted nor handed off")
+    parser.add_argument("--only-version", action="append", metavar="DV",
+                        help="only this document version (repeatable), e.g. one article before the rest")
+    parser.add_argument("--exclude-version", action="append", default=[], metavar="DV",
+                        help="skip this document version (repeatable), e.g. the article a previous run (--kg) already added")
     parser.add_argument("--extraction-variant", action="append", choices=EXT_VARIANTS,
                         help="only extraction runs of this variant (repeatable; default: any)")
     # Module 1 / Module 2 work (live mode)
@@ -127,7 +142,11 @@ def parse_args():
     parser.add_argument("--enrichment-policy", type=Path, default=ROOT / "configs" / "enrichment_policy.yaml")
     parser.add_argument("--evolution-policy", type=Path, default=ROOT / "configs" / "evolution_policy.yaml")
     parser.add_argument("--cycles", type=int, default=1)
-    parser.add_argument("--review", choices=["none", "approve-all"], default="none")
+    parser.add_argument("--review", choices=["none", "approve-all", "concept-check"], default="none",
+                        help="reviewers of PROPOSALS between cycles (no human): approve-all = approve every task; "
+                             "concept-check = a model checks new concepts, aliases and concept relations (right -> "
+                             "approve, wrong -> reject, unsure -> left open) and other tasks are approved; uses the Module 4 agent's "
+                             "model, cache and request cap (needs an enrichment policy with `agent`)")
     parser.add_argument("--review-cycles", type=int, default=1,
                         help="with --review: cycles without Module 1/2 work after the last one, so approved proposals "
                              "(and those an applied CREATE unblocks) are applied")
@@ -143,6 +162,18 @@ def parse_args():
     parser.add_argument("--max-requests", type=int,
                         help="live: cap on agent requests (Module 3 + 4, and the Module 5 judge unless "
                              "--max-judge-requests), shared across runs (ledger <out>/llm_requests.json)")
+    parser.add_argument("--workers", type=int, default=1,
+                        help="parallel model requests: Module 3 mentions of one document, and the Module 5 judge "
+                             "answers of a cycle (fetched before the sequential validation); decisions do not change")
+    parser.add_argument("--alignment-records", type=Path,
+                        help="Module 3 decisions, appended per mention as they are made (JSONL, namespaced by the "
+                             "content of the graph read; default: <out>/alignments.jsonl): a rerun on the same graph "
+                             "replays them instead of aligning again")
+    parser.add_argument("--allow-rule-fallback", action="store_true",
+                        help="live: let a Module 3 mention whose model request failed keep the rule verdict "
+                             "(DEGRADED). Default: such a run stops (a refused input gets no alignment instead)")
+    parser.add_argument("--retry-degraded", action="store_true",
+                        help="with --alignment-records: decide again the mentions recorded DEGRADED (provider error, cap)")
     parser.add_argument("--max-judge-requests", type=int,
                         help="live: separate cap on LLM-judge requests, shared across runs (ledger <out>/judge_requests.json)")
     args = parser.parse_args()
@@ -162,7 +193,9 @@ def main() -> int:
     store = ModuleStore.open(args.config, args.profile, writable=live,
                              source_ids=set(args.source) if args.source else None,
                              variants=set(args.extraction_variant) if args.extraction_variant else None,
-                             fetched_after=args.fetched_after)
+                             fetched_after=args.fetched_after,
+                             version_ids=set(args.only_version) if args.only_version else None,
+                             exclude_version_ids=set(args.exclude_version))
     try:
         return _run(args, store, live)
     finally:
@@ -197,6 +230,9 @@ def _run(args, store: ModuleStore, live: bool) -> int:
             print(f"--kg is pinned to {kg_data['mesh_snapshot_id']}, not {mesh.snapshot_id}"
                   + (" (a KG built before SCRs were loaded: add --no-mesh-supp)" if supp_xml else ""))
             return 1
+        if "mesh_records" not in kg_data:  # a local layer only (e.g. scripts/import_vietmedkg.py)
+            print(f"--kg has no mesh_records: G_0 = projection of {release} + its local layer")
+            kg_data = with_mesh_records(kg_data, mesh)
     else:
         kg_data = {"_note": f"G_0 = projection of {release}; no local layer yet.",
                    "revision": 1, "mesh_snapshot_id": mesh.snapshot_id, "mesh_records": kg_mesh_records(mesh),
@@ -218,7 +254,8 @@ def _run(args, store: ModuleStore, live: bool) -> int:
         inner = chat_client_for(endpoint)
         if args.max_requests is None:
             return inner
-        return CappedChatClient(inner, max_requests=args.max_requests, ledger_path=args.out / "llm_requests.json")
+        return CappedChatClient(inner, max_requests=args.max_requests, ledger_path=args.out / "llm_requests.json",
+                                retry_delays=RETRY_DELAYS)
 
     adjudicator = client = enrichment_client = None
     if alignment_config.adjudication.kind == "llm_agent":
@@ -236,6 +273,9 @@ def _run(args, store: ModuleStore, live: bool) -> int:
         except RuntimeError as exc:  # missing API key
             print(f"\n{exc}. Set it, or use --enrichment-policy configs/enrichment_policy.yaml (rule baseline).")
             return 1
+    if args.review == "concept-check" and enrichment_client is None:
+        print("\n--review concept-check uses the Module 4 agent's model: give an --enrichment-policy with an `agent` section.")
+        return 1
     validation = load_validation_config(args.policy)
     if args.auto_accept_tier:
         validation = ValidationPolicyConfig.model_validate(
@@ -247,7 +287,7 @@ def _run(args, store: ModuleStore, live: bool) -> int:
         try:
             if live and args.max_judge_requests is not None and not args.exchange:
                 judge_client = CappedChatClient(chat_client_for(validation.judge), max_requests=args.max_judge_requests,
-                                                ledger_path=args.out / "judge_requests.json")
+                                                ledger_path=args.out / "judge_requests.json", retry_delays=RETRY_DELAYS)
             else:
                 judge_client = agent_client(validation.judge)
         except RuntimeError as exc:  # missing API key
@@ -272,22 +312,56 @@ def _run(args, store: ModuleStore, live: bool) -> int:
 
     # ---- cycles
     aligned: dict[str, list] = {}
-    service_aligner = ServiceAligner(mesh, config=alignment_config, adjudicator=adjudicator)
+    alignment_records = AlignmentRecordStore(args.alignment_records or args.out / "alignments.jsonl",
+                                             retry_degraded=args.retry_degraded)
+    print(f"Module 3 records: {alignment_records.path} ({alignment_records.loaded} loaded, "
+          f"{alignment_records.degraded()} degraded{', retried' if args.retry_degraded else ''})")
+    service_aligner = ServiceAligner(mesh, config=alignment_config, adjudicator=adjudicator, records=alignment_records,
+                                     max_workers=args.workers)
+
+    refused: list[dict] = []  # mentions the provider refused to see (4xx, e.g. a content filter)
 
     def live_aligner(extraction, record, kg):
         t = time.time()
         results = service_aligner(extraction, record, kg)
-        aligned[record.record_id] = results
+        degraded = [r for r in results if r.alignment_status.value == "DEGRADED"]
         print(f"  [Module 3] {record.record_id}: {len(results)} mention(s) aligned on KG r{kg.revision} "
-              f"({time.time() - t:.0f}s)", flush=True)
+              f"({time.time() - t:.0f}s; {len(degraded)} DEGRADED; {service_aligner.stats['replayed']} replayed / "
+              f"{service_aligner.stats['computed']} computed so far)", flush=True)
+        if live and degraded and not args.allow_rule_fallback:
+            # 2026-11-30 (user): no rule verdict because a request failed. A refusal of the input (4xx other
+            # than 408/429) gives the same answer every time: that mention gets no alignment (nothing reaches
+            # Module 4). Anything else (call budget, request cap, provider still failing after the retries)
+            # stops the run; the decisions so far are in --alignment-records, so a rerun with a higher cap
+            # and --retry-degraded asks only those mentions again.
+            def is_refusal(r) -> bool:
+                codes = [c for c in r.reason_codes if c.startswith("AGENT_PROVIDER_ERROR:HTTPStatusError:")]
+                return bool(codes) and all(c.rsplit(":", 1)[1].startswith("4") and c.rsplit(":", 1)[1] not in ("408", "429")
+                                           for c in codes)
+            other = [r for r in degraded if not is_refusal(r)]
+            if other:
+                print(f"\nSTOPPED: {len(other)} mention(s) of {record.record_id} would get a rule verdict "
+                      f"({sorted({c for r in other for c in r.reason_codes if c.startswith('AGENT_')})}). Raise the "
+                      f"cap (policy max_model_calls_per_batch / --max-requests) and rerun with --retry-degraded.",
+                      flush=True)
+                raise SystemExit(4)
+            for r in degraded:
+                refused.append({"document_version_id": record.record_id, "mention_id": r.mention_id,
+                                "reason_codes": list(r.reason_codes)})
+                print(f"  [Module 3] {record.record_id}: mention {r.mention_id} refused by the provider "
+                      f"-> no alignment", flush=True)
+            (args.out / "alignment_refused.json").write_text(json.dumps(refused, indent=2), encoding="utf-8")
+            results = [r for r in results if r.alignment_status.value != "DEGRADED"]
+        aligned[record.record_id] = results
         return results
 
     runner = make_runner(
         kg_data, Variant.FULL, validation_config=validation, extractor=PrecomputedExtractor([]), aligner=live_aligner,
         enrichment_config=enrichment_config,
         evolution_config=load_evolution_config(args.evolution_policy), mesh=mesh, judge=judge,
-        enrichment_chat_client=enrichment_client, enrichment_cache=llm_cache,
+        enrichment_chat_client=enrichment_client, enrichment_cache=llm_cache, judge_workers=args.workers,
     )
+    runner.progress = lambda line: print(f"  {line} ({time.strftime('%H:%M:%S')})", flush=True)
     pipeline = CyclePipeline(
         store, runner, acquire_sources=args.acquire if live else [], acquire_mode=args.acquire_mode,
         acquire_variant=args.acquire_variant, extraction_backend=backend,
@@ -330,10 +404,20 @@ def _run(args, store: ModuleStore, live: bool) -> int:
             print(f"  blocked (waiting for a dependency): {len(report.blocked)}")
         if args.review == "approve-all":
             print(f"  reviewers: {len(decided)} proposal task(s) approved between cycles")
+        elif args.review == "concept-check":
+            print(f"  reviewers (concept check): {len(decided)} task(s) decided between cycles, totals {review_policy.stats} "
+                  f"{review_policy.by_kind}")
         print()
 
+    review_policy, reviewer_id = None, "demo_reviewer"
+    if args.review == "approve-all":
+        review_policy = approve_all
+    elif args.review == "concept-check":
+        review_policy = ConceptCheckReviewer(enrichment_client, enrichment_config.agent, cache=llm_cache, upstream=runner.upstream,
+                                             label_of=label_resolver(runner.graph, mesh, runner.ledger))
+        reviewer_id = "concept-check-agent"
     t0 = time.time()
-    pipeline.run(args.cycles, review=approve_all if args.review == "approve-all" else None, reviewer_id="demo_reviewer",
+    pipeline.run(args.cycles, review=review_policy, reviewer_id=reviewer_id,
                  extra_review_cycle=args.review_cycles if args.review != "none" else 0, on_cycle=show)
     print(f"cycles done in {time.time() - t0:.0f}s")
     metrics = experiment_metrics(runner, Variant.FULL)
@@ -387,6 +471,7 @@ def _run(args, store: ModuleStore, live: bool) -> int:
         f"alignments computed by Module 3 on {mesh.snapshot_id} with {alignment_config.policy_version}. "
         "Not expert-verified; no gold labels.")))
     _write(out / "kg_initial.json", kg_data)
+    _write(out / "local_layer_initial.json", {k: v for k, v in kg_data.items() if k != "mesh_records"})
     after = graph.to_fixture()
     _write(out / "kg_after.json", after)
     _write(out / "local_layer.json", {k: v for k, v in after.items() if k != "mesh_records"})
@@ -394,6 +479,7 @@ def _run(args, store: ModuleStore, live: bool) -> int:
     _write(out / "reports.json", [asdict(r) for r in runner.reports])
     _write(out / "metrics.json", metrics)
     _write(out / "relations.json", accepted_relations(graph.state, runner.upstream))
+    _write(out / "kg_changes.json", change_log(graph, runner.upstream))  # scripts/diff_kg.py
     waiting = pipeline.reports[-1].waiting if pipeline.reports else []
     print(f"\nentered modules 3–6: {len(entered)} version(s); still waiting for extraction: {len(waiting)}"
           + "".join(f"\n  {w.document_version_id} {w.status} ({w.extraction_run_id or 'no run'})" for w in waiting))
@@ -402,8 +488,9 @@ def _run(args, store: ModuleStore, live: bool) -> int:
               "the next cycle once COMPLETED.")
     print(f"mapping types: {dict(Counter(r['mapping_type'] for r in rows))}, "
           f"review: {sum(r['requires_review'] for r in rows)}/{len(rows)}")
-    print(f"wrote {out}/ (pipeline.json, stream.json, kg_after.json, local_layer.json, alignments.json, reports.json, "
-          "metrics.json, relations.json)")
+    print(f"wrote {out}/ (pipeline.json, stream.json, kg_initial.json, kg_after.json, local_layer_initial.json, "
+          "local_layer.json, alignments.json, reports.json, "
+          "metrics.json, relations.json, kg_changes.json)")
     return 0 if entered else 1
 
 

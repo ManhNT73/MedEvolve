@@ -85,7 +85,7 @@ from medevolve.llm import (  # noqa: E402
     InMemoryResponseCache,
     chat_client_for,
 )
-from medevolve.mesh import load_mesh_json, load_nlm_xml, nlm_release_names  # noqa: E402
+from medevolve.mesh import load_mesh_json, load_nlm_xml, nlm_release_names, with_mesh_records  # noqa: E402
 from medevolve.orchestration import ServiceAligner, approve_all  # noqa: E402
 from medevolve.orchestration.stream import load_stream  # noqa: E402
 from medevolve.persistence.alignment_records import AlignmentRecordStore  # noqa: E402
@@ -178,6 +178,11 @@ def main() -> int:
     if mesh is not None and mesh.snapshot_id != kg_data["mesh_snapshot_id"]:
         print(f"MeSH {mesh.snapshot_id} does not match the KG ({kg_data['mesh_snapshot_id']})")
         return 2
+    if "mesh_records" not in kg_data:  # a local layer only (e.g. scripts/import_vietmedkg.py)
+        if mesh is None:
+            print("--kg has no mesh_records: give the MeSH release (--mesh-desc-xml / --mesh)")
+            return 2
+        kg_data = with_mesh_records(kg_data, mesh)
 
     # ---- LLM agents (Module 3, Module 4): one answer cache and one request cap for both.
     cache_path = args.llm_cache or sidecar(args, ".llm_cache.json")

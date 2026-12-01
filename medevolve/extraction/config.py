@@ -1,6 +1,7 @@
 """Explicit, versioned profiles and registries; no network or model calls."""
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -10,7 +11,7 @@ import yaml
 from pydantic import Field, model_validator
 
 from medevolve.ingestion.models import Contract, digest
-from .models import ControllerDraft, EntityType, ExtractionDraft, ExtractionResult, Language, Predicate, QualifierType, SupportCheck
+from .models import V1_PREDICATES, ControllerDraft, EntityType, ExtractionDraft, ExtractionResult, KnownPredicate, Language, QualifierType, SupportCheck
 
 
 class OpenAICompatibleEndpoint(Contract):
@@ -63,6 +64,9 @@ class BackendProfile(Contract):
     # `reasoning_effort`. 9router -> Gemini maps it to a thinking level; "none" (MINIMAL) is refused by
     # gemini-3.8-flash, "low" gives no reasoning tokens (probe 2026-11-26). Hashed only when set.
     reasoning_effort: Literal["low", "medium", "high"] | None = None
+    # OpenAI-compatible endpoints only: sent as `enable_thinking` (Qwen Cloud / DashScope compatible mode;
+    # false = no reasoning tokens, probe 2026-11-28 on deepseek-v4.1-flash). Hashed only when set.
+    enable_thinking: bool | None = None
     endpoint: OpenAICompatibleEndpoint | None = None
     exchange: ExchangeEndpoint | None = None
 
@@ -72,6 +76,8 @@ class BackendProfile(Contract):
             raise ValueError("BACKEND_TRANSPORT_AMBIGUOUS")
         if self.reasoning_effort is not None and self.endpoint is None:
             raise ValueError("REASONING_EFFORT_NEEDS_ENDPOINT")
+        if self.enable_thinking is not None and self.endpoint is None:
+            raise ValueError("ENABLE_THINKING_NEEDS_ENDPOINT")
         return self
 
 
@@ -120,16 +126,42 @@ class ExtractionProfile(Contract):
     # unit up to limits.target_source_context_tokens UTF-8 bytes (units.packed_groups). Part of the
     # profile hash only when not CHUNK, so existing profiles keep their hash.
     unit_packing: Literal["CHUNK", "SECTION"] = "CHUNK"
+    # A unit the agent could not get through the gates (repairs used up, repeated failure, agent asks for
+    # review, ...). REVIEW: a human review task, the run waits (REVIEW_REQUIRED). DROP_FAILED: no human in
+    # the loop: the unit keeps the records of its last draft that pass every deterministic gate and have a
+    # SUPPORTED verdict (salvage.py), is staged PASSED / EMPTY_VALID and flagged in the gate report and the
+    # result's uncertainty_notes (decision-log 2026-11-28). Part of the profile hash only when not REVIEW.
+    on_unresolved: Literal["REVIEW", "DROP_FAILED"] = "REVIEW"
+    # A claim of one of these DIRECTED predicates whose (subject, object) types are not a registry pair but
+    # (object, subject) is: the claim gate turns it around (subject <-> object, with its evidence field paths
+    # and qualifier targets, as for SYMMETRIC canonical order) and records DIRECTION_NORMALIZED in the unit's
+    # gate report; the support check then judges the turned claim. A pair valid both ways is never touched.
+    # List only predicates whose reversed reading is meaningless (HAS_SYMPTOM symptom->disease), never ones
+    # where it is a different claim (CAUSES). Empty (default) = RELATION_TYPE_INVALID as before. Part of the
+    # profile hash only when not empty.
+    direction_normalization: list[KnownPredicate] = Field(default_factory=list)
+    # DROP_FAILED only. DROP: a salvaged record needs a SUPPORTED verdict (as above). KEEP_FLAGGED: a
+    # gate-passed record is dropped only when a support check of that draft said UNSUPPORTED (and none said
+    # SUPPORTED); one no check judged, or judged UNCERTAIN, is kept and listed as unverified in the gate report
+    # and the result's uncertainty_notes (RECORD_UNVERIFIED:<id>), for Module 5 to judge. Part of the profile
+    # hash only when not DROP.
+    salvage_unverified: Literal["DROP", "KEEP_FLAGGED"] = "DROP"
+
+    @model_validator(mode="after")
+    def salvage_mode(self):
+        if self.salvage_unverified != "DROP" and self.on_unresolved != "DROP_FAILED":
+            raise ValueError("SALVAGE_UNVERIFIED_REQUIRES_DROP_FAILED")
+        return self
 
 
 # Part of every profile hash; what each runtime version changed is in docs/decision-log.md.
-RUNTIME_VERSION = "extraction-agent-v7"
+RUNTIME_VERSION = "extraction-agent-v8"
 # Admission estimate of model calls per pending unit: B1 = EXTRACT + CHECK; B2 adds the staged MENTIONS call;
 # EXT-FULL = 2 for a unit that passes at once, ~3 more per controller-driven repair.
 ADMISSION_CALLS_PER_UNIT = {"EXT-B1-DIRECT": 2, "EXT-B2-FIXED": 4, "EXT-FULL": 3}
 PROMPT_ROOT = Path(__file__).parent / "prompts"
 # One file per prompt; its name carries the prompt version and its text is hashed into the profile.
-PROMPT_SLOTS = ("direct.v1.txt", "local_support_check.v3.txt", "examples.v2.json", "mentions.v1.txt", "staged.v1.txt", "targeted_repair.v2.txt", "controller.v2.txt")
+PROMPT_SLOTS = ("direct.v2.txt", "local_support_check.v4.txt", "examples.v2.json", "mentions.v2.txt", "staged.v1.txt", "targeted_repair.v2.txt", "controller.v2.txt")
 
 
 class EntityRegistry(Contract):
@@ -149,7 +181,7 @@ class RelationDefinition(Contract):
 
 class RelationRegistry(Contract):
     version: str
-    relations: dict[Predicate, RelationDefinition]
+    relations: dict[KnownPredicate, RelationDefinition]
 
 
 class QualifierRegistry(Contract):
@@ -171,10 +203,13 @@ class LoadedProfile:
         if self.snapshot_override is not None:
             return self.snapshot_override
         # An OpenRouter profile (no endpoint/exchange) keeps the hash it had before those fields existed.
-        unset = {name for name in ("endpoint", "exchange", "reasoning_effort") if getattr(self.config.backend, name) is None}
+        unset = {name for name in ("endpoint", "exchange", "reasoning_effort", "enable_thinking") if getattr(self.config.backend, name) is None}
         unset_limits = {name for name in ("max_model_calls_per_unit", "admission_calls_per_unit") if getattr(self.config.limits, name) is None}
         exclude = {**({"backend": unset} if unset else {}), **({"limits": unset_limits} if unset_limits else {}),
-                   **({"unit_packing": True} if self.config.unit_packing == "CHUNK" else {})}
+                   **({"unit_packing": True} if self.config.unit_packing == "CHUNK" else {}),
+                   **({"on_unresolved": True} if self.config.on_unresolved == "REVIEW" else {}),
+                   **({"direction_normalization": True} if not self.config.direction_normalization else {}),
+                   **({"salvage_unverified": True} if self.config.salvage_unverified == "DROP" else {})}
         config = self.config.model_dump(exclude=exclude or None)
         endpoint = config["backend"].get("endpoint")
         if endpoint is not None:
@@ -203,6 +238,26 @@ class LoadedProfile:
     def profile_hash(self):
         return digest({"snapshot": self.snapshot, "draft_schema": ExtractionDraft.model_json_schema(), "result_schema": ExtractionResult.model_json_schema(), "check_schema": SupportCheck.model_json_schema(), "controller_schema": ControllerDraft.model_json_schema()})
 
+    def draft_schema(self) -> dict:
+        """The draft JSON schema sent to the model. A registry within the v1 predicate set gets the published
+        schema unchanged (same requests, so stored responses replay); a larger one (relation_registry.v2)
+        gets the claim predicate enum of its own registry, in registry order."""
+        schema = ExtractionDraft.model_json_schema()
+        predicates = list(self.relations.relations)
+        if set(predicates) <= set(V1_PREDICATES):
+            return schema
+        schema = copy.deepcopy(schema)
+        schema["$defs"]["DraftClaim"]["properties"]["predicate"]["enum"] = predicates
+        return schema
+
+    def inverse_pair_permitted(self, predicate: str, subject_type: str, object_type: str) -> bool:
+        """`direction_normalization` applies: a listed DIRECTED predicate whose types are valid only reversed."""
+        relation = self.relations.relations.get(predicate)
+        return (predicate in self.config.direction_normalization and relation is not None
+                and relation.direction == "DIRECTED"
+                and not self.permits_pair(predicate, subject_type, object_type)
+                and self.permits_pair(predicate, object_type, subject_type))
+
     def permits_pair(self, predicate: str, subject_type: str, object_type: str):
         relation = self.relations.relations.get(predicate)
         if relation is None:
@@ -230,4 +285,8 @@ def load_profile(path="configs/extraction/medical-vi-zh-v1.yaml") -> LoadedProfi
             raise ValueError("RELATION_TYPE_PAIR_INVALID")
     if not set(loaded.qualifiers.critical_types).issubset(loaded.qualifiers.types):
         raise ValueError("QUALIFIER_REGISTRY_INVALID")
+    for predicate in config.direction_normalization:
+        relation = loaded.relations.relations.get(predicate)
+        if relation is None or relation.direction != "DIRECTED":
+            raise ValueError(f"DIRECTION_NORMALIZATION_INVALID: {predicate} is not a DIRECTED predicate of the registry")
     return loaded

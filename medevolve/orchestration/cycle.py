@@ -28,6 +28,7 @@ original anchors and is revalidated against the graph of that cycle.
 
 from __future__ import annotations
 
+import heapq
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
@@ -47,10 +48,10 @@ from medevolve.domain.validation import ReviewTask
 from medevolve.enrichment import EnrichmentPolicyConfig, EnrichmentService
 from medevolve.llm import ChatClient, ResponseCache
 from medevolve.evolution.config import EvolutionPolicyConfig
-from medevolve.evolution.invariants import GraphInvariantError, check_graph_invariants
+from medevolve.evolution.invariants import GraphInvariantError, IncrementalInvariantChecker, check_graph_invariants
 from medevolve.evolution.service import KGEvolutionService
-from medevolve.evolution.statements import local_statements, official_statements, statement_delta
-from medevolve.domain.evolution import ApplyOutcome
+from medevolve.evolution.statements import LocalStatementIndex, local_statements, official_statements, statement_delta
+from medevolve.domain.evolution import ApplyOutcome, PatchOp
 from medevolve.orchestration.batching import AcquiredRecord, ContentKeyIndex
 from medevolve.persistence.graph_memory import GraphSnapshot, InMemoryGraphStore
 from medevolve.persistence.memory import (
@@ -107,13 +108,18 @@ class ServiceAligner:
     mentions answered from records (`replayed`) and decided now (`computed`).
     """
 
-    def __init__(self, mesh: Any, *, config: Any = None, adjudicator: Any = None, records: Any = None):
+    def __init__(self, mesh: Any, *, config: Any = None, adjudicator: Any = None, records: Any = None,
+                 max_workers: int = 1):
         from medevolve.persistence.memory import InMemoryAlignmentRepository
 
         self.mesh, self.config, self.adjudicator, self.records = mesh, config, adjudicator, records
+        self.max_workers = max_workers  # mentions of one document decided in parallel (AlignmentService)
         self.repository, self.outbox = InMemoryAlignmentRepository(), InMemoryOutbox()
         self._service: Any = None
         self._graph: Any = None
+        self._digest: str | None = None
+        self._digest_of: Any = None
+        self._digest_revision: int | None = None
         self.stats = {"replayed": 0, "computed": 0}
 
     def __call__(self, extraction: ExtractionResult, record: AcquiredRecord, kg: KGSnapshotReader) -> list[AlignmentResult]:
@@ -122,13 +128,17 @@ class ServiceAligner:
         if self.records is not None:
             from medevolve.persistence.alignment_records import graph_content_digest
 
-            graph = graph_content_digest(kg)
+            # The documents of a cycle all read the same snapshot object of G_{t-1}: its digest (a scan
+            # of the whole local layer) is computed once. The object is kept, so its id is not reused.
+            if self._digest_of is not kg or self._digest_revision != kg.revision:
+                self._digest, self._digest_of, self._digest_revision = graph_content_digest(kg), kg, kg.revision
+            graph = self._digest
         else:
             graph = kg.revision
         if self._service is None or self._graph != graph:
             repository = self.records.view(graph) if self.records is not None else self.repository
             self._service = AlignmentService(self.mesh, kg, repository, self.outbox, config=self.config,
-                                             adjudicator=self.adjudicator)
+                                             adjudicator=self.adjudicator, max_workers=self.max_workers)
             self._graph = graph
         repository = self._service.repository
         before = (getattr(repository, "replayed", 0), getattr(repository, "created", 0))
@@ -263,8 +273,12 @@ class CycleRunner:
         check_invariants: bool = True,
         track_statements: bool = True,
         clock: Clock = utc_now,
+        judge_workers: int = 1,
     ):
         self.graph, self.upstream = graph, upstream
+        # > 1: the V4 judge answers of a cycle's queue are fetched in parallel before the sequential
+        # validation (`ValidationService.prefetch_judgements`); decisions and their order do not change.
+        self.judge_workers = judge_workers
         self.extractor, self.aligner = extractor, aligner
         self.enrichment_config = enrichment_config
         # Module 4 agent (when `enrichment_config.agent` is set): model client + answer cache shared by
@@ -289,13 +303,75 @@ class CycleRunner:
         self.alignment_log: dict[tuple[str, str], AlignmentResult] = {}
         self.reports: list[CycleReport] = []
         self._snapshot: GraphSnapshot | None = None
+        # Kept up to date from the commits' ops instead of a scan of the whole local layer per step (a
+        # seeded layer such as VietMedKG is ~200k entries: ~3 s per scan). `verify_incremental` re-derives
+        # all three from scratch at the end of each cycle and fails on any difference.
+        self._statements: LocalStatementIndex | None = None
+        self._invariants: IncrementalInvariantChecker | None = None
+        self._invariants_revision = graph.revision
+        self.verify_incremental = True
+        # optional callback for progress lines of the sequential loop (e.g. `print` in scripts/run_live.py)
+        self.progress: Callable[[str], None] | None = None
 
     # -------------------------------------------------------------- helpers
 
+    def _ops_since(self, revision: int) -> list[PatchOp] | None:
+        """Resolved ops of the commits from `revision` to now (None: not derivable, rebuild)."""
+        if revision == self.graph.revision:
+            return []
+        commits = self.graph.commits_since(revision)
+        if not commits or commits[0].revision_before != revision or commits[-1].revision_after != self.graph.revision:
+            return None
+        if any(a.revision_after != b.revision_before for a, b in zip(commits, commits[1:])):
+            return None
+        return [op for c in commits for op in c.ops]
+
     def snapshot(self) -> GraphSnapshot:
-        if self._snapshot is None or self._snapshot.revision != self.graph.revision:
+        if self._snapshot is None:
             self._snapshot = self.graph.snapshot()
+        elif self._snapshot.revision != self.graph.revision:
+            ops = self._ops_since(self._snapshot.revision)
+            self._snapshot = (self.graph.snapshot() if ops is None
+                              else GraphSnapshot.advance(self._snapshot, self.graph.state, ops))
         return self._snapshot
+
+    def _statement_index(self) -> LocalStatementIndex:
+        """H_t at the current revision (catches up with commits made outside `_process`)."""
+        index = self._statements
+        if index is not None and index.revision != self.graph.revision:
+            ops = self._ops_since(index.revision)
+            if ops is None:
+                index = None
+            else:
+                index.advance(self.graph.state, ops)
+        if index is None:
+            index = self._statements = LocalStatementIndex(self.graph.state)
+        return index
+
+    def _check_invariants_since(self, revision: int) -> list[Any]:
+        """Invariant violations of the current graph, given the graph at `revision` satisfied them."""
+        ops = self._ops_since(revision)
+        if self._invariants is None or ops is None:
+            self._invariants = IncrementalInvariantChecker(self.graph.state, mesh_baseline=self.mesh_baseline,
+                                                           upstream=self.upstream)
+            violations = check_graph_invariants(self.graph.state, mesh_baseline=self.mesh_baseline, upstream=self.upstream)
+        else:
+            violations = self._invariants.check(self.graph.state, ops)
+        self._invariants_revision = self.graph.revision
+        return violations
+
+    def verify_incremental_state(self, where: str) -> None:
+        """The incremental H_t, snapshot and invariant checks against a full recomputation."""
+        state = self.graph.state
+        if self.check_invariants:
+            violations = check_graph_invariants(state, mesh_baseline=self.mesh_baseline, upstream=self.upstream)
+            if violations:
+                raise GraphInvariantError(violations, where=where)
+        if self.track_statements and self._statements is not None:
+            if self._statement_index().statements() != local_statements(state):
+                raise GraphInvariantError([], where=f"{where}: incremental H_t differs from a full recomputation")
+        if self._snapshot is not None and self.snapshot().index_state() != GraphSnapshot(state).index_state():
+            raise GraphInvariantError([], where=f"{where}: incremental snapshot differs from a full rebuild")
 
     def validator(self) -> ValidationService:
         return ValidationService(
@@ -310,6 +386,7 @@ class CycleRunner:
     def repin_mesh(self) -> None:
         """After a MeSH import (MeshSyncService) the official layer has a new baseline."""
         self.mesh_baseline = official_statements(self.graph.state)
+        self._invariants = None  # rebuilt with the new baseline on the next check
 
     def _order_key(self, record_id: str) -> tuple[str, str]:
         record = self.records.get(record_id)
@@ -320,6 +397,22 @@ class CycleRunner:
         supporting = {proposal.document_version_id}
         supporting |= {d.document_version_id for d in self.ledger.find_duplicates_of(proposal.proposal_id)}
         return min(self._order_key(r) for r in supporting), proposal.proposal_id
+
+    def _priorities(self, proposal_ids: Iterable[str]) -> dict[str, tuple[tuple[str, str], str]]:
+        """`_priority` for every known proposal in `proposal_ids`, with one pass over the ledger."""
+        duplicates: dict[str, set[str]] = {}
+        for p in self.ledger.all():
+            original = p.payload.get("duplicate_of_proposal_id")
+            if original:
+                duplicates.setdefault(original, set()).add(p.document_version_id)
+        out: dict[str, tuple[tuple[str, str], str]] = {}
+        for pid in proposal_ids:
+            proposal = self.ledger.get(pid)
+            if proposal is None:
+                continue  # unknown to the ledger: never ready, reported as blocked (as before)
+            supporting = {proposal.document_version_id} | duplicates.get(pid, set())
+            out[pid] = min(self._order_key(r) for r in supporting), pid
+        return out
 
     # -------------------------------------------------------------- cycle
 
@@ -367,19 +460,50 @@ class CycleRunner:
         # 5. sequential validation + application in dependency order.
         queue = self._queue(new)
         deps = self.validator()
+        if self.judge_workers > 1:
+            deps.prefetch_judgements(sorted(queue), max_workers=self.judge_workers)
+        # Each step takes, among the queued proposals that are not blocked, the one with the smallest
+        # `_priority`. Priorities are fixed during the loop (no proposal is created here, so the
+        # duplicates behind them do not change): they sit in a heap. A proposal found blocked is
+        # parked and looked at again after every step, since any step may unblock it. Same order as
+        # taking the min over all unblocked proposals each step, without the O(N^2 * ledger) scans.
+        priority = self._priorities(queue)
+        heap = [(priority[pid], pid) for pid in queue if pid in priority]
+        heapq.heapify(heap)
+        parked: list[str] = []
         j = 0
         while True:
-            ready = [p for p in (self.ledger.get(i) for i in sorted(queue)) if p is not None and not deps.is_blocked(p)]
-            if not ready:
+            proposal = None
+            while heap:
+                _, pid = heapq.heappop(heap)
+                candidate = self.ledger.get(pid)
+                if deps.is_blocked(candidate):
+                    parked.append(pid)
+                else:
+                    proposal = candidate
+                    break
+            if proposal is None:
                 break
-            proposal = min(ready, key=self._priority)
             queue.discard(proposal.proposal_id)
             step = self._process(proposal, t, j)
             if step.outcome == "ACCEPTED":
                 j += 1
             report.steps.append(step)
             report.invariant_checks += step.invariants_checked
+            if self.progress is not None and len(report.steps) % 500 == 0:
+                self.progress(f"cycle {t}: {len(report.steps)} proposal(s) processed, {len(queue)} queued "
+                              f"({len(parked)} blocked), {j} applied")
+            if parked:
+                still: list[str] = []
+                for pid in parked:
+                    if deps.is_blocked(self.ledger.get(pid)):
+                        still.append(pid)
+                    else:
+                        heapq.heappush(heap, (priority[pid], pid))
+                parked = still
         report.blocked = sorted(queue)
+        if self.verify_incremental and self.graph.revision != report.revision_before:
+            self.verify_incremental_state(f"end of cycle {t}")
 
         # 6. commit H_t, K_t.
         self.index.commit(batch)
@@ -390,9 +514,11 @@ class CycleRunner:
     def review(self, policy: ReviewPolicy, *, reviewer_id: str) -> list[ReviewTask]:
         """Reviewers between cycles: decide the open pre-apply tasks with `policy` (None = leave open)."""
         reviewer, decided = self.reviewer(), []
-        for task in reviewer.queue():
-            if task.kind is not ReviewTaskKind.PRE_APPLY:
-                continue
+        tasks = [t for t in reviewer.queue() if t.kind is ReviewTaskKind.PRE_APPLY]
+        prepare = getattr(policy, "prepare", None)
+        if prepare is not None:  # e.g. ConceptCheckReviewer: one batched model check for the whole round
+            prepare([(t, self.ledger.get(t.proposal_id)) for t in tasks])
+        for task in tasks:
             proposal = self.ledger.get(task.proposal_id)
             choice = policy(task, proposal) if proposal is not None else None
             if choice is None:
@@ -466,7 +592,8 @@ class CycleRunner:
             step.outcome = "NO_CHANGE"
             return step
 
-        before = local_statements(self.graph.state) if self.track_statements else None
+        statements = self._statement_index() if self.track_statements else None
+        checked_at = self._invariants_revision
         applied = self.writer.apply(
             current.proposal_id, expected_kg_revision=self.graph.revision,
             validation_run_id=result.validation_run_id, idempotency_key=current.idempotency_key,
@@ -484,14 +611,19 @@ class CycleRunner:
         step.outcome = "ACCEPTED"
         step.graph_version = (t, j + 1)
         step.update_event_id = applied.update_event.update_event_id if applied.update_event else None
-        if before is not None:
-            delta = statement_delta(before, local_statements(self.graph.state))
+        if statements is not None:
+            ops = self._ops_since(statements.revision)
+            if ops is None:  # not derivable from commits: full recomputation (old path)
+                before = statements.statements()
+                self._statements = None
+                delta = statement_delta(before, self._statement_index().statements())
+            else:
+                delta = statements.advance(self.graph.state, ops)
             if not (delta.disjoint and delta.local_only):
                 raise GraphInvariantError([], where=f"({t},{j + 1}): Δ+ and Δ- must be disjoint local statements")
             step.delta = delta.summary()
         if self.check_invariants:
-            violations = check_graph_invariants(self.graph.state, mesh_baseline=self.mesh_baseline,
-                                                upstream=self.upstream)
+            violations = self._check_invariants_since(checked_at)
             if violations:
                 raise GraphInvariantError(violations, where=f"graph version ({t},{j + 1})")
             step.invariants_checked = True

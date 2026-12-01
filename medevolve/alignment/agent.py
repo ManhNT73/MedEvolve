@@ -20,6 +20,7 @@ verdict afterwards.
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from typing import Any, Literal
 
@@ -35,6 +36,7 @@ from medevolve.alignment.config import AlignmentPolicyConfig
 from medevolve.alignment.inputs import AlignmentRequest
 from medevolve.alignment.records import AgentStep
 from medevolve.alignment.retrieval import Candidate, CandidateIndex, EntryRole, Query
+from medevolve.alignment.translation import QueryTranslator
 from medevolve.domain.enums import (
     RESOLVABLE_MAPPING_TYPES,
     AdjudicationCertainty,
@@ -71,11 +73,13 @@ class CallBudget:
     def __init__(self, max_calls: int | None):
         self.max_calls = max_calls
         self.used = 0
+        self._lock = threading.Lock()  # mentions may be decided in parallel threads
 
     def take(self) -> None:
-        if self.max_calls is not None and self.used >= self.max_calls:
-            raise AdjudicationFailed("AGENT_BUDGET_EXHAUSTED", retryable=True)
-        self.used += 1
+        with self._lock:
+            if self.max_calls is not None and self.used >= self.max_calls:
+                raise AdjudicationFailed("AGENT_BUDGET_EXHAUSTED", retryable=True)
+            self.used += 1
 
 
 # ----------------------------------------------------------- output models
@@ -142,10 +146,16 @@ class LLMAlignmentAgent:
         self.budget = budget if budget is not None else CallBudget(agent.max_model_calls_per_batch)
         self.prompt = load_agent_prompt(agent.prompt_version)
         self.prompt_hash = sha256_hex(self.prompt)
+        # Query translation (retrieval.query_translation): same model, cache and call budget as the agent.
+        self.translator: QueryTranslator | None = None
+        if config.retrieval.query_translation.enabled:
+            self.translator = QueryTranslator(client, agent, config.retrieval.query_translation, cache=self.cache,
+                                              take_budget=self.budget.take)
 
     def identity(self) -> dict[str, Any]:
         a = self.agent
         return {
+            **({"query_translation": self.translator.identity()} if self.translator is not None else {}),
             "name": self.name,
             "model": a.model,
             "provider": a.provider,
@@ -262,8 +272,12 @@ class LLMAlignmentAgent:
                 temperature=self.agent.temperature, max_tokens=self.agent.max_output_tokens,
             )
         except Exception as exc:  # provider down / HTTP error: retry later, never guess
-            steps.append(AgentStep(step_no=step_no, action="ERROR", error_code=f"PROVIDER:{type(exc).__name__}", **meta))
-            raise AdjudicationFailed(f"AGENT_PROVIDER_ERROR:{type(exc).__name__}", retryable=True, steps=steps) from exc
+            # The HTTP status, when there is one (e.g. 400 = a content filter refused the input), tells a
+            # refusal (asking again gives the same answer) from a lack of requests or a provider outage.
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            name = type(exc).__name__ + (f":{status}" if status is not None else "")
+            steps.append(AgentStep(step_no=step_no, action="ERROR", error_code=f"PROVIDER:{name}", **meta))
+            raise AdjudicationFailed(f"AGENT_PROVIDER_ERROR:{name}", retryable=True, steps=steps) from exc
         return completion.text, {
             **meta, "model_version": completion.model_version, "usage": dict(completion.usage),
             "cached": False, "cache_key": cache_key,

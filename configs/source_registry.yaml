@@ -1,4 +1,7 @@
 schema_version: '1.0'
+# allowed_paths is a scope limit (path prefixes), not a work list: the acquisition agent discovers
+# articles from discovery_urls and may only fetch URLs under these prefixes. Narrow it to specific
+# articles in a local copy (configs/*.local.yaml is ignored by Git).
 sources:
 - source_id: youmed_vi
   name: YouMed
@@ -11,13 +14,8 @@ sources:
   policy:
     allowed_hosts:
     - youmed.vn
-    # 2026-11-26 (user decision, <=30 min all-agents run): one short new article. A scan of 75 articles of
-    # the discovery listing found none under 27 paragraphs; this one is 35 paragraphs = 7 units with
-    # unit_packing SECTION. The ACQ-Full agent still discovers it from the listing and fetches it;
-    # frontier URLs found under the earlier scopes (Addison, Bach hau, ..., all of /tin-tuc/ on
-    # 2026-11-25) are outside this scope and no longer due (Pipeline.due_frontier).
     allowed_paths:
-    - /tin-tuc/phong-tranh-benh-cum-mua/
+    - /tin-tuc/
     discovery_urls:
     - https://youmed.vn/tin-tuc/trieu-chung-benh/
     approved: true
@@ -34,7 +32,7 @@ sources:
       max_rendered_pages: 2
       max_cost_usd: 1.0
       max_new_versions: 1
-      max_tokens: 1000000    # LLM controller reservations (bio, 8192 output tokens/call)
+      max_tokens: 1000000    # LLM controller reservations
       deadline_seconds: 3600
     respect_robots: true
     min_delay_seconds: 2
@@ -47,13 +45,8 @@ sources:
   policy:
     allowed_hosts:
     - www.msdmanuals.cn
-    # 2026-11-26 (user decision, <=30 min all-agents run): one short new topic page of the gram-positive
-    # section (697 characters = 4 units with unit_packing SECTION); the listing stays the discovery
-    # endpoint. Was: the whole section /home/infections/bacterial-infections-gram-positive-bacteria/.
-    # 2026-11-26 (user, e2e bio run): the shortest zh page in the store instead, the section overview
-    # (490 characters). Was: /home/infections/bacterial-infections-gram-positive-bacteria/erysipeloid
     allowed_paths:
-    - /home/infections/bacterial-infections-gram-positive-bacteria/overview-of-gram-positive-bacteria
+    - /home/infections/bacterial-infections-gram-positive-bacteria/
     discovery_urls:
     - https://www.msdmanuals.cn/home/infections/bacterial-infections-gram-positive-bacteria
     approved: true
@@ -70,7 +63,7 @@ sources:
       max_rendered_pages: 0
       max_cost_usd: 1.0
       max_new_versions: 1
-      max_tokens: 1000000    # LLM controller reservations (bio, 8192 output tokens/call)
+      max_tokens: 1000000    # LLM controller reservations
       deadline_seconds: 3600
     respect_robots: true
     min_delay_seconds: 3

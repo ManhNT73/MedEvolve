@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import Field, StringConstraints, model_validator
+from pydantic import Field, StringConstraints, WithJsonSchema, model_validator
 
 from medevolve.ingestion.models import Contract, digest
 
@@ -13,6 +13,16 @@ Position = Annotated[int, Field(ge=0, strict=True)]
 Language = Literal["vi", "zh", "mixed"]
 EntityType = Literal["DISEASE_OR_SYNDROME", "SYMPTOM_OR_SIGN", "DRUG_OR_CHEMICAL", "INTERVENTION", "TEST_OR_MEASUREMENT", "ANATOMICAL_STRUCTURE", "PATHOGEN", "POPULATION", "OTHER_MEDICAL"]
 Predicate = Literal["HAS_SYMPTOM", "HAS_RISK_FACTOR", "PREVENTION", "TREATMENT_CONTEXT", "CONTRAINDICATION", "ADVERSE_EFFECT", "ASSOCIATION"]
+# relation_registry.v1.yaml's set; its JSON schema is part of every profile hash and of every stored
+# result's schema_hash, so the published draft/result schemas keep exactly this enum.
+V1_PREDICATES: tuple[str, ...] = Predicate.__args__
+# Added by relation_registry.v2.yaml (SemRep-aligned, docs/relation-registry-v2.md). A profile only uses
+# the predicates of its own registry: `LoadedProfile.draft_schema()` shows the model that enum, and the
+# claim gate refuses a predicate outside the registry (RELATION_TYPE_INVALID).
+V2_PREDICATES: tuple[str, ...] = ("DIAGNOSES", "CAUSES", "COMPLICATES", "PRECEDES", "OCCURS_IN", "LOCATION_OF", "PART_OF", "PRODUCES")
+KnownPredicate = Literal[V1_PREDICATES + V2_PREDICATES]
+# What a claim's `predicate` accepts: every known predicate, with the v1 JSON schema (so v1 hashes hold).
+ClaimPredicate = Annotated[KnownPredicate, WithJsonSchema({"enum": list(V1_PREDICATES), "type": "string"})]
 Polarity = Literal["POSITIVE", "NEGATIVE", "UNDETERMINED"]
 Modality = Literal["ASSERTED", "POSSIBLE", "HYPOTHETICAL", "INSUFFICIENT_EVIDENCE", "UNDETERMINED"]
 StatementKind = Literal["DESCRIPTIVE", "RECOMMENDATION", "RESEARCH_QUESTION", "REPORTED_CLAIM"]
@@ -174,7 +184,7 @@ class SourceContext(Contract):
 class ClaimCandidate(Contract):
     claim_candidate_id: Identifier
     subject_mention_id: Identifier
-    predicate: Predicate
+    predicate: ClaimPredicate
     object_mention_id: Identifier
     relation_surface: str | None = None
     polarity: Polarity
@@ -356,7 +366,7 @@ class DraftClaim(Contract):
     claim_id: Identifier
     subject_mention_id: Identifier
     object_mention_id: Identifier
-    predicate: Predicate
+    predicate: ClaimPredicate
     polarity: Polarity
     modality: Modality
     statement_kind: StatementKind

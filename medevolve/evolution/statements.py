@@ -19,8 +19,9 @@ ROLLED_BACK, RETRACTED_BY_SOURCE, ...). Nothing is deleted; the history keeps it
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from medevolve.domain.evolution import (
     OFFICIAL_EDGES,
@@ -28,6 +29,7 @@ from medevolve.domain.evolution import (
     PROVENANCE_LABELS,
     VISIBLE_STATUSES,
     NodeLabel,
+    PatchOp,
 )
 from medevolve.persistence.graph_memory import GraphState, official_cached
 
@@ -82,31 +84,117 @@ def _official_statements(state: GraphState) -> frozenset[Statement]:
     return frozenset(out)
 
 
+_NO_STATEMENTS: frozenset[Statement] = frozenset()
+
+
+def node_statements(key: tuple[str, str], props: dict[str, Any] | None) -> frozenset[Statement]:
+    """H statements of one local node (none for official/provenance nodes or invisible records)."""
+    if props is None:
+        return _NO_STATEMENTS
+    label = key[0]
+    node_label = NodeLabel(label)
+    if node_label in OFFICIAL_LABELS or node_label in PROVENANCE_LABELS:
+        return _NO_STATEMENTS
+    if props.get("record_status", "ACTIVE") not in _VISIBLE:
+        return _NO_STATEMENTS
+    subject = _node_id(key)
+    return frozenset(Statement("H", subject, "rdf:type", label, prov)
+                     for prov in _provenance(props.get("evidence_ids"), bool(props.get("seeded"))))
+
+
+def edge_statements(state: GraphState, key: tuple[str, Any, Any], props: dict[str, Any] | None) -> frozenset[Statement]:
+    """H statements of one local edge. They also read the source node (its evidence/seeded flag)."""
+    if props is None:
+        return _NO_STATEMENTS
+    etype, src, tgt = key
+    if etype in _OFFICIAL_EDGE_TYPES:
+        return _NO_STATEMENTS
+    if NodeLabel(src[0]) in PROVENANCE_LABELS or NodeLabel(tgt[0]) in PROVENANCE_LABELS:
+        return _NO_STATEMENTS  # evidence links and provenance chains are the provenance, not statements
+    if props.get("record_status", "ACTIVE") not in _VISIBLE:
+        return _NO_STATEMENTS
+    qualifier = next((str(props[k]) for k in _QUALIFYING_PROPS if props.get(k)), None)
+    predicate = f"{etype}:{qualifier}" if qualifier else etype
+    source_props = state.nodes.get(src) or {}
+    evidence = props.get("evidence_ids") or source_props.get("evidence_ids")
+    seeded = bool(props.get("seeded") or source_props.get("seeded"))
+    subject, obj = _node_id(src), _node_id(tgt)
+    return frozenset(Statement("H", subject, predicate, obj, prov) for prov in _provenance(evidence, seeded))
+
+
 def local_statements(state: GraphState) -> frozenset[Statement]:
     out: set[Statement] = set()
-    for (label, nid), props in state.nodes.local.items():
-        node_label = NodeLabel(label)
-        if node_label in OFFICIAL_LABELS or node_label in PROVENANCE_LABELS:
-            continue
-        if props.get("record_status", "ACTIVE") not in _VISIBLE:
-            continue
-        for prov in _provenance(props.get("evidence_ids"), bool(props.get("seeded"))):
-            out.add(Statement("H", _node_id((label, nid)), "rdf:type", label, prov))
-    for (etype, src, tgt), props in state.edges.local.items():
-        if etype in _OFFICIAL_EDGE_TYPES:
-            continue
-        if NodeLabel(src[0]) in PROVENANCE_LABELS or NodeLabel(tgt[0]) in PROVENANCE_LABELS:
-            continue  # evidence links and provenance chains are the provenance, not statements
-        if props.get("record_status", "ACTIVE") not in _VISIBLE:
-            continue
-        qualifier = next((str(props[k]) for k in _QUALIFYING_PROPS if props.get(k)), None)
-        predicate = f"{etype}:{qualifier}" if qualifier else etype
-        source_props = state.nodes.get(src) or {}
-        evidence = props.get("evidence_ids") or source_props.get("evidence_ids")
-        seeded = bool(props.get("seeded") or source_props.get("seeded"))
-        for prov in _provenance(evidence, seeded):
-            out.add(Statement("H", _node_id(src), predicate, _node_id(tgt), prov))
+    for key, props in state.nodes.local.items():
+        out |= node_statements(key, props)
+    for key, props in state.edges.local.items():
+        out |= edge_statements(state, key, props)
     return frozenset(out)
+
+
+def touched_keys(ops: Iterable[PatchOp]) -> tuple[set[Any], set[Any]]:
+    """(node keys, edge keys) written by `ops` (the resolved ops of graph commits)."""
+    nodes: set[Any] = set()
+    edges: set[Any] = set()
+    for op in ops:
+        if op.node is not None:
+            nodes.add(op.node.key())
+        elif op.edge is not None:
+            edges.add(op.edge.key())
+    return nodes, edges
+
+
+class LocalStatementIndex:
+    """H_t kept per graph entry, updated from the commits' ops instead of a scan of the whole local layer.
+
+    Every H statement comes from exactly one entry (a node gives `rdf:type`, an edge its typed predicate
+    between its two endpoints), so Δ⁺/Δ⁻ of a step = the difference of the touched entries' statements.
+    An edge's statements also read its source node, so a touched node re-derives its outgoing edges.
+    `statements()` must equal `local_statements(state)`; `CycleRunner` checks that once per cycle.
+    """
+
+    def __init__(self, state: GraphState):
+        self.revision = state.revision
+        self._by_entry: dict[Any, frozenset[Statement]] = {}
+        self._out_edges: dict[Any, set[Any]] = {}
+        for key, props in state.nodes.local.items():
+            stmts = node_statements(key, props)
+            if stmts:
+                self._by_entry[key] = stmts
+        for key, props in state.edges.local.items():
+            self._out_edges.setdefault(key[1], set()).add(key)
+            stmts = edge_statements(state, key, props)
+            if stmts:
+                self._by_entry[key] = stmts
+
+    def statements(self) -> frozenset[Statement]:
+        out: set[Statement] = set()
+        for stmts in self._by_entry.values():
+            out |= stmts
+        return frozenset(out)
+
+    def advance(self, state: GraphState, ops: Iterable[PatchOp]) -> StatementDelta:
+        """Bring the index to `state` (= the state after `ops`); returns Δ⁺/Δ⁻ of those ops."""
+        nodes, edges = touched_keys(ops)
+        for key in edges:
+            if key[0] not in _OFFICIAL_EDGE_TYPES:
+                self._out_edges.setdefault(key[1], set()).add(key)
+        for key in nodes:
+            edges |= self._out_edges.get(key, set())
+        added: set[Statement] = set()
+        removed: set[Statement] = set()
+        for key, new in [*((k, node_statements(k, state.nodes.local.get(k))) for k in nodes),
+                         *((k, edge_statements(state, k, state.edges.local.get(k))) for k in edges)]:
+            old = self._by_entry.get(key, _NO_STATEMENTS)
+            if new == old:
+                continue
+            added |= new - old
+            removed |= old - new
+            if new:
+                self._by_entry[key] = new
+            else:
+                self._by_entry.pop(key, None)
+        self.revision = state.revision
+        return StatementDelta(added=frozenset(added), removed=frozenset(removed))
 
 
 @dataclass(frozen=True)

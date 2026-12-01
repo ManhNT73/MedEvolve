@@ -279,6 +279,8 @@ class ReasonCode(StrEnum):
     AGENT_NEW_CONCEPT = "AGENT_NEW_CONCEPT"
     AGENT_SAME_AS_LOCAL_CONCEPT = "AGENT_SAME_AS_LOCAL_CONCEPT"
     AGENT_REQUESTED_REVIEW = "AGENT_REQUESTED_REVIEW"
+    # The surface names no concept (advice sentence, vague phrase, bare adjective): REJECT, no concept.
+    AGENT_NOT_A_CONCEPT = "AGENT_NOT_A_CONCEPT"
     # The agent could not decide (provider error, invalid output, budget, replay cache miss): the
     # rule decision is used instead.
     AGENT_UNAVAILABLE = "AGENT_UNAVAILABLE"

@@ -222,7 +222,7 @@ class LineageResponses:
             raise ValueError("reuse scope must be 'lineage' or 'store'")
         self.index, self.any_model = {}, any_model
         for ancestor in (store_runs(state, run_id) if scope == "store" else lineage(state, run_id)):
-            for row in state.rows("SELECT attempt_id,kind,request_uri,response_uri FROM extraction_attempts WHERE run_id=? AND status='VALIDATED' AND kind!='REVIEW' AND response_uri IS NOT NULL ORDER BY created_at", (ancestor,)):
+            for row in state.rows("SELECT attempt_id,kind,request_uri,response_uri FROM extraction_attempts WHERE run_id=? AND status='VALIDATED' AND kind NOT IN ('REVIEW','RULE') AND response_uri IS NOT NULL ORDER BY created_at", (ancestor,)):
                 try:
                     body, response = artifacts.load(row["request_uri"]), artifacts.load(row["response_uri"])
                     if not isinstance(body, dict) or not isinstance(response, dict) or response.get("human_review"):

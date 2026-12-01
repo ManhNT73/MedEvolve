@@ -15,8 +15,8 @@ Each step it returns one JSON action:
   concepts introduced by open CREATE_PROVISIONAL proposals) restricted to the mention's language,
   whatever language the queries are in, and returns new cards.
 * DECIDE — CREATE (a new provisional concept), SAME_AS <candidate> (the mention denotes that local
-  concept: its surface becomes a term of it) or REVIEW (unsure / suspects an equivalent it cannot
-  establish; a human decides).
+  concept: its surface becomes a term of it), REVIEW (unsure / suspects an equivalent it cannot
+  establish; a human decides) or NOT_A_CONCEPT (the surface names no concept: REJECT, nothing created).
 
 Safeguards (as Module 3): candidates are referred to by local ids (`l1`…), so the model cannot invent
 an identifier; MeSH is never a SAME_AS target (only Module 3 may produce identity links to MeSH); no
@@ -29,6 +29,7 @@ model calls per batch. `enforce_concept_invariants` runs on the decision afterwa
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -50,7 +51,9 @@ _MAX_TERMS_PER_CARD = 8
 _MAX_REASON_CHARS = 400
 _MAX_NOTE_CHARS = 200
 
-Decision = Literal["CREATE", "SAME_AS", "REVIEW"]
+# NOT_A_CONCEPT (prompt enrichment-agent-v3, decision-log 2026-11-29): the surface names no concept (advice
+# sentence, vague phrase, bare adjective, ...): no concept is created; the mention gets a REJECT proposal.
+Decision = Literal["CREATE", "SAME_AS", "REVIEW", "NOT_A_CONCEPT"]
 
 
 def load_agent_prompt(prompt_version: str) -> str:
@@ -76,11 +79,13 @@ class CallBudget:
     def __init__(self, max_calls: int | None):
         self.max_calls = max_calls
         self.used = 0
+        self._lock = threading.Lock()  # mentions may be decided in parallel threads
 
     def take(self) -> None:
-        if self.max_calls is not None and self.used >= self.max_calls:
-            raise AgentFailed("AGENT_BUDGET_EXHAUSTED", retryable=True)
-        self.used += 1
+        with self._lock:
+            if self.max_calls is not None and self.used >= self.max_calls:
+                raise AgentFailed("AGENT_BUDGET_EXHAUSTED", retryable=True)
+            self.used += 1
 
 
 # ------------------------------------------------------------ local concepts
@@ -438,8 +443,8 @@ class LLMEnrichmentAgent:
             raise _InvalidOutput("UNKNOWN_CANDIDATE_ID", f"candidate_id must be one of {sorted(shown)} or null.")
         if decide.decision == "SAME_AS" and decide.candidate_id is None:
             raise _InvalidOutput("SAME_AS_WITHOUT_CANDIDATE", "SAME_AS needs candidate_id.")
-        if decide.decision == "CREATE" and decide.candidate_id is not None:
-            raise _InvalidOutput("CREATE_WITH_CANDIDATE", "CREATE must have candidate_id null.")
+        if decide.decision in ("CREATE", "NOT_A_CONCEPT") and decide.candidate_id is not None:
+            raise _InvalidOutput(f"{decide.decision}_WITH_CANDIDATE", f"{decide.decision} must have candidate_id null.")
         return decide
 
     # ---------------------------------------------------------- results

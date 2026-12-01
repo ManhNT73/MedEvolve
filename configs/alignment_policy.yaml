@@ -4,7 +4,7 @@
 # it is part of every alignment key, so stored results are not silently replayed under a new policy.
 alignment:
   policy_name: hybrid-retrieval-ontology-rules
-  policy_version: alignment-v1
+  policy_version: alignment-v2   # 2026-11-29: prompt alignment-agent-v2 (agent only)
   supported_languages: [vi, zh]
 
   retrieval:
@@ -60,7 +60,7 @@ alignment:
       provider: null
       temperature: 0
       max_output_tokens: 900
-      prompt_version: alignment-agent-v1
+      prompt_version: alignment-agent-v2
       request_timeout_seconds: 60
       max_steps: 3
       max_queries_per_search: 3

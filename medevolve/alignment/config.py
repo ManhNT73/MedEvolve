@@ -68,6 +68,26 @@ class EmbeddingConfig(_Strict):
         return self
 
 
+class QueryTranslationConfig(_Strict):
+    """Cross-lingual retrieval by query translation (decision-log 2026-11-29).
+
+    Before adjudication, the alignment agent's model proposes English MeSH-style search terms for every
+    mention whose language has no official MeSH terms (vi/zh), in batches; the terms are run through the
+    same `CandidateIndex` (origin TRANSLATION, scoped to the mention's language). Hits are candidates only:
+    a translated term is never identity evidence (`SURFACE_ORIGINS`), so an equivalence resting on it
+    carries EQUIVALENCE_WITHOUT_TERM_MATCH. Needs `adjudication.kind: llm_agent` (same model and endpoint).
+    """
+
+    enabled: bool = False
+    prompt_version: str = "query-translation-v1"
+    # English terms per mention (preferred name first, then synonyms / the full form of an abbreviation).
+    max_terms: int = Field(default=3, ge=1, le=5)
+    # Distinct (surface, entity type) items per model call.
+    batch_size: int = Field(default=25, ge=1, le=100)
+    # Characters of source context shown per item (disambiguation only).
+    max_context_chars: int = Field(default=160, ge=0, le=1000)
+
+
 class RetrievalConfig(_Strict):
     methods: list[RetrievalMethod] = Field(default_factory=lambda: ["exact_alias", "lexical", "embedding"])
     # Per method, before fusion (§16.3 `top_k_candidates: 20`).
@@ -81,6 +101,15 @@ class RetrievalConfig(_Strict):
     local_concept_statuses: list[str] = Field(default_factory=lambda: ["PROVISIONAL", "ACCEPTED"])
     lexical: LexicalConfig = Field(default_factory=LexicalConfig)
     embedding: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
+    query_translation: QueryTranslationConfig = Field(default_factory=QueryTranslationConfig)
+
+    @model_serializer(mode="wrap")
+    def _omit_disabled_translation(self, handler: Any) -> dict[str, Any]:
+        # Disabled = dumps (and hashes) exactly as before the field existed: stored alignments still replay.
+        data = handler(self)
+        if not self.query_translation.enabled:
+            data.pop("query_translation", None)
+        return data
 
     @model_validator(mode="after")
     def _consistent(self) -> RetrievalConfig:
@@ -105,11 +134,15 @@ class AgentConfig(_Strict):
     api_key_env: str = "OPENROUTER_API_KEY"
     temperature: float = Field(default=0, ge=0, le=2)
     max_output_tokens: int = Field(default=900, ge=100)
-    prompt_version: str = "alignment-agent-v1"
+    prompt_version: str = "alignment-agent-v2"
     request_timeout_seconds: float = Field(default=60, gt=0, le=180)
     # OpenAI-compatible routers: sent as `reasoning_effort` (9router -> Gemini thinking level; "low" = no
     # reasoning tokens on gemini-3.8-flash, "none" is refused). None = not sent, and not in the dump/hash.
     reasoning_effort: Literal["low", "medium", "high"] | None = None
+    # OpenAI-compatible endpoints that switch reasoning on/off with `enable_thinking` (Qwen Cloud / DashScope
+    # compatible mode; probe 2026-11-28: false = no reasoning tokens on deepseek-v4.1-flash). None = not sent,
+    # and not in the dump/hash.
+    enable_thinking: bool | None = None
     # Model calls per mention, including SEARCH steps and one repair of an invalid answer.
     max_steps: int = Field(default=3, ge=1, le=6)
     max_queries_per_search: int = Field(default=3, ge=1, le=5)
@@ -124,8 +157,9 @@ class AgentConfig(_Strict):
     def _omit_unset_reasoning(self, handler: Any) -> dict[str, Any]:
         # Unset = dumps (and hashes) exactly as before the field existed.
         data = handler(self)
-        if data.get("reasoning_effort") is None:
-            data.pop("reasoning_effort", None)
+        for key in ("reasoning_effort", "enable_thinking"):
+            if data.get(key) is None:
+                data.pop(key, None)
         return data
 
 
@@ -159,13 +193,19 @@ class AdjudicationConfig(_Strict):
 
 class AlignmentPolicyConfig(_Strict):
     policy_name: str = "hybrid-retrieval-ontology-rules"
-    policy_version: str = "alignment-v1"
+    policy_version: str = "alignment-v2"
     supported_languages: list[Language] = Field(default_factory=lambda: [Language.VI, Language.ZH])
     retrieval: RetrievalConfig = Field(default_factory=RetrievalConfig)
     entity_type_tree_prefixes: dict[str, list[str]] = Field(
         default_factory=lambda: {k: list(v) for k, v in DEFAULT_ENTITY_TYPE_TREE_PREFIXES.items()}
     )
     adjudication: AdjudicationConfig = Field(default_factory=AdjudicationConfig)
+
+    @model_validator(mode="after")
+    def _translation_needs_agent(self) -> AlignmentPolicyConfig:
+        if self.retrieval.query_translation.enabled and self.adjudication.kind != "llm_agent":
+            raise ValueError("retrieval.query_translation needs adjudication.kind=llm_agent (it uses the agent's model)")
+        return self
 
     def config_hash(self) -> str:
         return stable_hash(self.model_dump(mode="json"))

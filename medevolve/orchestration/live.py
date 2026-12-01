@@ -68,13 +68,17 @@ class StoreView:
 class ModuleStore:
     def __init__(self, state: Any, artifacts: Any, experiment: Any, profile: Any, *,
                  source_ids: set[str] | None = None, variants: set[str] | None = None,
-                 fetched_after: str | None = None):
+                 fetched_after: str | None = None, version_ids: set[str] | None = None,
+                 exclude_version_ids: set[str] | None = None):
         """`fetched_after` (ISO timestamp): only versions fetched at or after it are handed off or extracted
-        (e.g. a run that must not touch documents acquired before it started)."""
+        (e.g. a run that must not touch documents acquired before it started). `version_ids` /
+        `exclude_version_ids`: only / all but these document versions (e.g. one article first, then the rest
+        on the KG it produced)."""
         from medevolve.extraction.repository import ExtractionRepository
 
         self.state, self.artifacts, self.experiment, self.profile = state, artifacts, experiment, profile
         self.source_ids, self.variants, self.fetched_after = source_ids, variants, fetched_after
+        self.version_ids, self.exclude_version_ids = version_ids, exclude_version_ids or set()
         self.repository = ExtractionRepository(state, artifacts)
         self.acquisition_pipeline: Any = None  # Module 1 `Pipeline`, created on first `acquire`
 
@@ -130,6 +134,8 @@ class ModuleStore:
             if self.fetched_after and payload["fetched_at"] < self.fetched_after:
                 continue
             version_id = row["document_version_id"]
+            if (self.version_ids is not None and version_id not in self.version_ids) or version_id in self.exclude_version_ids:
+                continue
             runs = runs_of.get(version_id, [])
             completed = next((r for r in runs if r["status"] == "COMPLETED"), None)
             waiting = WaitingVersion(version_id, payload["document_id"], row["source_id"], payload["fetched_at"],

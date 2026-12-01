@@ -16,6 +16,7 @@ decided again and the new record is appended (on load, a non-degraded record win
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +48,7 @@ class AlignmentRecordStore:
         self.path = Path(path) if path is not None else None
         self.retry_degraded = retry_degraded
         self._records: dict[tuple[str, str], AlignmentRunRecord] = {}
+        self._lock = threading.Lock()
         self.loaded = 0
         if self.path is not None and self.path.exists():
             with self.path.open(encoding="utf-8") as fh:
@@ -80,16 +82,17 @@ class AlignmentRecordStore:
 
     def _save(self, namespace: str, record: AlignmentRunRecord) -> tuple[AlignmentRunRecord, bool]:
         key = (namespace, record.alignment_key)
-        existing = self._lookup(namespace, record.alignment_key)
-        if existing is not None:
-            return existing, False
-        self._records[key] = record
-        if self.path is not None:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps({"namespace": namespace, "record": record.model_dump(mode="json")},
-                                    ensure_ascii=False, sort_keys=True) + "\n")
-        return record, True
+        with self._lock:  # Module 3 decides the mentions of a document in parallel threads
+            existing = self._lookup(namespace, record.alignment_key)
+            if existing is not None:
+                return existing, False
+            self._records[key] = record
+            if self.path is not None:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                with self.path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"namespace": namespace, "record": record.model_dump(mode="json")},
+                                        ensure_ascii=False, sort_keys=True) + "\n")
+            return record, True
 
 
 class NamespacedAlignmentRepository:

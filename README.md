@@ -1,117 +1,107 @@
-# MedEvolve ? Module 1
+# MedEvolve
 
-Thu th?p t?i li?u y t? VI/ZH b?ng Python CLI, SQLite v? artifact store SHA-256.
-HTTP/browser ? parse v? provenance ? quality gate ? version/chunks/outbox.
-OpenRouter ?i?u ph?i c?ng c?; runtime ki?m tra policy, ch?t l??ng v? ng?n s?ch.
+Framework agent có kiểm soát chất lượng để làm giàu liên tục một đồ thị tri thức y khoa đa ngôn ngữ.
+Hệ thống theo dõi các nguồn y khoa tiếng Việt (`vi`) và tiếng Trung (`zh`), trích xuất tri thức
+có bằng chứng, căn chỉnh vào **MeSH** và áp các cập nhật có kiểm soát lên một **lớp local tách
+riêng**. MeSH chính thức luôn chỉ đọc.
 
-## C?i ??t v? ch?y
+Repo này chỉ chứa code pipeline và bộ cấu hình gốc. Dữ liệu chạy, test, dữ liệu đánh giá và tài liệu
+thiết kế không nằm trong repo.
 
-Ch?y t? th? m?c repository v?i Python 3.12+. M?i tr??ng local ?? ki?m th? b?ng
-Python 3.14. API key ch? ??c t? `OPENROUTER_API_KEY` trong terminal ?ang ch?y.
+## Pipeline
+
+| Module | Package | Vai trò |
+|---|---|---|
+| 1. Monitoring & Acquisition | `medevolve/ingestion/` | Agent điều phối thu thập; worker tất định fetch → parse → quality gate → version |
+| 2. Extraction | `medevolve/extraction/` | Mention, mô tả, claim, mỗi mục gắn với một evidence span (offset theo code point) |
+| 3. Alignment | `medevolve/alignment/`, `medevolve/mesh/` | Truy xuất ứng viên + phân xử: `EXACT/SYNONYM/BROADER/NARROWER/RELATED/COMPOSITE/AMBIGUOUS/NIL` |
+| 4. Enrichment | `medevolve/enrichment/` | Sinh `UpdateProposal` nguyên tử (LINK, ENRICH_*, CREATE_PROVISIONAL, MERGE_LOCAL, …) |
+| 5. Validation | `medevolve/validation/` | Gate V0–V6, LLM judge, review của người |
+| 6. KG Evolution | `medevolve/evolution/` | Bộ ghi tất định (không LLM), revision check, rollback bằng sự kiện bù |
+
+Chu kỳ cập nhật nằm trong `medevolve/orchestration/`, thực nghiệm trong `medevolve/evaluation/`,
+các store in-memory (thay PostgreSQL/Neo4j) trong `medevolve/persistence/`. Điểm vào dòng lệnh
+nằm trong `scripts/`.
+
+## Cài đặt
+
+Cần Python 3.12 trở lên.
 
 ```powershell
 python -m venv .venv
-$py = '.\.venv\Scripts\python.exe'
-& $py -m pip install -r requirements.lock.txt
-& $py -m pip install --no-deps -e .
-
-& $py -m medevolve.ingestion init --all
-& $py -m medevolve.ingestion doctor
-& $py -m medevolve.ingestion run --source youmed_vi --mode bootstrap --variant ACQ-Full
+.\.venv\Scripts\python -m pip install -r requirements.lock.txt
+.\.venv\Scripts\python -m pip install -e .            # thêm ".[browser]" nếu cần render JS, ".[eval]" cho embedding
 ```
 
-`init` c?i adapter t? release ?? review, ki?m tra hash v? kh?ng thay adapter ?ang
-active. Clone m?i kh?ng c?n DB, snapshot hay script onboarding t? qu? tr?nh build.
-`doctor` ki?m tra key/model/provider m? kh?ng g?i paid generation. D?ng `ACQ-B0`
-?? ch?y c?ng c? x?c ??nh kh?ng g?i LLM; `ACQ-Full` ch?y controller th?ch nghi.
-`ACQ-B1` v?n h? tr? k? ho?ch c? ??nh khi c?n ??i ch?ng.
+Trên Linux/macOS thay `.\.venv\Scripts\python` bằng `.venv/bin/python`.
 
-C?u h?nh ch?nh l? `configs/experiment.yaml`, `configs/source_registry.yaml` v?
-`configs/source_adapters/`. C? th? d?ng `--config configs/local.yaml` cho thi?t l?p
-ri?ng; file n?y ???c Git b? qua. ???ng d?n trong YAML t?nh t? th? m?c ?ang ch?y.
-Model, provider v? gi? d? tr? n?m trong experiment; `doctor` ??i chi?u endpoint.
-Ng?n s?ch hi?u l?c l?y gi?i h?n ch?t h?n gi?a experiment v? source.
+Nếu cài extra `browser`, cài Chromium một lần: `python -m playwright install chromium`.
 
-Registry hi?n ch? b?t pilot YouMed 5 b?i ?? ki?m ch?ng. Gi?i h?n 30 request,
-20 quy?t ??nh, 40.000 token, t?i ?a 1 USD/run. Quy?t ??nh b? x?c nh?n quy?n theo
-ch? d?n ng??i d?ng ???c ghi `USER_OVERRIDE_UNVERIFIED`, kh?ng khai l? gi?y ph?p ??
-x?c minh. B? sung ngu?n/template kh?c c?n c?u h?nh v? ki?m ch?ng t??ng ?ng.
+### Khóa API
 
-N?u c?n render JavaScript, c?i Chromium m?t l?n:
+Đặt khóa trong file `.env` ở thư mục gốc (file này bị Git bỏ qua). Các script đọc `.env`
+nhưng không in giá trị ra.
+
+```
+OPENROUTER_API_KEY=...   # mặc định cho Module 1/2 và các agent không khai báo endpoint riêng
+NINEROUTER_KEY=...       # nếu dùng endpoint OpenAI-compatible tự host (xem api_key_env trong config)
+```
+
+### Dữ liệu MeSH
+
+Tải bản phát hành NLM MeSH XML và đặt vào `data/mesh/`:
+`desc2026.xml` (descriptor) và tùy chọn `supp2026.xml` (SCR, cần khoảng 5 GB RAM; bỏ qua bằng `--no-mesh-supp`).
+
+## Cấu hình
+
+Đường dẫn trong YAML tính từ thư mục đang chạy, nên hãy chạy từ thư mục gốc của repo.
+
+| File | Dùng cho |
+|---|---|
+| `configs/experiment.yaml` | Lưu trữ Module 1/2 (SQLite, artifact store), model, ngân sách |
+| `configs/source_registry.yaml`, `configs/source_adapters/` | Nguồn được phép và adapter khai báo |
+| `configs/extraction/medical-vi-zh-v1.yaml` + `*_registry.v1.yaml` | Profile trích xuất, tập entity/relation/qualifier |
+| `configs/alignment_policy.yaml` | Module 3 (mặc định: bộ phân xử luật, không gọi model) |
+| `configs/enrichment_policy.yaml`, `enrichment_policy.agent.yaml` | Module 4, bản luật và bản có agent |
+| `configs/validation_policy.yaml`, `validation_policy.agent.yaml` | Module 5, judge từ vựng và LLM judge |
+| `configs/evolution_policy.yaml` | Module 6 |
+
+Muốn dùng nhà cung cấp model khác, sao chép một file policy, sửa `model`, `base_url`, `api_key_env`
+rồi **tăng `policy_version`**, vì version là một phần của mọi khóa idempotency. Đặt tên file kiểu
+`configs/<tên>.local.yaml` để Git bỏ qua.
+
+## Chạy
 
 ```powershell
-$env:PLAYWRIGHT_BROWSERS_PATH = "$PWD\data\browsers"
-& $py -m playwright install chromium
+# Module 1: thu thập
+python -m medevolve.ingestion init --all
+python -m medevolve.ingestion doctor
+python -m medevolve.ingestion run --source youmed_vi --mode bootstrap --variant ACQ-B0
+
+# Module 2: trích xuất
+python -m medevolve.extraction init
+python -m medevolve.extraction run --document-version DOCUMENT_VERSION_ID --variant EXT-FULL
+
+# Module 1–6 theo chu kỳ trên store thật
+python scripts/run_live.py --mode replay --cycles 2 --review approve-all          # không gọi model
+python scripts/run_live.py --mode live --extraction-runs-per-cycle 1 --max-requests 50
+
+# Module 3–6 trên một record stream và một KG snapshot cho sẵn
+python scripts/run_cycles.py --stream STREAM.json --kg KG.json --variant full --review approve-all
 ```
 
-## V?n h?nh v? b?n giao Module 2
+`--mode replay` mở store ở chế độ chỉ đọc và chỉ trả lời từ cache. `--mode live` có thể tốn
+phí model, giới hạn bằng `--max-requests`. Kết quả ghi vào `out/` (bị Git bỏ qua).
 
-```powershell
-& $py -m medevolve.ingestion verify RUN_ID
-& $py -m medevolve.ingestion export RUN_ID --output data/export/RUN_ID
-& $py -m medevolve.ingestion replay RUN_ID
-& $py -m medevolve.ingestion resume RUN_ID
-& $py -m medevolve.ingestion monitor --all --variant ACQ-Full --once
-& $py -m medevolve.ingestion review
-& $py -m medevolve.ingestion schemas --output data/schemas
-```
+Các script riêng cho từng module: `run_alignment.py`, `run_enrichment.py`, `run_validation.py`,
+`run_evolution.py`; đánh giá: `evaluate_alignment.py`, `evaluate_triples.py`, `evaluate_coverage.py`,
+`evaluate_kg_rules.py`. Mỗi script có `--help`.
 
-`verify`, `export`, `replay` kh?ng ACK event. Module 2 ??c outbox ho?c b? xu?t
-`events.json`, `chunks.json`, `handoff.json`, `run.json`; xem
-[contract b?n giao](docs/module2-handoff.md). Gi? DB v? artifact store c?ng d? li?u
-xu?t. `artifact://` ch? ???c resolve trong artifact store ?? c?u h?nh.
+## Bất biến chính
 
-Run l?i tr? exit code kh?c 0. Resume gi? budget/deadline v? t? ch?i thay ??i config.
-Call LLM c? k?t qu? remote kh?ng r? ???c gi? reservation v? chuy?n review.
-Ngu?n tr? 304 c? th? t?i s? d?ng snapshot h?p l?; ngu?n b? ch?n kh?ng ???c v??t ch?n.
-
-Khi c?p nh?t adapter: `artifact-import`, `adapter-propose`, `adapter-test`, r?i
-`review --candidate ... --report ... --decision accept --reason ...`. Gold ??c l?p
-??t ? `data/gold/<source_id>__<template_id>.json`. Agent v?n c?n protected gold v?
-release gate cho m?i b?n s?a; release c?u h?nh ban ??u l? input do operator qu?n l?.
-
-## Ki?m th?
-
-```powershell
-& $py -m pytest -q
-```
-
-Fixture HTTP v? consumer gi? l?p ch? n?m trong `tests/support/`. Tests b?o v?
-VI/ZH, Unicode/offset, b?ng, policy, cache, version/revert/removal, crash/resume,
-controller v? outbox. Browser test c?n Chromium. CI ch?y Python 3.12 v? 3.14.
-M?i l??t test c? th? m?c ri?ng trong `data/pytest-runs/` ?? tr?nh l?i ACL Windows.
-
-Pilot ngu?n th?t ?? x?c minh m?t l??t Full: 5 b?i YouMed, 349 chunks, consumer
-idempotent. Ch?a suy r?ng k?t qu? n?y sang to?n website ho?c ngu?n kh?c.
-OCR, MeSH alignment và ghi KG chưa triển khai; runtime M2 được mô tả bên dưới.
-
-??c t? g?c: [pipeline](MedEvolve_Pipeline_Implementation_Spec_v1.0.md),
-[Module 1](docs/Module_1_Monitoring_Acquisition_Functional_Spec_v1.0.md),
-[Module 2](docs/Module_2_Extraction_Functional_Spec_v1.0.md).
-
-## Module 2 — extraction agent và baselines
-
-Đã có contracts/intake, OpenRouter backend, shared pilot budget ledger, exact
-grounding, semantic checker, VI/ZH assertion gates và atomic result/outbox commit.
-Runtime hỗ trợ `EXT-B1-DIRECT`, `EXT-B2-FIXED`, `EXT-FULL`, bounded context/table
-repair, native tool controller, review, local API/viewer và worker. Kiểm thử offline
-đã có. Pilot model thật nhỏ đã chạy và được dừng theo quyết định operator: bằng chứng kỹ thuật
-(gates, replay, review routing) đạt trên ca ZH tổng hợp; tài liệu VI/ZH thật phần lớn về review do
-model rẻ. Chưa có gold chuyên gia hay chỉ số chất lượng; xem "Kết quả pilot" trong
-[docs/Module_2_Development.md](docs/Module_2_Development.md).
-
-```powershell
-& $py -m medevolve.extraction schemas --output schemas/extraction
-& $py -m medevolve.extraction init
-& $py -m medevolve.extraction doctor
-& $py -m medevolve.extraction run --document-version DOCUMENT_VERSION_ID --variant EXT-FULL
-& $py -m medevolve.extraction status EXTRACTION_RUN_ID
-& $py -m medevolve.extraction verify EXTRACTION_RUN_ID
-& $py -m medevolve.extraction serve --port 8002
-```
-
-`doctor` không tạo paid generation. `run` cần `OPENROUTER_API_KEY` trong môi trường
-hiện tại; mọi calls dùng chung cap pilot 1 USD. Xem
-[hướng dẫn sử dụng](docs/Module_2_Development.md),
-[kế hoạch triển khai](docs/Module_2_Implementation_Plan.md) và
-[pilot manifest](evaluation/extraction/dataset_manifest.json).
+- MeSH chính thức chỉ đọc; chỉ job đồng bộ MeSH được thay snapshot.
+- Mọi node/edge local mang `origin=MEDEVOLVE` cùng nguồn và bằng chứng.
+- Phạm vi ngôn ngữ: VI–EN, VI–VI, ZH–EN, ZH–ZH; không nối VI↔ZH.
+- `NIL` không bao giờ gán ép một MeSH ID; nó tạo một `LocalConcept` ở trạng thái `PROVISIONAL`.
+- Lịch sử không bao giờ bị xóa: rollback là một sự kiện bù.
+- Hệ thống không xử lý dữ liệu bệnh nhân và không đưa ra khuyến nghị lâm sàng.

@@ -129,19 +129,19 @@ class AdaptiveRuntime(BaselineRuntime):
             raise ExtractionError("CONTEXT_LIMIT_EXCEEDED")
         prompts = self.profile.prompts
         payload = {**self._view(verified, unit, state), "task_mode": mode, "registries": self.profile.snapshot["registries"], "examples": json.loads(prompts["examples.v2.json"])}
-        prompt = prompts["direct.v1.txt"]
+        prompt = prompts["direct.v2.txt"]
         if mode == "TEXT_STAGED":
-            messages = [{"role": "system", "content": prompts["mentions.v1.txt"]}, {"role": "user", "content": canonical(payload).decode()}]
-            seed, seed_id = self._call(lease, unit, "MENTIONS", self.backend.body(messages, ExtractionDraft.model_json_schema(), "extraction_draft"), ExtractionDraft)
+            messages = [{"role": "system", "content": prompts["mentions.v2.txt"]}, {"role": "user", "content": canonical(payload).decode()}]
+            seed, seed_id = self._call(lease, unit, "MENTIONS", self.backend.body(messages, self.profile.draft_schema(), "extraction_draft"), ExtractionDraft)
             state.update(draft_id=seed_id, draft_uri=self.artifacts.json(seed.model_dump()))
             self._save(lease, unit, state)
             if seed.claims or seed.descriptions:
                 raise ExtractionError("STAGED_MENTION_CONTRACT_INVALID")
             canonicalize(seed, verified, unit, lease.run_id, self.profile)
             payload["grounded_mention_draft"] = seed.model_dump()
-            prompt = prompts["direct.v1.txt"] + "\n" + prompts["staged.v1.txt"]
+            prompt = prompts["direct.v2.txt"] + "\n" + prompts["staged.v1.txt"]
         messages = [{"role": "system", "content": prompt}, {"role": "user", "content": canonical(payload).decode()}]
-        draft, call = self._call(lease, unit, "EXTRACT", self.backend.body(messages, ExtractionDraft.model_json_schema(), "extraction_draft"), ExtractionDraft)
+        draft, call = self._call(lease, unit, "EXTRACT", self.backend.body(messages, self.profile.draft_schema(), "extraction_draft"), ExtractionDraft)
         state.update(draft_id=call, draft_uri=self.artifacts.json(draft.model_dump()), records_uri=None, ready=False, error_code=None)
         self._save(lease, unit, state)
         if mode == "TEXT_STAGED" and draft.mentions != seed.mentions:
@@ -166,7 +166,7 @@ class AdaptiveRuntime(BaselineRuntime):
         records = self._resolve(lease, verified, unit, state)
         draft = ExtractionDraft.model_validate(self.artifacts.load(state["draft_uri"]))
         payload = {**self._view(verified, unit, state), "registries": self.profile.snapshot["registries"], "record_ids": records.record_ids(), "records": records.model_dump(), "empty_reason": checked_empty_reason(draft, records), "producer_attempt_id": state["draft_id"]}
-        messages = [{"role": "system", "content": self.profile.prompts["local_support_check.v3.txt"]}, {"role": "user", "content": canonical(payload).decode()}]
+        messages = [{"role": "system", "content": self.profile.prompts["local_support_check.v4.txt"]}, {"role": "user", "content": canonical(payload).decode()}]
         result, call = self._call(lease, unit, "CHECK", self.backend.body(messages, SupportCheck.model_json_schema(), "support_check"), SupportCheck)
         parts = [call]
         coverage = verdict_coverage(result, records.record_ids())
@@ -200,8 +200,8 @@ class AdaptiveRuntime(BaselineRuntime):
         payload["gate_report"] = self.artifacts.load(state["error_report_uri"]) if state.get("error_report_uri") else None
         feedback = self.artifacts.load(state["semantic_feedback_uri"]) if state.get("semantic_feedback_uri") else None
         payload["semantic_feedback"] = feedback if feedback and feedback["producer_attempt_id"] == previous else None
-        messages = [{"role": "system", "content": self.profile.prompts["direct.v1.txt"] + "\n" + self.profile.prompts["targeted_repair.v2.txt"]}, {"role": "user", "content": canonical(payload).decode()}]
-        draft, call = self._call(lease, unit, "REPAIR", self.backend.body(messages, ExtractionDraft.model_json_schema(), "extraction_draft"), ExtractionDraft)
+        messages = [{"role": "system", "content": self.profile.prompts["direct.v2.txt"] + "\n" + self.profile.prompts["targeted_repair.v2.txt"]}, {"role": "user", "content": canonical(payload).decode()}]
+        draft, call = self._call(lease, unit, "REPAIR", self.backend.body(messages, self.profile.draft_schema(), "extraction_draft"), ExtractionDraft)
         with self.state.transaction():
             self.execution.assert_current(lease)
             self.state.db.execute("UPDATE extraction_attempts SET parent_attempt_id=? WHERE attempt_id=?", (previous, call))
@@ -362,8 +362,11 @@ class AdaptiveRuntime(BaselineRuntime):
                     allowed.update(UnitRecords.model_validate(self.artifacts.load(state["records_uri"])).record_ids())
                 if not set(args.unresolved_ids).issubset(allowed) or not set(args.artifact_refs).issubset({v for k, v in state.items() if k.endswith("_uri") and isinstance(v, str)}):
                     raise ExtractionError("ACTION_SCOPE_DENIED")
-                self.execution.problem(lease, args.reason_code, unit_id=original.unit_id)
-                state["review_requested"] = True
+                if self.profile.config.on_unresolved == "DROP_FAILED":
+                    state["settle_requested"] = args.reason_code  # settled by rule once the action is committed
+                else:
+                    self.execution.problem(lease, args.reason_code, unit_id=original.unit_id)
+                    state["review_requested"] = True
             elif action == "FINISH_UNIT":
                 if args.report_id != state.get("ready_report_id") or args.disposition not in {"PASSED", "EMPTY_VALID"}:
                     raise ExtractionError("FINISH_PRECONDITION_UNMET")
@@ -397,6 +400,8 @@ class AdaptiveRuntime(BaselineRuntime):
         self.fault("action_committed")
         if code in {"MODEL_OUTCOME_UNKNOWN", "BUDGET_EXHAUSTED", "DEADLINE_EXCEEDED", "INPUT_POLICY_CHANGED"}:
             raise ExtractionError(code)
+        if action == "REQUEST_REVIEW" and state.get("settle_requested"):
+            raise ExtractionError("AGENT_REVIEW_REQUESTED", details={"reason_code": state["settle_requested"]})
         return state.get("review_requested") or state.get("split_done", False)
 
     def _process_unit(self, lease, verified, original):
@@ -493,7 +498,7 @@ class AdaptiveRuntime(BaselineRuntime):
         if limits.max_repairs_per_unit and state["repairs"] >= limits.max_repairs_per_unit:
             stop("REPAIR_LIMIT", "REPAIR_LIMIT_EXCEEDED")
         if limits.max_model_calls_per_unit is not None:
-            used = self.state.one("SELECT COUNT(*) AS n FROM extraction_attempts WHERE run_id=? AND unit_id=? AND kind!='REVIEW' AND accounting_status IS NOT 'REUSED'", (lease.run_id, unit.unit_id))["n"]
+            used = self.state.one("SELECT COUNT(*) AS n FROM extraction_attempts WHERE run_id=? AND unit_id=? AND kind NOT IN ('REVIEW','RULE') AND accounting_status IS NOT 'REUSED'", (lease.run_id, unit.unit_id))["n"]
             if used >= limits.max_model_calls_per_unit:
                 stop("UNIT_CALL_LIMIT", "UNIT_CALL_LIMIT_EXCEEDED", calls=used)
 

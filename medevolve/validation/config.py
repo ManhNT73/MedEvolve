@@ -77,6 +77,10 @@ class JudgeConfig(BaseModel):
     # OpenAI-compatible routers: sent as `reasoning_effort` (9router -> Gemini thinking level; "low" = no
     # reasoning tokens on gemini-3.8-flash, "none" is refused). None = not sent, and not in the dump/hash.
     reasoning_effort: Literal["low", "medium", "high"] | None = None
+    # OpenAI-compatible endpoints that switch reasoning on/off with `enable_thinking` (Qwen Cloud / DashScope
+    # compatible mode; probe 2026-11-28: false = no reasoning tokens on deepseek-v4.1-flash). None = not sent,
+    # and not in the dump/hash.
+    enable_thinking: bool | None = None
 
     @model_serializer(mode="wrap")
     def _omit_unset_endpoint(self, handler: Any) -> dict[str, Any]:
@@ -101,7 +105,7 @@ class JudgeConfig(BaseModel):
         return {k: v for k in ("base_url", "base_url_env") if (v := getattr(self, k))}
 
 
-_ENDPOINT_FIELDS = ("base_url", "base_url_env", "api_key_env", "reasoning_effort")
+_ENDPOINT_FIELDS = ("base_url", "base_url_env", "api_key_env", "reasoning_effort", "enable_thinking")
 
 
 class ValidationPolicyConfig(BaseModel):
