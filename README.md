@@ -9,8 +9,10 @@ The pipeline runs end to end without a human: every judgement (extraction, align
 identity, validation, review between cycles) is made by an LLM agent, and deterministic code
 enforces the gates and writes the graph.
 
-This repository contains only the pipeline code and the base configuration. Run data, tests,
-evaluation data and design documents are not included.
+This repository contains the pipeline code, the base configuration and the evaluation data:
+`dataset/queries/queries_vi_100.jsonl` (100 Vietnamese queries) and
+`dataset/documents/documents_vi_1000.jsonl` (1,000 randomly sampled Vietnamese medical article
+links with metadata). Run data, tests and design documents are not included.
 
 ## Pipeline
 

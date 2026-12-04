@@ -50,3 +50,12 @@ configs/triple_quality_eval*.yaml
 configs/extraction/medical-vi-zh-*.yaml
 !configs/extraction/medical-vi-zh-v1.yaml
 configs/extraction/*.v2.yaml
+
+# --- Dataset: only the query and document-link JSONL files are tracked ---------
+/dataset/*
+!/dataset/queries/
+!/dataset/documents/
+/dataset/queries/*
+!/dataset/queries/queries_vi_100.jsonl
+/dataset/documents/*
+!/dataset/documents/documents_vi_1000.jsonl
